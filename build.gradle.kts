@@ -20,7 +20,7 @@ allprojects {
                     name.set("MeguvizRef ${project.name}")
                     description.set("Scoped JVM reflection resolution and receiver-free invocation plans")
                     url.set("https://github.com/jichuo1/MeguvizRef")
-                    licenses { license { name.set("Apache License, Version 2.0"); url.set("https://www.apache.org/licenses/LICENSE-2.0.txt") } }
+                    licenses { license { name.set("AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict)"); url.set("https://github.com/Meguvizarchic/MeguvizRef/blob/main/LICENSE"); distribution.set("repo") } }
                     developers { developer { id.set("jichuo1"); name.set("jichuo1") } }
                     scm {
                         url.set("https://github.com/jichuo1/MeguvizRef")

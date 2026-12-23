@@ -1,6 +1,8 @@
 MeguvizRef
 Copyright 2026 jichuo1
 
+This project is licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict) (SPDX: LicenseRef-AGPLNC-3.0-Strict, see LICENSE).
+
 This project includes the Gradle Wrapper, copyright its original authors,
 distributed under the Apache License, Version 2.0.
 

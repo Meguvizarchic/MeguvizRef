@@ -55,4 +55,4 @@ Android 模块需要 `compileSdk` 37 或更新版本，设备最低 API 27。
 - [AI 工程接入与迁移 Skill](.agents/skills/meguviz-ref/SKILL.md)
 - [核心 API](docs/api/core-contracts.md) · [安装说明](docs/installation.md) · [版本策略](docs/api/version-policy.md)
 - [Java 示例](samples/jvm-consumer) · [Kotlin 示例](samples/kotlin-consumer) · [Android 示例](samples/android-consumer)
-- [Apache License 2.0](LICENSE) · [版权与第三方声明](NOTICE)
+- [AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict)](LICENSE)（`LicenseRef-AGPLNC-3.0-Strict`） · [版权与第三方声明](NOTICE)
