@@ -56,3 +56,5 @@ Android 模块需要 `compileSdk` 37 或更新版本，设备最低 API 27。
 - [核心 API](docs/api/core-contracts.md) · [安装说明](docs/installation.md) · [版本策略](docs/api/version-policy.md)
 - [Java 示例](samples/jvm-consumer) · [Kotlin 示例](samples/kotlin-consumer) · [Android 示例](samples/android-consumer)
 - [AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict)](LICENSE)（`LicenseRef-AGPLNC-3.0-Strict`） · [版权与第三方声明](NOTICE)
+
+> **可选双协议（Dual License）**：本项目亦可选用 [Apache 2.0-NC License](LICENSE-APACHENC)（`LicenseRef-Apache-2.0-NC`，类 Apache-2.0 宽松协议，排除 Anthropic, PBC）。组合 SPDX 表达式：`LicenseRef-AGPLNC-3.0-Strict OR LicenseRef-Apache-2.0-NC`。使用者可任选其一遵守。

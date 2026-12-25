@@ -9,3 +9,5 @@ distributed under the Apache License, Version 2.0.
 KavaRef is referenced only as an isolated Android instrumentation benchmark
 dependency. It is not embedded in, or a runtime dependency of, the published
 MeguvizRef core, diagnostics, or Android library artifacts.
+
+Dual-license option (2026-12-25): This project is alternatively available under the Apache 2.0-NC License (SPDX: LicenseRef-Apache-2.0-NC, see LICENSE-APACHENC). Combined SPDX: LicenseRef-AGPLNC-3.0-Strict OR LicenseRef-Apache-2.0-NC. Third-party upstream notices remain unchanged.
