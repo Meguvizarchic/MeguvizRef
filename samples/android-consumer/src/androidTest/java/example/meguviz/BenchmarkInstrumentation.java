@@ -46,6 +46,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -60,6 +61,7 @@ public final class BenchmarkInstrumentation extends Instrumentation {
     private static final int CACHE_HIT_WARMUP = 1_000_000;
     private static final int SAMPLES = 40;
     private static final int ENUMERATION_WARMUP = 100;
+    private static final int TABLE_PASS_WARMUP = 20;
     private static final int THREADS = 4;
     private static final Object[] ARGUMENTS = {1, 2, 3, 4};
     private static volatile int sink;
@@ -160,6 +162,7 @@ public final class BenchmarkInstrumentation extends Instrumentation {
             groups.put("C", n -> BenchmarkWorkloads.resolveRawInFreshScope(loader, directExact, n));
             measure("cold-direct-exact-method-raw", groups, 50, WARMUP);
             measureWideClass(loader);
+            measureTablePass(loader);
             coldClassMeasurements();
         }
     }
@@ -184,6 +187,24 @@ public final class BenchmarkInstrumentation extends Instrumentation {
             groups.put("D", n -> BenchmarkWorkloads.enumerate(shared, wide, n));
             measure("wide-class-enumeration", groups, 5, ENUMERATION_WARMUP);
         }
+    }
+
+    /** One operation reads the tables of two class hierarchies and a few small classes. C: a scope per table. D: a scope per pass. */
+    private void measureTablePass(ClassLoader loader) throws Exception {
+        Set<Class<?>> types = new LinkedHashSet<>();
+        for (Class<?> leaf : new Class<?>[]{android.widget.Button.class, Activity.class, android.graphics.Rect.class, android.util.SparseArray.class,
+                android.util.Pair.class, android.content.ComponentName.class, Fixture.class}) {
+            for (Class<?> type = leaf; type != null; type = type.getSuperclass()) types.add(type);
+        }
+        Class<?>[] owners = types.toArray(new Class<?>[0]);
+        int visible = BenchmarkWorkloads.tablesDirect(owners, 1);
+        require(visible == BenchmarkWorkloads.tablesInFreshScopes(loader, owners, 1)
+                && visible == BenchmarkWorkloads.tablesInBatchScope(loader, owners, 1), "table pass member counts differ");
+        LinkedHashMap<String, Operation> groups = new LinkedHashMap<>();
+        groups.put("B", n -> BenchmarkWorkloads.tablesDirect(owners, n));
+        groups.put("C", n -> BenchmarkWorkloads.tablesInFreshScopes(loader, owners, n));
+        groups.put("D", n -> BenchmarkWorkloads.tablesInBatchScope(loader, owners, n));
+        measure("table-pass", groups, 1, TABLE_PASS_WARMUP);
     }
 
     private void measureContended(String scenario, LinkedHashMap<String, Operation> groups) throws Exception {
@@ -297,6 +318,7 @@ public final class BenchmarkInstrumentation extends Instrumentation {
         scenarios.put("bound-invoke-4threads-contended", scenario(THREADS * 500, WARMUP, SAMPLES, "B", "D"));
         scenarios.put("wide-class-exact-lookup", scenario(50, WARMUP, SAMPLES, "B", "C", "D"));
         scenarios.put("wide-class-enumeration", scenario(5, ENUMERATION_WARMUP, SAMPLES, "B", "C", "D"));
+        scenarios.put("table-pass", scenario(1, TABLE_PASS_WARMUP, SAMPLES, "B", "C", "D"));
         scenarios.put("cold-class-first-query", scenario(1, 0, 10, "C"));
         header.put("scenarios", scenarios);
         line("MVX_BENCHMARK_HEADER\t" + header);

@@ -81,4 +81,30 @@ public final class BenchmarkWorkloads {
         for (int i = 0; i < n; i++) try (CodeScope scope = CodeScope.open(loader, AccessPolicy.PRESERVE_JAVA_ACCESS, 16384)) { sum += enumerate(scope, owner, 1); }
         return sum;
     }
+    /** Declared method and field tables of every owner, each read once per pass: the consumer keeps the tables itself. */
+    public static int tablesDirect(Class<?>[] owners, int n) {
+        int sum = 0;
+        for (int i = 0; i < n; i++) for (Class<?> owner : owners) sum += owner.getDeclaredMethods().length + owner.getDeclaredFields().length;
+        return sum;
+    }
+    public static int tablesInFreshScopes(ClassLoader loader, Class<?>[] owners, int n) throws Exception {
+        int sum = 0;
+        for (int i = 0; i < n; i++) for (Class<?> owner : owners) {
+            try (CodeScope scope = CodeScope.open(loader, AccessPolicy.PRESERVE_JAVA_ACCESS, 16384)) { sum += table(scope, owner, MemberKind.METHOD); }
+            try (CodeScope scope = CodeScope.open(loader, AccessPolicy.PRESERVE_JAVA_ACCESS, 16384)) { sum += table(scope, owner, MemberKind.FIELD); }
+        }
+        return sum;
+    }
+    public static int tablesInBatchScope(ClassLoader loader, Class<?>[] owners, int n) throws Exception {
+        int sum = 0;
+        for (int i = 0; i < n; i++) try (CodeScope scope = CodeScope.open(loader, AccessPolicy.PRESERVE_JAVA_ACCESS, 16384)) {
+            for (Class<?> owner : owners) sum += table(scope, owner, MemberKind.METHOD) + table(scope, owner, MemberKind.FIELD);
+        }
+        return sum;
+    }
+    private static int table(CodeScope scope, Class<?> owner, MemberKind kind) throws Exception {
+        var result = scope.resolveRaw(QuerySpec.builder(owner, kind).selection(Selection.ALL).resultLimit(16384).build());
+        if (!result.receipt().coverage().complete()) throw new AssertionError("incomplete table: " + owner.getName());
+        return result.members().size();
+    }
 }
