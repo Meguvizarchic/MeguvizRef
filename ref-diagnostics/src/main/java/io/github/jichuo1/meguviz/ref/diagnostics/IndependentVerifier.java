@@ -34,7 +34,7 @@ public final class IndependentVerifier {
                 }
                 return scanDeclared(owner.getDeclaredFields(), descriptor, required, forbidden);
             }
-            Class<?>[] paramClasses = resolveParameters(owner, loader, descriptor);
+            Class<?>[] paramClasses = resolveParameters(owner, descriptor);
             if (paramClasses != null) {
                 if (kind == MemberKind.METHOD) {
                     try {
@@ -70,7 +70,7 @@ public final class IndependentVerifier {
         int modifiers = member.getModifiers();
         return (modifiers & required) == required && (modifiers & forbidden) == 0;
     }
-    private static Class<?>[] resolveParameters(Class<?> owner, ClassLoader scopeLoader, MemberDescriptor descriptor) {
+    private static Class<?>[] resolveParameters(Class<?> owner, MemberDescriptor descriptor) {
         int count = descriptor.parameters().size();
         if (count == 0) return EMPTY_CLASSES;
         ClassLoader ownerLoader;

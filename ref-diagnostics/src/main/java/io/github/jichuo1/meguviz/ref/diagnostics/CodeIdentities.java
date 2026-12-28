@@ -55,11 +55,11 @@ public final class CodeIdentities {
     private static void checkInterrupted() throws InterruptedIOException {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("identity hashing interrupted");
     }
-    private static MessageDigest digest() {
+    static MessageDigest digest() {
         try { return MessageDigest.getInstance("SHA-256"); }
         catch (NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
     }
-    private static String hex(byte[] bytes) {
+    static String hex(byte[] bytes) {
         char[] result = new char[bytes.length * 2];
         for (int i = 0; i < bytes.length; i++) { result[i * 2] = HEX[(bytes[i] & 255) >>> 4]; result[i * 2 + 1] = HEX[bytes[i] & 15]; }
         return new String(result);

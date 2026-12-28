@@ -9,22 +9,11 @@
 package io.github.jichuo1.meguviz.ref.diagnostics;
 
 import io.github.jichuo1.meguviz.ref.spi.ReceiptStore;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.LinkOption;
-import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -33,15 +22,19 @@ import java.util.Optional;
 /**
  * Single-file atomic snapshot ReceiptStore optimized for batched persistence (one temp file, one fsync, and one
  * atomic move per {@link #writeAll}). Rejects symlinks, non-regular files, oversized files, and corrupted snapshots.
+ * The directory must be exclusively owned by one instance: every write replaces the whole snapshot with this
+ * instance's entries, so a second instance or process on the same directory loses updates.
  */
 public final class CompactFileReceiptStore implements ReceiptStore {
     private static final byte[] MAGIC = {'M', 'V', 'X', 'R'};
     private static final short FORMAT_VERSION = 1;
     private static final int KEY_HASH_BYTES = 32;
+    private static final int ENTRY_HEADER_BYTES = KEY_HASH_BYTES + 4;
     private static final int HEADER_BYTES = 4 + 2 + 4;
     private static final int TRAILER_BYTES = 32;
     private static final int MAX_FILE_BYTES = 32 * 1024 * 1024;
-    private static final char[] HEX = "0123456789abcdef".toCharArray();
+    private static final String TEMPORARY_PREFIX = ".receipts-";
+    private static final String LABEL = "snapshot";
 
     private final Path directory;
     private final Path snapshotFile;
@@ -54,14 +47,14 @@ public final class CompactFileReceiptStore implements ReceiptStore {
         this(directory, capacity, true);
     }
 
-    /** Creates a compact store with explicit capacity policy (LRU eviction vs fail-closed rejection). */
+    /**
+     * Creates a compact store with explicit capacity policy (LRU eviction vs fail-closed rejection). A snapshot with
+     * more than {@code capacity} entries drops its eldest ones under LRU eviction and is rejected otherwise.
+     */
     public CompactFileReceiptStore(Path directory, int capacity, boolean evictWhenFull) throws IOException {
         Objects.requireNonNull(directory, "directory");
         MemoryReceiptStore.validateCapacity(capacity);
-        Path normalized = directory.toAbsolutePath().normalize();
-        if (Files.isSymbolicLink(normalized)) throw new IOException("Store directory is a symbolic link");
-        Files.createDirectories(normalized);
-        this.directory = normalized.toRealPath();
+        this.directory = ReceiptFiles.openDirectory(directory, TEMPORARY_PREFIX);
         this.snapshotFile = this.directory.resolve("receipts.mvxr");
         this.capacity = capacity;
         this.evictWhenFull = evictWhenFull;
@@ -71,13 +64,13 @@ public final class CompactFileReceiptStore implements ReceiptStore {
     public synchronized int size() { return entries.size(); }
 
     @Override public synchronized Optional<byte[]> read(String key) throws IOException {
-        checkInterrupted();
+        ReceiptFiles.checkInterrupted();
         byte[] value = entries.get(keyHashHex(key));
         return value == null ? Optional.empty() : Optional.of(value.clone());
     }
 
     @Override public synchronized void write(String key, byte[] record) throws IOException {
-        checkInterrupted();
+        ReceiptFiles.checkInterrupted();
         Objects.requireNonNull(record, "record");
         if (record.length > BoundedJson.MAX_BYTES) throw new IOException("record too large");
         String hash = keyHashHex(key);
@@ -87,13 +80,13 @@ public final class CompactFileReceiptStore implements ReceiptStore {
         Map<String, byte[]> next = copyAccessOrdered(entries);
         next.remove(hash);
         next.put(hash, record.clone());
-        while (next.size() > capacity) next.remove(next.keySet().iterator().next());
+        evictEldest(next);
         persist(next);
         entries = next;
     }
 
     @Override public synchronized void writeAll(Map<String, byte[]> records) throws IOException {
-        checkInterrupted();
+        ReceiptFiles.checkInterrupted();
         Objects.requireNonNull(records, "records");
         if (records.isEmpty()) return;
         Map<String, byte[]> staged = new LinkedHashMap<>(records.size());
@@ -111,13 +104,13 @@ public final class CompactFileReceiptStore implements ReceiptStore {
         if (!evictWhenFull && next.size() > capacity) {
             throw new IOException("store capacity reached");
         }
-        while (next.size() > capacity) next.remove(next.keySet().iterator().next());
+        evictEldest(next);
         persist(next);
         entries = next;
     }
 
     @Override public synchronized boolean delete(String key) throws IOException {
-        checkInterrupted();
+        ReceiptFiles.checkInterrupted();
         String hash = keyHashHex(key);
         if (!entries.containsKey(hash)) return false;
         Map<String, byte[]> next = copyAccessOrdered(entries);
@@ -128,16 +121,8 @@ public final class CompactFileReceiptStore implements ReceiptStore {
     }
 
     @Override public synchronized void clear() throws IOException {
-        checkInterrupted();
-        boolean fileExists;
-        try {
-            BasicFileAttributes attrs = Files.readAttributes(snapshotFile, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-            if (attrs.isSymbolicLink()) throw new IOException("Symbolic link snapshot rejected");
-            if (!attrs.isRegularFile()) throw new IOException("Non-regular snapshot rejected");
-            fileExists = true;
-        } catch (NoSuchFileException missing) {
-            fileExists = false;
-        }
+        ReceiptFiles.checkInterrupted();
+        boolean fileExists = ReceiptFiles.existsRegular(snapshotFile, LABEL);
         if (entries.isEmpty() && !fileExists) return;
         Map<String, byte[]> empty = new LinkedHashMap<>(16, 0.75f, true);
         persist(empty);
@@ -150,58 +135,22 @@ public final class CompactFileReceiptStore implements ReceiptStore {
         return copy;
     }
 
+    private void evictEldest(Map<String, byte[]> map) {
+        while (map.size() > capacity) map.remove(map.keySet().iterator().next());
+    }
+
     private void loadSnapshot() throws IOException {
-        checkInterrupted();
-        try {
-            BasicFileAttributes attrs = Files.readAttributes(snapshotFile, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-            if (attrs.isSymbolicLink()) throw new IOException("Symbolic link snapshot rejected");
-            if (!attrs.isRegularFile()) throw new IOException("Non-regular snapshot rejected");
-        } catch (NoSuchFileException missing) {
-            return;
-        }
-        final byte[] raw;
-        final int rawLength;
-        try (FileChannel channel = FileChannel.open(snapshotFile, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
-            long fileSize = channel.size();
-            if (fileSize < 0 || fileSize > MAX_FILE_BYTES) throw new IOException("snapshot too large");
-            int initial = (int) Math.min(MAX_FILE_BYTES + 1L, fileSize + 1L);
-            ByteBuffer buffer = ByteBuffer.allocate(Math.max(initial, 64));
-            ByteArrayOutputStream overflow = null;
-            while (true) {
-                checkInterrupted();
-                int n = channel.read(buffer);
-                if (n == -1) break;
-                if (n == 0) continue;
-                if (overflow != null) {
-                    if (overflow.size() + buffer.position() > MAX_FILE_BYTES) throw new IOException("snapshot too large");
-                    overflow.write(buffer.array(), 0, buffer.position());
-                    buffer.clear();
-                } else if (!buffer.hasRemaining()) {
-                    if (buffer.position() > MAX_FILE_BYTES) throw new IOException("snapshot too large");
-                    overflow = new ByteArrayOutputStream(Math.min(MAX_FILE_BYTES, Math.max(buffer.position() * 2, 4096)));
-                    overflow.write(buffer.array(), 0, buffer.position());
-                    int nextChunk = Math.min(MAX_FILE_BYTES - overflow.size() + 1, Math.max(buffer.capacity(), 4096));
-                    if (buffer.capacity() < nextChunk) buffer = ByteBuffer.allocate(nextChunk);
-                    else buffer.clear();
-                }
-            }
-            if (overflow != null) {
-                raw = overflow.toByteArray();
-                rawLength = raw.length;
-            } else {
-                if (buffer.position() > MAX_FILE_BYTES) throw new IOException("snapshot too large");
-                raw = buffer.array();
-                rawLength = buffer.position();
-            }
-        } catch (NoSuchFileException missing) {
-            return;
-        }
+        ReceiptFiles.checkInterrupted();
+        ByteBuffer content = ReceiptFiles.read(snapshotFile, MAX_FILE_BYTES, LABEL);
+        if (content == null) return;
+        byte[] raw = content.array();
+        int rawLength = content.limit();
         if (rawLength < HEADER_BYTES + TRAILER_BYTES) throw new IOException("corrupt snapshot: truncated header");
         for (int i = 0; i < MAGIC.length; i++) {
             if (raw[i] != MAGIC[i]) throw new IOException("corrupt snapshot: invalid magic");
         }
         int payloadLen = rawLength - TRAILER_BYTES;
-        byte[] expectedDigest = sha256(raw, 0, payloadLen);
+        byte[] expectedDigest = sha256(raw, payloadLen);
         for (int i = 0; i < TRAILER_BYTES; i++) {
             if (raw[payloadLen + i] != expectedDigest[i]) throw new IOException("corrupt snapshot: checksum mismatch");
         }
@@ -209,11 +158,13 @@ public final class CompactFileReceiptStore implements ReceiptStore {
         short version = buf.getShort();
         if (version != FORMAT_VERSION) throw new IOException("unsupported snapshot format version: " + version);
         int count = buf.getInt();
-        if (count < 0 || count > capacity) throw new IOException("snapshot entry count out of bounds: " + count);
+        if (count < 0 || count > buf.remaining() / ENTRY_HEADER_BYTES || (!evictWhenFull && count > capacity)) {
+            throw new IOException("snapshot entry count out of bounds: " + count);
+        }
         Map<String, byte[]> loaded = new LinkedHashMap<>(Math.max(16, count * 2 + 1), 0.75f, true);
         byte[] keyBytes = new byte[KEY_HASH_BYTES];
         for (int i = 0; i < count; i++) {
-            if (buf.remaining() < KEY_HASH_BYTES + 4) throw new IOException("corrupt snapshot: truncated entry");
+            if (buf.remaining() < ENTRY_HEADER_BYTES) throw new IOException("corrupt snapshot: truncated entry");
             buf.get(keyBytes);
             int len = buf.getInt();
             if (len < 0 || len > BoundedJson.MAX_BYTES || buf.remaining() < len) {
@@ -221,24 +172,19 @@ public final class CompactFileReceiptStore implements ReceiptStore {
             }
             byte[] value = new byte[len];
             buf.get(value);
-            String keyHex = hex(keyBytes);
-            if (loaded.put(keyHex, value) != null) throw new IOException("corrupt snapshot: duplicate key");
+            if (loaded.put(CodeIdentities.hex(keyBytes), value) != null) throw new IOException("corrupt snapshot: duplicate key");
         }
         if (buf.hasRemaining()) throw new IOException("corrupt snapshot: trailing data");
+        // Snapshots are written eldest first, so this drops the least recently used entries.
+        evictEldest(loaded);
         entries = loaded;
     }
 
     private void persist(Map<String, byte[]> snapshot) throws IOException {
-        checkInterrupted();
-        try {
-            BasicFileAttributes attrs = Files.readAttributes(snapshotFile, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-            if (attrs.isSymbolicLink()) throw new IOException("Symbolic link snapshot rejected");
-            if (!attrs.isRegularFile()) throw new IOException("Non-regular snapshot rejected");
-        } catch (NoSuchFileException ignored) {
-            // new snapshot file
-        }
+        ReceiptFiles.checkInterrupted();
+        ReceiptFiles.existsRegular(snapshotFile, LABEL);
         long payloadSize = HEADER_BYTES;
-        for (byte[] value : snapshot.values()) payloadSize += KEY_HASH_BYTES + 4L + value.length;
+        for (byte[] value : snapshot.values()) payloadSize += (long) ENTRY_HEADER_BYTES + value.length;
         if (payloadSize + TRAILER_BYTES > MAX_FILE_BYTES) throw new IOException("snapshot too large");
         ByteBuffer out = ByteBuffer.allocate((int) (payloadSize + TRAILER_BYTES));
         out.put(MAGIC);
@@ -250,37 +196,8 @@ public final class CompactFileReceiptStore implements ReceiptStore {
             out.putInt(value.length);
             out.put(value);
         }
-        byte[] digest = sha256(out.array(), 0, (int) payloadSize);
-        out.put(digest);
-        out.flip();
-
-        Path temporary = Files.createTempFile(directory, ".receipts-", ".tmp");
-        boolean moved = false;
-        Throwable primary = null;
-        try {
-            try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
-                while (out.hasRemaining()) {
-                    checkInterrupted();
-                    channel.write(out);
-                }
-                channel.force(true);
-            }
-            checkInterrupted();
-            Files.move(temporary, snapshotFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            moved = true;
-        } catch (Throwable failure) {
-            primary = failure;
-            throw failure;
-        } finally {
-            if (!moved) {
-                try {
-                    Files.deleteIfExists(temporary);
-                } catch (Throwable cleanup) {
-                    if (primary != null && primary != cleanup) primary.addSuppressed(cleanup);
-                    else if (primary == null) throw cleanup;
-                }
-            }
-        }
+        out.put(sha256(out.array(), (int) payloadSize));
+        ReceiptFiles.replace(directory, snapshotFile, out.array(), TEMPORARY_PREFIX);
     }
 
     private static String keyHashHex(String key) {
@@ -288,24 +205,10 @@ public final class CompactFileReceiptStore implements ReceiptStore {
         return CodeIdentities.sha256(key.getBytes(StandardCharsets.UTF_8));
     }
 
-    private static byte[] sha256(byte[] data, int offset, int length) {
-        try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            md.update(data, offset, length);
-            return md.digest();
-        } catch (NoSuchAlgorithmException impossible) {
-            throw new AssertionError(impossible);
-        }
-    }
-
-    private static String hex(byte[] bytes) {
-        char[] chars = new char[bytes.length * 2];
-        for (int i = 0; i < bytes.length; i++) {
-            int b = bytes[i] & 0xff;
-            chars[i * 2] = HEX[b >>> 4];
-            chars[i * 2 + 1] = HEX[b & 0x0f];
-        }
-        return new String(chars);
+    private static byte[] sha256(byte[] data, int length) {
+        MessageDigest digest = CodeIdentities.digest();
+        digest.update(data, 0, length);
+        return digest.digest();
     }
 
     private static byte[] unhex(String hex) {
@@ -324,9 +227,5 @@ public final class CompactFileReceiptStore implements ReceiptStore {
         if (c >= '0' && c <= '9') return c - '0';
         if (c >= 'a' && c <= 'f') return c - 'a' + 10;
         return -1;
-    }
-
-    private static void checkInterrupted() throws InterruptedIOException {
-        if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("receipt IO interrupted");
     }
 }

@@ -687,6 +687,41 @@ public final class DiagnosticsContractTest {
                     deleteRecursively(dir);
                 }
             });
+            run("file_stores_smaller_capacity_leftovers_and_non_regular_read", () -> {
+                Path root = Files.createTempDirectory(output.toAbsolutePath().getParent(), "store-reopen-");
+                try {
+                    Path fileDir = root.resolve("file");
+                    FileReceiptStore larger = new FileReceiptStore(fileDir, 3);
+                    for (String key : Arrays.asList("k1", "k2", "k3")) larger.write(key, new byte[]{1});
+                    Path fileLeftover = Files.write(fileDir.resolve(".receipt-abc.tmp"), new byte[]{1});
+                    FileReceiptStore smaller = new FileReceiptStore(fileDir, 2);
+                    check(!Files.exists(fileLeftover), "file leftover removed");
+                    reject(IOException.class, () -> smaller.write("k4", new byte[]{4}));
+                    check(smaller.delete("k1"), "delete from over-full store");
+                    reject(IOException.class, () -> smaller.write("k4", new byte[]{4}));
+                    check(smaller.delete("k2"), "delete below capacity");
+                    smaller.write("k4", new byte[]{4});
+                    check(smaller.read("k3").isPresent() && smaller.read("k4").isPresent(), "admitted below capacity");
+                    Files.createDirectory(fileDir.resolve(CodeIdentities.sha256("dir".getBytes(StandardCharsets.UTF_8)) + ".json"));
+                    IOException nonRegular = reject(IOException.class, () -> smaller.read("dir"));
+                    check("Non-regular record rejected".equals(nonRegular.getMessage()), "non-regular read message");
+
+                    Path compactDir = root.resolve("compact");
+                    CompactFileReceiptStore full = new CompactFileReceiptStore(compactDir, 3);
+                    for (String key : Arrays.asList("k1", "k2", "k3")) full.write(key, new byte[]{1});
+                    Path compactLeftover = Files.write(compactDir.resolve(".receipts-abc.tmp"), new byte[]{1});
+                    reject(IOException.class, () -> new CompactFileReceiptStore(compactDir, 2, false));
+                    check(!Files.exists(compactLeftover), "compact leftover removed");
+                    CompactFileReceiptStore shrunk = new CompactFileReceiptStore(compactDir, 2);
+                    check(shrunk.size() == 2 && !shrunk.read("k1").isPresent(), "eldest dropped on smaller capacity");
+                    check(shrunk.read("k2").isPresent() && shrunk.read("k3").isPresent(), "newest kept on smaller capacity");
+                    shrunk.write("k4", new byte[]{4});
+                    CompactFileReceiptStore strict = new CompactFileReceiptStore(compactDir, 2, false);
+                    check(strict.size() == 2 && strict.read("k3").isPresent() && strict.read("k4").isPresent(), "shrunk snapshot persisted");
+                } finally {
+                    deleteRecursively(root);
+                }
+            });
             run("independent_verifier_direct_exact_and_missing_param_fallback", () -> {
                 ClassLoader loader = DiagnosticsContractTest.class.getClassLoader();
                 MemberDescriptor missingParam = MemberDescriptor.method(Target.class.getName(), "nonexistent", "V", "Lno/such/MissingParam;");
