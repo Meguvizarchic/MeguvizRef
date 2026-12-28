@@ -20,10 +20,17 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 
 def package(version):
-    if version != (ROOT / "gradle.properties").read_text().split("meguviz.version=", 1)[1].splitlines()[0]:
+    if version != (ROOT / "gradle.properties").read_text(encoding="utf-8").split("meguviz.version=", 1)[1].splitlines()[0]:
         raise ValueError("Release version differs from source")
     output = ROOT / "build/release"
-    output.mkdir(parents=True, exist_ok=True)
+    if output.exists():
+        for entry in output.iterdir():
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+    else:
+        output.mkdir(parents=True, exist_ok=True)
     repository = ROOT / "build/local-maven"
     selected = []
     publications = {}
@@ -36,25 +43,40 @@ def package(version):
             raise ValueError(f"Missing publication: {artifact}")
         pom = ET.parse(files[2])
         expected = [] if module == "core" else [("io.github.jichuo1.meguviz", "meguviz-ref-core", version)]
-        actual = [(d.findtext("{*}groupId"), d.findtext("{*}artifactId"), d.findtext("{*}version")) for d in pom.findall(".//{*}dependency")]
+        actual = [(d.findtext("{*}groupId"), d.findtext("{*}artifactId"), d.findtext("{*}version")) for d in pom.findall("./{*}dependencies/{*}dependency")]
         if actual != expected or not pom.findtext(".//{*}license/{*}name"):
             raise ValueError(f"Invalid POM metadata/dependencies: {artifact}: {actual}")
+        expected_notices = {
+            "META-INF/LICENSE": (ROOT / "LICENSE").read_bytes(),
+            f"META-INF/licenses/{artifact}/LICENSE-APACHENC": (ROOT / "LICENSE-APACHENC").read_bytes(),
+            "META-INF/NOTICE": (ROOT / "NOTICE").read_bytes(),
+        }
         with zipfile.ZipFile(files[0]) as archive:
             names = archive.namelist()
             if not ("classes.jar" in names if module == "android" else any(n.endswith(".class") for n in names)):
                 raise ValueError(f"Empty publication: {artifact}")
             if module == "android":
                 with zipfile.ZipFile(io.BytesIO(archive.read("classes.jar"))) as classes:
-                    names = classes.namelist()
-            if not {"META-INF/LICENSE", "META-INF/NOTICE"}.issubset(names):
-                raise ValueError(f"Missing license notices: {artifact}")
+                    class_names = set(classes.namelist())
+                    if not set(expected_notices).issubset(class_names):
+                        raise ValueError(f"Missing license notices: {artifact}")
+                    for entry_name, expected_bytes in expected_notices.items():
+                        if classes.read(entry_name) != expected_bytes:
+                            raise ValueError(f"Outdated license notice {entry_name}: {artifact}")
+            else:
+                name_set = set(names)
+                if not set(expected_notices).issubset(name_set):
+                    raise ValueError(f"Missing license notices: {artifact}")
+                for entry_name, expected_bytes in expected_notices.items():
+                    if archive.read(entry_name) != expected_bytes:
+                        raise ValueError(f"Outdated license notice {entry_name}: {artifact}")
         selected.extend(files)
         publications[artifact] = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, encoding="utf-8").strip()
     manifest = {"version": version, "commit": revision, "publications": publications,
                 "runtime_scope": "JVM Java17+, Android API27+; no assertion of every host feature or device",
-                "repository": "https://github.com/jichuo1/MeguvizRef"}
-    (output / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+                "repository": "https://github.com/Meguvizarchic/MeguvizRef"}
+    (output / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     archive_path = output / f"meguviz-ref-{version}-maven.zip"
     with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(selected):
@@ -62,7 +84,7 @@ def package(version):
     for path in selected:
         shutil.copy2(path, output / path.name)
     checksums = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in sorted(output.iterdir()) if p.is_file() and p.name != "SHA256SUMS"]
-    (output / "SHA256SUMS").write_text("\n".join(checksums) + "\n")
+    (output / "SHA256SUMS").write_text("\n".join(checksums) + "\n", encoding="utf-8")
     print(f"Packaged {len(selected)} Maven files for {version} at {revision}")
 
 if __name__ == "__main__":
