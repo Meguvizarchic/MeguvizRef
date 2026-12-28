@@ -367,6 +367,51 @@ public final class CoreContractTest {
                 scope.advanceCodeEpoch("schema lru baseline"); eq(0L, scope.diagnostics().get("schemas")); eq(0L, scope.diagnostics().get("parameterReads"));
             }
         });
+        test("whole-table-schemas-from-second-read", () -> {
+            for (MemberKind kind : MemberKind.values()) try (CodeScope scope = CodeScope.open(LOADER, AccessPolicy.PRESERVE_JAVA_ACCESS, 16384)) {
+                QuerySpec table = QuerySpec.builder(Target.class, kind).selection(Selection.ALL).resultLimit(16384).build();
+                RawResolution first = scope.resolveRaw(table);
+                long count = first.members().size(), reads = kind == MemberKind.FIELD ? 0L : count;
+                check(count > 0 && first.receipt().coverage().complete(), "whole table " + kind);
+                eq(0L, scope.diagnostics().get("schemas")); eq(0L, scope.diagnostics().get("parameterReads"));
+                List<MemberDescriptor> expected = new ArrayList<>();
+                for (Member member : first.members()) expected.add(MemberDescriptor.from(member));
+                eq(expected, first.receipt().descriptors());
+                for (int read = 2; read <= 3; read++) {
+                    RawResolution again = scope.resolveRaw(table);
+                    eq(first.members(), again.members()); eq(expected, again.receipt().descriptors()); eq(first.status(), again.status());
+                    eq(count, scope.diagnostics().get("schemas")); eq(reads, scope.diagnostics().get("parameterReads"));
+                }
+            }
+        });
+        test("unnamed-all-query-applies-type-conditions-on-first-read", () -> {
+            Method[] declared = ArrayList.class.getDeclaredMethods();
+            for (String condition : new String[]{"returns", "assignable", "parameters", "arguments"}) try (CodeScope scope = CodeScope.open(LOADER)) {
+                QuerySpec.Builder builder = QuerySpec.builder(ArrayList.class, MemberKind.METHOD).selection(Selection.ALL).resultLimit(16384);
+                List<Member> expected = new ArrayList<>();
+                for (Method method : declared) {
+                    Class<?>[] types = method.getParameterTypes();
+                    boolean accepted;
+                    switch (condition) {
+                        case "returns": accepted = method.getReturnType() == boolean.class; break;
+                        case "assignable": accepted = Collection.class.isAssignableFrom(method.getReturnType()); break;
+                        case "parameters": accepted = Arrays.equals(types, new Class<?>[]{int.class}); break;
+                        default: accepted = types.length == 1 && CompatibilityPolicy.JAVA_INVOCATION.accepts(types[0], String.class);
+                    }
+                    if (accepted) expected.add(method);
+                }
+                switch (condition) {
+                    case "returns": builder.returns(boolean.class); break;
+                    case "assignable": builder.returnAssignableTo(Collection.class); break;
+                    case "parameters": builder.parameters(int.class); break;
+                    default: builder.arguments(CompatibilityPolicy.JAVA_INVOCATION, "a");
+                }
+                QuerySpec query = builder.build();
+                check(!expected.isEmpty() && expected.size() < declared.length, "selective condition " + condition);
+                eq(new HashSet<>(expected), new HashSet<>(scope.resolveRaw(query).members()));
+                eq(new HashSet<>(expected), new HashSet<>(scope.resolveRaw(query).members()));
+            }
+        });
         test("close-releases-owned-graphs", () -> { CodeScope scope = CodeScope.open(LOADER); scope.resolve(QuerySpec.exact(descriptor("zero", "I"))); scope.close(); eq(0L, scope.diagnostics().get("bindings")); eq(0L, scope.diagnostics().get("schemas")); eq(0L, scope.diagnostics().get("cachedQueries")); check(!scope.usesLoader(LOADER), "closed identity"); Field loader = CodeScope.class.getDeclaredField("loader"); loader.setAccessible(true); eq(null, loader.get(scope)); });
         test("MVX-L03-two-loader-identity", () -> {
             try (URLClassLoader a = isolated(fixtures); URLClassLoader b = isolated(fixtures); CodeScope one = CodeScope.open(a); CodeScope two = CodeScope.open(b)) {

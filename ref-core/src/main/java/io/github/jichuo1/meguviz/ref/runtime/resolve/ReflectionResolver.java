@@ -290,8 +290,12 @@ public final class ReflectionResolver {
             String reason = "complete_visible_universe";
             Throwable cause = null;
             Class<?>[] parameters = query.parameterClasses(), arguments = query.argumentClasses();
+            boolean wholeTable = query.selection() == Selection.ALL && query.name() == null && parameters == null && arguments == null
+                    && query.returnClass() == null && query.returnAssignableTo() == null;
             for (Class<?> current = owner; current != null; current = current.getSuperclass()) {
                 if (++depth > query.depthLimit()) { complete = false; reason = "hierarchy_budget"; break; }
+                // Most whole tables are read once, so schemas are only kept from the second read on.
+                boolean describeOnly = wholeTable && !tableCached(current, query);
                 Member[] members;
                 try { members = table(current, query); }
                 catch (LinkageError e) { complete = false; reason = "signature_linkage_failure"; cause = e; break; }
@@ -302,10 +306,15 @@ public final class ReflectionResolver {
                     inspected++;
                     try {
                         if (!cheapMatches(member, query)) continue;
-                        MethodSchema schema = schema(member);
-                        if (!matches(schema, query, parameters, arguments)) continue;
+                        MemberDescriptor descriptor;
+                        if (describeOnly) descriptor = MemberDescriptor.from(member);
+                        else {
+                            MethodSchema schema = schema(member);
+                            if (!matches(schema, query, parameters, arguments)) continue;
+                            descriptor = schema.descriptor();
+                        }
                         if (query.selection() == Selection.FIRST) {
-                            return select(query, Collections.singletonList(new Entry(member, schema.descriptor())), false, inspected, complete ? "first_in_reflection_order" : reason, cause);
+                            return select(query, Collections.singletonList(new Entry(member, descriptor)), false, inspected, complete ? "first_in_reflection_order" : reason, cause);
                         }
                         if (matches == null) {
                             matches = new ArrayList<>(query.selection() == Selection.UNIQUE ? 2 : query.name() != null ? 10 : Math.min(members.length, query.resultLimit()));
@@ -318,7 +327,7 @@ public final class ReflectionResolver {
                             }
                             if (!accepted.add(member)) continue;
                         }
-                        matches.add(new Entry(member, schema.descriptor()));
+                        matches.add(new Entry(member, descriptor));
                     } catch (LinkageError | IllegalArgumentException e) { complete = false; reason = "candidate_signature_unknown"; cause = e; continue; }
                     if (query.selection() == Selection.UNIQUE && matches.size() == 2) return select(query, matches, false, inspected, "multiple_matches", cause);
                     if (query.selection() == Selection.ALL && matches.size() == query.resultLimit()) {
@@ -334,6 +343,9 @@ public final class ReflectionResolver {
         } finally {
             if (inspected != 0) candidateChecks.addAndGet(inspected);
         }
+    }
+    private synchronized boolean tableCached(Class<?> owner, QuerySpec query) {
+        return tables.containsKey(new TableKey(owner, TableKey.shape(query.kind(), query.hierarchy() == Hierarchy.JAVA_PUBLIC)));
     }
     /** Cached structural enumeration; the arrays are never mutated or handed to callers. */
     private Member[] table(Class<?> owner, QuerySpec query) {
