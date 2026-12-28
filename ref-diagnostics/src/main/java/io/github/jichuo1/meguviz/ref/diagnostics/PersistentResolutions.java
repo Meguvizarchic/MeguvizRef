@@ -35,7 +35,7 @@ public final class PersistentResolutions {
             Optional<byte[]> bytes = store.read(key);
             if (!bytes.isPresent()) return result(Status.MISS, "no_record");
             record = ReceiptJson.decode(bytes.get());
-        } catch (java.io.InterruptedIOException interrupted) { return result(Status.CANCELLED, "interrupted"); }
+        } catch (java.io.InterruptedIOException | java.nio.channels.ClosedByInterruptException interrupted) { return result(Status.CANCELLED, "interrupted"); }
         catch (IOException failure) { return result(Status.IO_FAILURE, failure.getClass().getName()); }
         catch (IllegalArgumentException invalid) { return result(Status.INVALID_RECORD, invalid.getMessage()); }
         if (!record.identity().matchesStrong(current)) return result(Status.STALE_IDENTITY, "content_or_loading_configuration_changed");

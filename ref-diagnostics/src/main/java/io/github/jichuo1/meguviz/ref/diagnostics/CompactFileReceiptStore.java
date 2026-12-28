@@ -14,6 +14,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -137,6 +138,13 @@ public final class CompactFileReceiptStore implements ReceiptStore {
 
     private void evictEldest(Map<String, byte[]> map) {
         while (map.size() > capacity) map.remove(map.keySet().iterator().next());
+        if (!evictWhenFull) return;
+        long size = HEADER_BYTES + TRAILER_BYTES;
+        for (byte[] value : map.values()) size += (long) ENTRY_HEADER_BYTES + value.length;
+        for (Iterator<byte[]> eldest = map.values().iterator(); size > MAX_FILE_BYTES; ) {
+            size -= (long) ENTRY_HEADER_BYTES + eldest.next().length;
+            eldest.remove();
+        }
     }
 
     private void loadSnapshot() throws IOException {

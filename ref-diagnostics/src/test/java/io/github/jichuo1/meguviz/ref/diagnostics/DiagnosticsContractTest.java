@@ -434,6 +434,7 @@ public final class DiagnosticsContractTest {
                         Files.createSymbolicLink(symFile, outside);
                         fileLinked = true;
                     } catch (UnsupportedOperationException | SecurityException | IOException unavailable) {
+                        System.out.println("SKIPPED file symlink checks: " + unavailable);
                     }
                     if (fileLinked) {
                         reject(IOException.class, () -> symStore.write("sym", new byte[]{'{', '}'}));
@@ -446,12 +447,55 @@ public final class DiagnosticsContractTest {
                         Files.createSymbolicLink(dirLink, symDir);
                         dirLinked = true;
                     } catch (UnsupportedOperationException | SecurityException | IOException unavailable) {
+                        System.out.println("SKIPPED directory symlink check: " + unavailable);
                     }
                     if (dirLinked) {
                         reject(IOException.class, () -> new FileReceiptStore(dirLink, 1));
                     }
                 } finally {
                     deleteRecursively(root);
+                }
+            });
+            run("restore_maps_channel_interrupt_to_cancelled", () -> {
+                Path file = Files.createTempFile(output.toAbsolutePath().getParent(), "interrupt-", ".bin");
+                io.github.jichuo1.meguviz.ref.spi.ReceiptStore store = new io.github.jichuo1.meguviz.ref.spi.ReceiptStore() {
+                    @Override public java.util.Optional<byte[]> read(String key) throws IOException {
+                        try (java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(file)) {
+                            Thread.currentThread().interrupt();
+                            channel.size();
+                            return java.util.Optional.empty();
+                        }
+                    }
+                    @Override public void write(String key, byte[] record) { }
+                };
+                try (CodeScope scope = CodeScope.open(Target.class.getClassLoader())) {
+                    PersistentResolutions.LoadResult result = PersistentResolutions.restore(store, "k", IDENTITY, POLICY, Target.class.getClassLoader(), scope);
+                    check(result.status() == PersistentResolutions.Status.CANCELLED, "channel interrupt cancelled");
+                    check("interrupted".equals(result.reason()), "channel interrupt reason");
+                    check(Thread.currentThread().isInterrupted(), "channel interrupt retained");
+                } finally {
+                    Thread.interrupted();
+                    Files.delete(file);
+                }
+            });
+            run("compact_store_lru_evicts_by_snapshot_size", () -> {
+                Path directory = Files.createTempDirectory(output.toAbsolutePath().getParent(), "compact-size-");
+                try {
+                    byte[] value = new byte[BoundedJson.MAX_BYTES];
+                    Map<String, byte[]> batch = new LinkedHashMap<>();
+                    for (int i = 0; i < 511; i++) batch.put("k" + i, value);
+                    CompactFileReceiptStore store = new CompactFileReceiptStore(directory, 10000);
+                    store.writeAll(batch);
+                    check(store.size() == 511, "511 full records fit");
+                    store.write("new", value);
+                    check(store.size() == 511 && store.read("new").isPresent() && !store.read("k0").isPresent() && store.read("k1").isPresent(), "eldest evicted by size");
+                    check(new CompactFileReceiptStore(directory, 10000).size() == 511, "reopened after size eviction");
+                    CompactFileReceiptStore strict = new CompactFileReceiptStore(directory, 10000, false);
+                    IOException full = reject(IOException.class, () -> strict.write("another", value));
+                    check("snapshot too large".equals(full.getMessage()), "fail-closed store still rejects");
+                    check(strict.size() == 511 && !strict.read("another").isPresent(), "rejected write leaves entries");
+                } finally {
+                    deleteRecursively(directory);
                 }
             });
             run("code_identities_hash_files_interruption_prevalidation_and_reuse", () -> {
