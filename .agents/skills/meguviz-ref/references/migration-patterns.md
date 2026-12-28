@@ -101,7 +101,7 @@ try (CodeScope scope = CodeScope.open(appLoader, AccessPolicy.PRESERVE_JAVA_ACCE
 
 ## 2. 生命周期、并发与所有权规则
 
-- **无锁调用与分段计数**：`MethodPlan.call`、`FieldPlan.get/set` 与 `ConstructorPlan.create` 不进入作用域监视锁；并发竞争时作用域会一次性切换为按线程散列的 128 字节填充计数单元。
+- **无锁调用与分段计数**：`MethodPlan.call`、`FieldPlan.get/set` 与 `ConstructorPlan.create` 不进入作用域监视锁；并发竞争时作用域会一次性切换为按线程 ID 选用、彼此隔开的计数单元。
 - **`close()` 排空约定**：`CodeScope.close()` 先拒绝新调用和解析，再对已在途的调用排空；它不阻塞等待正在执行的目标方法返回。若有已注册的 `ProviderRegistry`，最后一个排空退出的工作线程或无在途时的 `close()` 会执行 Provider 关闭。
 - **单飞等待（single-flight）**：同一未命中查询并发执行时共享一次解析，等待超时默认为 `2000 ms`（1.2.3 起可通过 `CodeScope.Options.withSingleFlightTimeoutMillis` 在 `1..600000 ms` 范围配置），并发在途查询数上限为 `min(capacity, 256)`。等待者线程被中断时返回 `CANCELLED`，且 `receipt().interruptionOrigin()` 为 `SINGLE_FLIGHT_WAITER`。
 - **容量限制**：默认容量 `4096` 分别约束查询/schema/类型缓存、成员表缓存保留的 `Member` 引用总数、可选的独立 `rawCacheMap` 以及已发布的 `binding` 数量。新绑定超出上限会返回 `PARTIAL`（原因为 `binding_capacity`），不会驱逐已发布的绑定。
