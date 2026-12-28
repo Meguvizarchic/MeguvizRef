@@ -72,6 +72,7 @@ public final class ReceiptJson {
         json.put("status", receipt.status().name());
         json.put("reason", receipt.reason());
         json.put("cause_type", receipt.causeType());
+        json.put("interruption_origin", receipt.interruptionOrigin().name());
         Map<String, Object> coverage = new LinkedHashMap<>();
         coverage.put("universe", receipt.coverage().universe());
         coverage.put("complete", receipt.coverage().complete());

@@ -25,6 +25,27 @@ public final class MemoryReceiptStore implements ReceiptStore {
         records.put(key, record.clone());
         while (records.size() > capacity) records.remove(records.keySet().iterator().next());
     }
+    @Override public synchronized boolean delete(String key) {
+        validateKey(key);
+        return records.remove(key) != null;
+    }
+    @Override public synchronized void clear() {
+        records.clear();
+    }
+    @Override public synchronized void writeAll(Map<String, byte[]> batch) {
+        Objects.requireNonNull(batch, "records");
+        Map<String, byte[]> validated = new LinkedHashMap<>(batch.size());
+        for (Map.Entry<String, byte[]> entry : batch.entrySet()) {
+            String key = entry.getKey();
+            byte[] value = entry.getValue();
+            validateKey(key);
+            Objects.requireNonNull(value, "record");
+            if (value.length > BoundedJson.MAX_BYTES) throw new IllegalArgumentException("record too large");
+            validated.put(key, value.clone());
+        }
+        records.putAll(validated);
+        while (records.size() > capacity) records.remove(records.keySet().iterator().next());
+    }
     static void validateCapacity(int capacity) {
         if (capacity < 1 || capacity > 10000) throw new IllegalArgumentException("capacity");
     }

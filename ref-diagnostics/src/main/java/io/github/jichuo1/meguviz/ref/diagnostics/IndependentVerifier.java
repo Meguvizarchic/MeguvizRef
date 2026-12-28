@@ -19,20 +19,69 @@ public final class IndependentVerifier {
     private static final String[] EMPTY_STRINGS = new String[0];
     private IndependentVerifier() { }
     public static Status verify(ClassLoader loader, MemberDescriptor descriptor, int required, int forbidden) {
+        Objects.requireNonNull(descriptor, "descriptor");
         try {
             Class<?> owner = Class.forName(descriptor.owner(), false, loader);
-            Member[] candidates;
-            if (descriptor.kind() == MemberKind.METHOD) candidates = owner.getDeclaredMethods();
-            else if (descriptor.kind() == MemberKind.FIELD) candidates = owner.getDeclaredFields();
-            else candidates = owner.getDeclaredConstructors();
-            for (Member candidate : candidates) {
-                if (same(candidate, descriptor)) {
-                    return (candidate.getModifiers() & required) == required && (candidate.getModifiers() & forbidden) == 0
-                            ? Status.VERIFIED : Status.MISMATCH;
+            MemberKind kind = descriptor.kind();
+            if (kind == MemberKind.FIELD) {
+                try {
+                    Field direct = owner.getDeclaredField(descriptor.name());
+                    if (typeMatches(direct.getType(), descriptor.type().value())) {
+                        return modifiersMatch(direct, required, forbidden) ? Status.VERIFIED : Status.MISMATCH;
+                    }
+                } catch (NoSuchFieldException absent) {
+                    return Status.MISMATCH;
+                }
+                return scanDeclared(owner.getDeclaredFields(), descriptor, required, forbidden);
+            }
+            Class<?>[] paramClasses = resolveParameters(owner, loader, descriptor);
+            if (paramClasses != null) {
+                if (kind == MemberKind.METHOD) {
+                    try {
+                        Method direct = owner.getDeclaredMethod(descriptor.name(), paramClasses);
+                        if (typeMatches(direct.getReturnType(), descriptor.type().value())) {
+                            return modifiersMatch(direct, required, forbidden) ? Status.VERIFIED : Status.MISMATCH;
+                        }
+                    } catch (NoSuchMethodException absent) {
+                        return Status.MISMATCH;
+                    }
+                    return scanDeclared(owner.getDeclaredMethods(), descriptor, required, forbidden);
+                }
+                try {
+                    Constructor<?> direct = owner.getDeclaredConstructor(paramClasses);
+                    return modifiersMatch(direct, required, forbidden) ? Status.VERIFIED : Status.MISMATCH;
+                } catch (NoSuchMethodException absent) {
+                    return Status.MISMATCH;
                 }
             }
-            return Status.MISMATCH;
+            Member[] candidates = kind == MemberKind.METHOD ? owner.getDeclaredMethods() : owner.getDeclaredConstructors();
+            return scanDeclared(candidates, descriptor, required, forbidden);
         } catch (ClassNotFoundException | LinkageError | SecurityException unavailable) { return Status.UNAVAILABLE; }
+    }
+    private static Status scanDeclared(Member[] candidates, MemberDescriptor descriptor, int required, int forbidden) {
+        for (Member candidate : candidates) {
+            if (same(candidate, descriptor)) {
+                return modifiersMatch(candidate, required, forbidden) ? Status.VERIFIED : Status.MISMATCH;
+            }
+        }
+        return Status.MISMATCH;
+    }
+    private static boolean modifiersMatch(Member member, int required, int forbidden) {
+        int modifiers = member.getModifiers();
+        return (modifiers & required) == required && (modifiers & forbidden) == 0;
+    }
+    private static Class<?>[] resolveParameters(Class<?> owner, ClassLoader scopeLoader, MemberDescriptor descriptor) {
+        int count = descriptor.parameters().size();
+        if (count == 0) return EMPTY_CLASSES;
+        ClassLoader ownerLoader;
+        try { ownerLoader = owner.getClassLoader(); }
+        catch (SecurityException denied) { return null; }
+        Class<?>[] resolved = new Class<?>[count];
+        for (int i = 0; i < count; i++) {
+            try { resolved[i] = descriptor.parameters().get(i).resolve(ownerLoader); }
+            catch (ClassNotFoundException | LinkageError | SecurityException fallback) { return null; }
+        }
+        return resolved;
     }
     /** Checks provider completeness against a caller-owned finite fixture universe, without accepting its complete flag. */
     public static Status verifyFiniteUniverse(Class<?> fixture, MemberKind kind, List<MemberDescriptor> expected) {

@@ -193,6 +193,14 @@ public final class DiagnosticsContractTest {
                 check("UNAVAILABLE".equals(parsed.get("status")), "explain status");
                 check("missing_member".equals(parsed.get("reason")), "explain reason");
                 check("java.lang.NoSuchMethodException".equals(parsed.get("cause_type")), "explain cause type");
+                check("UNKNOWN".equals(parsed.get("interruption_origin")), "explain interruption origin");
+                ResolutionReceipt waiterReceipt = new ResolutionReceipt(
+                        "q", Selection.EXACT, ResolutionStatus.CANCELLED, coverage,
+                        Collections.emptyList(), "wait_interrupted", null,
+                        ResolutionReceipt.InterruptionOrigin.SINGLE_FLIGHT_WAITER);
+                @SuppressWarnings("unchecked")
+                Map<String, Object> parsedWaiter = (Map<String, Object>) BoundedJson.decode(ReceiptJson.explain(waiterReceipt));
+                check("SINGLE_FLIGHT_WAITER".equals(parsedWaiter.get("interruption_origin")), "explain waiter origin");
                 @SuppressWarnings("unchecked")
                 Map<String, Object> decodedCoverage = (Map<String, Object>) parsed.get("coverage");
                 check("java-visible:fixture".equals(decodedCoverage.get("universe")), "coverage universe");
@@ -571,6 +579,119 @@ public final class DiagnosticsContractTest {
                 check(first.equals(record().queryFingerprint()), "equal across instances");
                 StoredResolution differentModifiers = new StoredResolution(IDENTITY, ECHO, POLICY, Modifier.PUBLIC, 0);
                 check(!first.equals(differentModifiers.queryFingerprint()), "modifiers included in fingerprint");
+            });
+            run("receipt_store_delete_clear_and_write_all", () -> {
+                MemoryReceiptStore mem = new MemoryReceiptStore(3);
+                Map<String, byte[]> batch = new LinkedHashMap<>();
+                batch.put("k1", new byte[]{1}); batch.put("k2", new byte[]{2}); batch.put("k3", new byte[]{3});
+                mem.writeAll(batch);
+                check(mem.read("k1").isPresent() && mem.read("k3").isPresent(), "mem writeAll");
+                check(mem.delete("k2") && !mem.delete("k2"), "mem delete");
+                check(!mem.read("k2").isPresent(), "mem deleted");
+                mem.clear();
+                check(!mem.read("k1").isPresent() && !mem.read("k3").isPresent(), "mem clear");
+                // Validation failure in writeAll does not partially mutate store.
+                mem.write("keep", new byte[]{9});
+                Map<String, byte[]> invalidBatch = new LinkedHashMap<>();
+                invalidBatch.put("good", new byte[]{1});
+                invalidBatch.put("bad\uD800", new byte[]{2});
+                reject(() -> mem.writeAll(invalidBatch));
+                check(mem.read("keep").isPresent() && !mem.read("good").isPresent(), "mem atomic validation");
+
+                Path dir = Files.createTempDirectory(output.toAbsolutePath().getParent(), "file-store-ops-");
+                try {
+                    FileReceiptStore fs = new FileReceiptStore(dir, 2);
+                    Map<String, byte[]> fsBatch = new LinkedHashMap<>();
+                    fsBatch.put("a", new byte[]{1, 2}); fsBatch.put("b", new byte[]{3, 4});
+                    fs.writeAll(fsBatch);
+                    check(fs.read("a").isPresent() && fs.read("b").isPresent(), "file writeAll");
+                    check(fs.delete("a") && !fs.delete("a"), "file delete frees slot");
+                    fs.write("c", new byte[]{5});
+                    check(fs.read("c").isPresent(), "slot reclaimed after delete");
+                    fs.clear();
+                    check(!fs.read("b").isPresent() && !fs.read("c").isPresent(), "file clear");
+                    fs.write("d", new byte[]{6});
+                    check(fs.read("d").isPresent(), "write after clear");
+                    Map<String, byte[]> overCap = new LinkedHashMap<>();
+                    overCap.put("x1", new byte[]{1}); overCap.put("x2", new byte[]{2});
+                    reject(IOException.class, () -> fs.writeAll(overCap));
+                    check(!fs.read("x1").isPresent(), "upfront capacity check avoids partial writes");
+                    // Existing directory at hashed path causes upfront rejection with zero partial writes.
+                    String dirKey = "dir-collision";
+                    Path fakeDir = dir.resolve(CodeIdentities.sha256(dirKey.getBytes(StandardCharsets.UTF_8)) + ".json");
+                    Files.createDirectory(fakeDir);
+                    Map<String, byte[]> mixedDir = new LinkedHashMap<>();
+                    mixedDir.put("good-key", new byte[]{7});
+                    mixedDir.put(dirKey, new byte[]{8});
+                    reject(IOException.class, () -> fs.writeAll(mixedDir));
+                    check(!fs.read("good-key").isPresent(), "upfront non-regular check avoids partial writes");
+                    Files.delete(fakeDir);
+                } finally {
+                    deleteRecursively(dir);
+                }
+                // Legacy custom ReceiptStore implementing only read/write inherits compatible default methods.
+                Map<String, byte[]> backing = new LinkedHashMap<>();
+                io.github.jichuo1.meguviz.ref.spi.ReceiptStore legacy = new io.github.jichuo1.meguviz.ref.spi.ReceiptStore() {
+                    @Override public java.util.Optional<byte[]> read(String key) { return java.util.Optional.ofNullable(backing.get(key)); }
+                    @Override public void write(String key, byte[] record) { backing.put(key, record.clone()); }
+                };
+                reject(UnsupportedOperationException.class, () -> legacy.delete("k"));
+                reject(UnsupportedOperationException.class, () -> legacy.clear());
+                reject(NullPointerException.class, () -> legacy.writeAll(null));
+                Map<String, byte[]> legacyBatch = new LinkedHashMap<>();
+                legacyBatch.put("a", new byte[]{1}); legacyBatch.put("b", new byte[]{2});
+                legacy.writeAll(legacyBatch);
+                check(legacy.read("a").isPresent() && legacy.read("b").isPresent(), "default writeAll delegates to write");
+            });
+            run("compact_file_receipt_store_batch_lru_reopen_and_corruption", () -> {
+                Path dir = Files.createTempDirectory(output.toAbsolutePath().getParent(), "compact-store-");
+                try {
+                    CompactFileReceiptStore store = new CompactFileReceiptStore(dir, 3);
+                    Map<String, byte[]> batch = new LinkedHashMap<>();
+                    byte[] encoded = ReceiptJson.encode(record());
+                    batch.put("k1", encoded); batch.put("k2", new byte[]{2, 3}); batch.put("k3", new byte[]{4, 5});
+                    store.writeAll(batch);
+                    check(store.size() == 3, "compact size 3");
+                    check(Arrays.equals(encoded, store.read("k1").get()), "compact read k1");
+                    // Touch k1 so k2 becomes eldest; adding k4 evicts k2 (LRU).
+                    store.write("k4", new byte[]{6, 7});
+                    check(store.size() == 3 && store.read("k1").isPresent() && !store.read("k2").isPresent() && store.read("k4").isPresent(), "compact LRU eviction");
+                    // Verify accessOrder=true survived entries=next replacement: read k3 -> k1 becomes eldest -> k5 evicts k1!
+                    check(store.read("k3").isPresent(), "touch k3");
+                    store.read("k4");
+                    store.write("k5", new byte[]{8, 9});
+                    check(!store.read("k1").isPresent() && store.read("k3").isPresent() && store.read("k4").isPresent() && store.read("k5").isPresent(), "compact preserves access-order after write");
+                    store.write("k1", encoded); // evicts k3; k1 back for reopen test
+                    // Reopen in fresh instance and restore via PersistentResolutions.
+                    CompactFileReceiptStore reopened = new CompactFileReceiptStore(dir, 3);
+                    check(reopened.size() == 3 && Arrays.equals(encoded, reopened.read("k1").get()), "reopened snapshot");
+                    try (CodeScope scope = CodeScope.open(Target.class.getClassLoader())) {
+                        PersistentResolutions.LoadResult lr = PersistentResolutions.restore(reopened, "k1", IDENTITY, POLICY, Target.class.getClassLoader(), scope);
+                        check(lr.status() == PersistentResolutions.Status.REBOUND, "compact persistent restore");
+                    }
+                    check(reopened.delete("k4") && !reopened.delete("k4") && reopened.size() == 2, "compact delete");
+                    reopened.clear();
+                    check(reopened.size() == 0 && !reopened.read("k1").isPresent(), "compact clear");
+                    // Strict fail-closed mode rejects capacity overflow without evicting.
+                    CompactFileReceiptStore strict = new CompactFileReceiptStore(dir, 1, false);
+                    strict.write("only", new byte[]{1});
+                    reject(IOException.class, () -> strict.write("second", new byte[]{2}));
+                    check(strict.read("only").isPresent(), "strict preserved");
+                    // Corrupt snapshot byte triggers fail-closed IOException on reopen.
+                    Path snap = dir.resolve("receipts.mvxr");
+                    byte[] raw = Files.readAllBytes(snap);
+                    raw[raw.length - 1] ^= 0x55;
+                    Files.write(snap, raw);
+                    reject(IOException.class, () -> new CompactFileReceiptStore(dir, 1));
+                } finally {
+                    deleteRecursively(dir);
+                }
+            });
+            run("independent_verifier_direct_exact_and_missing_param_fallback", () -> {
+                ClassLoader loader = DiagnosticsContractTest.class.getClassLoader();
+                MemberDescriptor missingParam = MemberDescriptor.method(Target.class.getName(), "nonexistent", "V", "Lno/such/MissingParam;");
+                check(IndependentVerifier.verify(loader, missingParam, 0, 0) == IndependentVerifier.Status.MISMATCH, "missing param class falls back cleanly to MISMATCH");
+                reject(NullPointerException.class, () -> IndependentVerifier.verify(loader, null, 0, 0));
             });
             Files.write(output, ("<testsuite name=\"DiagnosticsContractTest\" tests=\"" + tests + "\" failures=\"0\" errors=\"0\" skipped=\"0\">" + cases + "</testsuite>\n").getBytes(StandardCharsets.UTF_8));
             System.out.println("DiagnosticsContractTest: " + tests + " tests passed");

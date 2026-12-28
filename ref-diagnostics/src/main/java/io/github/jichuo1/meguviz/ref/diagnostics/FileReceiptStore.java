@@ -117,10 +117,84 @@ public final class FileReceiptStore implements ReceiptStore {
                 try {
                     Files.deleteIfExists(temporary);
                 } catch (Throwable cleanup) {
-                    if (primary != null) primary.addSuppressed(cleanup);
-                    else throw cleanup;
+                    if (primary != null && primary != cleanup) primary.addSuppressed(cleanup);
+                    else if (primary == null) throw cleanup;
                 }
             }
+        }
+    }
+    @Override public synchronized boolean delete(String key) throws IOException {
+        Path target = path(key);
+        checkInterrupted();
+        try {
+            BasicFileAttributes attrs = Files.readAttributes(target, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (attrs.isSymbolicLink()) throw new IOException("Symbolic link record rejected");
+            if (!attrs.isRegularFile()) throw new IOException("Non-regular record rejected");
+        } catch (NoSuchFileException missing) {
+            return false;
+        }
+        boolean deleted = Files.deleteIfExists(target);
+        if (deleted && knownCount > 0) knownCount--;
+        return deleted;
+    }
+    @Override public synchronized void clear() throws IOException {
+        checkInterrupted();
+        knownCount = -1;
+        try (DirectoryStream<Path> files = Files.newDirectoryStream(directory, "*.json")) {
+            for (Path entry : files) {
+                checkInterrupted();
+                BasicFileAttributes attrs;
+                try {
+                    attrs = Files.readAttributes(entry, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                } catch (NoSuchFileException ignored) {
+                    continue;
+                }
+                if (attrs.isSymbolicLink()) throw new IOException("Symbolic link record rejected");
+                if (!attrs.isRegularFile()) throw new IOException("Non-regular record rejected");
+                Files.deleteIfExists(entry);
+            }
+        }
+        knownCount = 0;
+    }
+    @Override public synchronized void writeAll(java.util.Map<String, byte[]> records) throws IOException {
+        Objects.requireNonNull(records, "records");
+        checkInterrupted();
+        if (records.isEmpty()) return;
+        java.util.Map<String, byte[]> validated = new java.util.LinkedHashMap<>(records.size());
+        java.util.Set<Path> newTargets = new java.util.HashSet<>();
+        for (java.util.Map.Entry<String, byte[]> entry : records.entrySet()) {
+            String key = entry.getKey();
+            byte[] value = entry.getValue();
+            Path target = path(key);
+            Objects.requireNonNull(value, "record");
+            if (value.length > BoundedJson.MAX_BYTES) throw new IOException("record too large");
+            try {
+                BasicFileAttributes attrs = Files.readAttributes(target, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                if (attrs.isSymbolicLink()) throw new IOException("Symbolic link record rejected");
+                if (!attrs.isRegularFile()) throw new IOException("Non-regular record rejected");
+            } catch (NoSuchFileException missing) {
+                newTargets.add(target);
+                if (newTargets.size() > capacity) throw new IOException("store capacity reached");
+            }
+            validated.put(key, value.clone());
+        }
+        if (!newTargets.isEmpty()) {
+            long incoming = newTargets.size();
+            if (knownCount < 0 || (long) knownCount + incoming > capacity) {
+                int count = 0;
+                try (DirectoryStream<Path> files = Files.newDirectoryStream(directory, "*.json")) {
+                    for (Path ignored : files) {
+                        if ((long) (++count) + incoming > capacity) {
+                            knownCount = -1;
+                            throw new IOException("store capacity reached");
+                        }
+                    }
+                }
+                knownCount = count;
+            }
+        }
+        for (java.util.Map.Entry<String, byte[]> entry : validated.entrySet()) {
+            write(entry.getKey(), entry.getValue());
         }
     }
     private Path path(String key) {

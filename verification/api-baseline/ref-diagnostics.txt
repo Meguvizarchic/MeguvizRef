@@ -2,11 +2,25 @@ Compiled from "CodeIdentities.java"
 public final class io.github.jichuo1.meguviz.ref.diagnostics.CodeIdentities {
   public static io.github.jichuo1.meguviz.ref.api.evidence.CodeIdentity hashFiles(java.util.Map<java.lang.String, java.nio.file.Path>, java.lang.String, java.lang.String) throws java.io.IOException;
 }
+Compiled from "CompactFileReceiptStore.java"
+public final class io.github.jichuo1.meguviz.ref.diagnostics.CompactFileReceiptStore implements io.github.jichuo1.meguviz.ref.spi.ReceiptStore {
+  public io.github.jichuo1.meguviz.ref.diagnostics.CompactFileReceiptStore(java.nio.file.Path, int) throws java.io.IOException;
+  public io.github.jichuo1.meguviz.ref.diagnostics.CompactFileReceiptStore(java.nio.file.Path, int, boolean) throws java.io.IOException;
+  public synchronized int size();
+  public synchronized java.util.Optional<byte[]> read(java.lang.String) throws java.io.IOException;
+  public synchronized void write(java.lang.String, byte[]) throws java.io.IOException;
+  public synchronized void writeAll(java.util.Map<java.lang.String, byte[]>) throws java.io.IOException;
+  public synchronized boolean delete(java.lang.String) throws java.io.IOException;
+  public synchronized void clear() throws java.io.IOException;
+}
 Compiled from "FileReceiptStore.java"
 public final class io.github.jichuo1.meguviz.ref.diagnostics.FileReceiptStore implements io.github.jichuo1.meguviz.ref.spi.ReceiptStore {
   public io.github.jichuo1.meguviz.ref.diagnostics.FileReceiptStore(java.nio.file.Path, int) throws java.io.IOException;
   public synchronized java.util.Optional<byte[]> read(java.lang.String) throws java.io.IOException;
   public synchronized void write(java.lang.String, byte[]) throws java.io.IOException;
+  public synchronized boolean delete(java.lang.String) throws java.io.IOException;
+  public synchronized void clear() throws java.io.IOException;
+  public synchronized void writeAll(java.util.Map<java.lang.String, byte[]>) throws java.io.IOException;
 }
 Compiled from "IndependentVerifier.java"
 public final class io.github.jichuo1.meguviz.ref.diagnostics.IndependentVerifier {
@@ -26,6 +40,9 @@ public final class io.github.jichuo1.meguviz.ref.diagnostics.MemoryReceiptStore 
   public io.github.jichuo1.meguviz.ref.diagnostics.MemoryReceiptStore(int);
   public synchronized java.util.Optional<byte[]> read(java.lang.String);
   public synchronized void write(java.lang.String, byte[]);
+  public synchronized boolean delete(java.lang.String);
+  public synchronized void clear();
+  public synchronized void writeAll(java.util.Map<java.lang.String, byte[]>);
 }
 Compiled from "PersistentResolutions.java"
 public final class io.github.jichuo1.meguviz.ref.diagnostics.PersistentResolutions {
