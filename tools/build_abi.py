@@ -10,9 +10,11 @@
 import argparse
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
+import urllib.parse
 from build_gate import ROOT, save, sha, published_artifact
 
 
@@ -37,29 +39,64 @@ def main():
     manifest = json.loads((target / "manifest.json").read_text(encoding="utf-8"))
     for kind in ("java", "kotlin"):
         if sha(target / f"{kind}-client.jar") != manifest[f"{kind}_client_sha256"]: raise ValueError("Frozen client modified")
+    manifest12 = json.loads((target / "manifest-1.2.json").read_text(encoding="utf-8"))
+    for kind in ("java", "kotlin"):
+        if sha(target / f"{kind}-client-1.2.jar") != manifest12[f"{kind}_client_sha256"]: raise ValueError("Frozen 1.2 client modified")
     core = published_artifact("core", args.version)
-    extra = [
-        x.strip()
-        for x in (ROOT / "samples/kotlin-consumer/build/runtime-classpath.txt").read_text(encoding="utf-8").split(os.pathsep)
-        if x.strip() and "meguviz-ref-core" not in x
-    ]
+    core_sha = sha(core)
+    diagnostics = published_artifact("diagnostics", args.version)
+    extra = []
+    for raw_entry in (ROOT / "samples/kotlin-consumer/build/runtime-classpath.txt").read_text(encoding="utf-8").split(os.pathsep):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        p = Path(entry)
+        if p.name.startswith("meguviz-ref-"):
+            continue
+        if not p.is_file():
+            raise ValueError(f"Missing Kotlin runtime dependency on classpath: {entry}")
+        extra.append(str(p))
     env = {k: v for k, v in os.environ.items() if k not in ("JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS")}
     directory = ROOT / "build/abi-run"
     directory.mkdir(parents=True, exist_ok=True)
+    old_java_json = directory / "old-java.json"
+    if old_java_json.exists():
+        old_java_json.unlink()
     logs = []
     total_tests = 0
-    for kind, main_class in (("java", "example.Consumer"), ("kotlin", "example.KotlinConsumerKt")):
-        cp = os.pathsep.join([str(target / f"{kind}-client.jar"), str(core), *extra])
-        command = ["java", "-cp", cp, main_class]
-        if kind == "java": command.append(str(directory / "old-java.json"))
+    runs = (
+        ("java-0.1", target / "java-client.jar", "example.Consumer", [str(core)], [str(old_java_json)]),
+        ("kotlin-0.1", target / "kotlin-client.jar", "example.KotlinConsumerKt", [str(core), *extra], []),
+        ("java-1.2", target / "java-client-1.2.jar", "compat12.JavaClient12", [str(core), str(diagnostics)], []),
+        ("kotlin-1.2", target / "kotlin-client-1.2.jar", "example.KotlinConsumerKt", [str(core), *extra], []),
+    )
+    for label, client_jar, main_class, libs, cli_args in runs:
+        cp = os.pathsep.join([str(client_jar), *libs])
+        command = ["java", f"-Djava.io.tmpdir={directory}", "-cp", cp, main_class, *cli_args]
         run = subprocess.run(command, cwd=directory, env=env, text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=120)
-        logs.append({"client": kind, "exit_code": run.returncode, "stdout": run.stdout, "stderr": run.stderr})
-        if run.returncode: raise ValueError(f"Old client failed: {run.stdout} {run.stderr}")
+        logs.append({"client": label, "exit_code": run.returncode, "stdout": run.stdout, "stderr": run.stderr})
+        if run.returncode: raise ValueError(f"Old client {label} failed: {run.stdout} {run.stderr}")
         matches = re.findall(r"TESTS=(\d+)", run.stdout)
         if len(matches) != 1 or int(matches[0]) <= 0:
-            raise ValueError(f"Expected exactly one positive TESTS=<n> match from {kind} client; got {matches!r}")
+            raise ValueError(f"Expected exactly one positive TESTS=<n> match from {label} client; got {matches!r}")
         total_tests += int(matches[0])
-    save("verification/compatibility-clients/receipt.json", {"status": "passed", "tests": total_tests, "artifact_sha256": sha(core), "clients": manifest, "runs": logs})
+    if not old_java_json.is_file():
+        raise ValueError("Frozen java-0.1 client did not write old-java.json")
+    old_java_record = json.loads(old_java_json.read_text(encoding="utf-8"))
+    parsed_origin = urllib.parse.urlparse(old_java_record.get("origin", ""))
+    origin_raw = urllib.parse.unquote(parsed_origin.path)
+    origin_path = Path(origin_raw.lstrip("/") if os.name == "nt" else origin_raw)
+    if not origin_path.is_file() or sha(origin_path) != core_sha:
+        raise ValueError(f"Frozen java-0.1 client resolved unexpected core artifact: {old_java_record.get('origin')!r}")
+    save("verification/compatibility-clients/receipt.json", {
+        "status": "passed",
+        "tests": total_tests,
+        "artifact_sha256": core_sha,
+        "diagnostics_artifact_sha256": sha(diagnostics),
+        "clients": manifest,
+        "clients_1_2": manifest12,
+        "runs": logs,
+    })
     print(f"OLD COMPILED CLIENTS PASSED tests={total_tests}")
 
 

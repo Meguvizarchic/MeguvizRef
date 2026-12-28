@@ -12,12 +12,21 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+REQUIRED_ROOT_FILES = (
+    "build.gradle.kts", "settings.gradle.kts", "gradle.properties",
+    "gradlew", "gradlew.bat", "LICENSE", "LICENSE-APACHENC", "NOTICE",
+)
+
+
+def clean_jvm_env():
+    return {k: v for k, v in os.environ.items() if k not in ("JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS")}
 
 
 def sha(path):
@@ -29,13 +38,17 @@ def source_digest():
     for folder in ("ref-core", "ref-diagnostics", "ref-android", "samples", "tools", "benchmarks", "gradle", "test-fixtures"):
         for path in (ROOT / folder).rglob("*"):
             if path.is_file() and not any(p in ("build", ".gradle", ".kotlin", "__pycache__") for p in path.relative_to(ROOT).parts):
-                if path.suffix in (".java", ".kt", ".kts", ".py", ".toml", ".properties", ".pro", ".xml", ".jar", ".lockfile"):
+                if path.suffix in (".java", ".kt", ".kts", ".py", ".toml", ".properties", ".pro", ".xml", ".jar", ".lockfile") or "META-INF" in path.parts:
                     paths.append(path)
-    paths += [ROOT / name for name in ("build.gradle.kts", "settings.gradle.kts", "gradle.properties", "gradlew", "gradlew.bat")]
+    for name in REQUIRED_ROOT_FILES:
+        candidate = ROOT / name
+        if not candidate.is_file():
+            raise ValueError(f"Missing required root file: {name}")
+        paths.append(candidate)
     paths += list(ROOT.glob("*.lockfile"))
     paths += list((ROOT / "verification/api-baseline").glob("*.txt"))
     paths += list((ROOT / "verification").rglob("*.py"))
-    for name in ("manifest.json", "java-client.jar", "kotlin-client.jar"):
+    for name in ("manifest.json", "java-client.jar", "kotlin-client.jar", "manifest-1.2.json", "java-client-1.2.jar", "kotlin-client-1.2.jar"):
         candidate = ROOT / "verification/compatibility-clients" / name
         if candidate.exists(): paths.append(candidate)
     digest = hashlib.sha256()
@@ -114,23 +127,48 @@ def artifacts(version):
     return result
 
 
+def dump_jar_api(jar, module):
+    with zipfile.ZipFile(jar) as archive:
+        classes = sorted(n[:-6].replace("/", ".") for n in archive.namelist() if n.endswith(".class"))
+    raw = subprocess.run(["javap", "-classpath", str(jar), "-public", *classes], env=clean_jvm_env(), capture_output=True, text=True, encoding="utf-8", check=True).stdout
+    # Include public nested types and omit non-public implementation/anonymous classes.
+    blocks = raw.replace("\r\n", "\n").split("Compiled from ")
+    output = "".join("Compiled from " + block for block in blocks if any(line.startswith("public ") for line in block.splitlines()))
+    target = ROOT / f"build/api/ref-{module}.txt"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(output, encoding="utf-8", newline="\n")
+    baseline = ROOT / f"verification/api-baseline/ref-{module}.txt"
+    if not baseline.exists():
+        raise RuntimeError(f"Missing frozen API baseline: {baseline}")
+    if baseline.read_text(encoding="utf-8").replace("\r\n", "\n") != output:
+        raise ValueError(f"API differs from frozen baseline: {module}; explicit review required")
+
+
 def api_dump(version):
     for module in ("core", "diagnostics"):
         jar = ROOT / f"ref-{module}/build/libs/ref-{module}-{version}.jar"
-        with zipfile.ZipFile(jar) as archive:
-            classes = sorted(n[:-6].replace("/", ".") for n in archive.namelist() if n.endswith(".class"))
-        raw = subprocess.run(["javap", "-classpath", str(jar), "-public", *classes], capture_output=True, text=True, encoding="utf-8", check=True).stdout
-        # Include public nested types and omit non-public implementation/anonymous classes.
-        blocks = raw.split("Compiled from ")
-        output = "".join("Compiled from " + block for block in blocks if any(line.startswith("public ") for line in block.splitlines()))
-        target = ROOT / f"build/api/ref-{module}.txt"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(output, encoding="utf-8")
-        baseline = ROOT / f"verification/api-baseline/ref-{module}.txt"
-        if not baseline.exists():
-            raise RuntimeError(f"Missing frozen API baseline: {baseline}")
-        if baseline.read_text(encoding="utf-8") != output:
-            raise ValueError(f"API differs from frozen baseline: {module}; explicit review required")
+        dump_jar_api(jar, module)
+
+
+def api_dump_android(version):
+    aar = ROOT / "ref-android/build/outputs/aar/ref-android-release.aar"
+    if not aar.is_file():
+        raise ValueError(f"Missing Android release AAR: {aar}")
+    classes_jar = ROOT / "build/api/ref-android-classes.jar"
+    classes_jar.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(aar) as archive:
+        if "classes.jar" not in archive.namelist():
+            raise ValueError(f"Android release AAR missing classes.jar: {aar}")
+        classes_jar.write_bytes(archive.read("classes.jar"))
+    with zipfile.ZipFile(classes_jar) as archive:
+        class_entries = [n for n in archive.namelist() if n.endswith(".class")]
+        if not class_entries:
+            raise ValueError(f"Empty Android classes.jar: {aar}")
+        for name in class_entries:
+            data = archive.read(name)
+            if int.from_bytes(data[6:8], "big") > 61:
+                raise ValueError(f"Android bytecode above Java17: {name}")
+    dump_jar_api(classes_jar, "android")
 
 
 def host(version):
@@ -165,6 +203,32 @@ def host(version):
     abi_manifest = json.loads(abi_manifest_path.read_text(encoding="utf-8"))
     if abi_receipt.get("clients") != abi_manifest:
         raise ValueError("ABI compatibility receipt clients do not match manifest.json")
+    abi_manifest_12_path = ROOT / "verification/compatibility-clients/manifest-1.2.json"
+    if not abi_manifest_12_path.is_file():
+        raise ValueError(f"Missing 1.2 ABI compatibility manifest: {abi_manifest_12_path}")
+    abi_manifest_12 = json.loads(abi_manifest_12_path.read_text(encoding="utf-8"))
+    if abi_receipt.get("clients_1_2") != abi_manifest_12:
+        raise ValueError("ABI compatibility receipt clients_1_2 do not match manifest-1.2.json")
+    expected_diag_sha = sha(published_artifact("diagnostics", version))
+    if abi_receipt.get("diagnostics_artifact_sha256") != expected_diag_sha:
+        raise ValueError("ABI compatibility receipt references a different or stale diagnostics artifact")
+    abi_runs = abi_receipt.get("runs")
+    expected_clients = {"java-0.1", "kotlin-0.1", "java-1.2", "kotlin-1.2"}
+    if not isinstance(abi_runs, list) or len(abi_runs) != len(expected_clients):
+        raise ValueError("ABI compatibility receipt must record all 4 frozen client runs")
+    seen_clients = set()
+    counted_tests = 0
+    for entry in abi_runs:
+        label = entry.get("client")
+        if label not in expected_clients or label in seen_clients or entry.get("exit_code") != 0:
+            raise ValueError(f"Invalid or failing ABI client run: {label!r}")
+        seen_clients.add(label)
+        matches = re.findall(r"TESTS=(\d+)", entry.get("stdout", ""))
+        if len(matches) != 1 or int(matches[0]) <= 0:
+            raise ValueError(f"Invalid ABI client test count output: {label!r}")
+        counted_tests += int(matches[0])
+    if seen_clients != expected_clients or counted_tests != abi_tests:
+        raise ValueError(f"ABI client runs mismatch: seen={seen_clients}, sum={counted_tests}, tests={abi_tests}")
     record = {"status": "passed", "scope": "Java17+ JVM", "source_sha256": source_digest(), "version": version,
               "test_counts": counts, "consumer_tests": consumer["tests"], "kotlin_consumer_tests": kotlin["tests"], "artifacts": artifacts(version),
               "reports": {p.relative_to(ROOT).as_posix(): sha(p) for p in reports}, "consumer_sha256": sha(consumer_path),
@@ -176,8 +240,8 @@ def host(version):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("begin", "api", "host"))
+    parser.add_argument("command", choices=("begin", "api", "api-android", "host"))
     parser.add_argument("--version", required=True)
     args = parser.parse_args()
     {"begin": lambda: save("build/verification-start.json", {"source_sha256": source_digest()}),
-     "api": lambda: api_dump(args.version), "host": lambda: host(args.version)}[args.command]()
+     "api": lambda: api_dump(args.version), "api-android": lambda: api_dump_android(args.version), "host": lambda: host(args.version)}[args.command]()

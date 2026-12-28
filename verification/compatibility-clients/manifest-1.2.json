@@ -1,0 +1,10 @@
+{
+  "version": "1.2.0",
+  "java_client_sha256": "00386a82b27af4ec5520c59eeb5e383705cc15b19737b7b66a5ca1a619045cba",
+  "kotlin_client_sha256": "484918d2f1eb48399762b6bfea05c5cdf286387764de8a3a29ceaae03490ef03",
+  "api_major": 1,
+  "spi_major": 1,
+  "persistent_schema_major": 1,
+  "covers_diagnostics": true,
+  "generated_abi": "not_applicable_no_generator"
+}

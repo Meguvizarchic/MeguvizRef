@@ -16,7 +16,11 @@ tasks.withType<JavaExec>().configureEach {
 }
 tasks.register("runtimeEvidence") {
     dependsOn(tasks.jar)
+    val runtimePath = configurations.runtimeClasspath.map { it.asPath }
+    inputs.property("runtimePath", runtimePath)
+    val output = layout.buildDirectory.file("runtime-classpath.txt")
+    outputs.file(output)
     doLast {
-        layout.buildDirectory.file("runtime-classpath.txt").get().asFile.writeText(configurations.runtimeClasspath.get().asPath)
+        output.get().asFile.apply { parentFile.mkdirs(); writeText(runtimePath.get()) }
     }
 }

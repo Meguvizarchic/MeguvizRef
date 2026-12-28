@@ -30,8 +30,11 @@ tasks.register<JavaExec>("jcstress") {
 // Classpath for tools/mutation_check.py --jcstress (mutated ref-core classes are prepended to it).
 tasks.register("jcstressClasspath") {
     dependsOn(tasks.named("classes"))
-    val classpath = sourceSets["main"].runtimeClasspath
+    val runtimePath = sourceSets["main"].runtimeClasspath.elements.map { elems ->
+        elems.joinToString(File.pathSeparator) { it.asFile.absolutePath }
+    }
+    inputs.property("runtimePath", runtimePath)
     val output = layout.buildDirectory.file("jcstress-classpath.txt")
     outputs.file(output)
-    doLast { output.get().asFile.writeText(classpath.files.joinToString(File.pathSeparator)) }
+    doLast { output.get().asFile.apply { parentFile.mkdirs(); writeText(runtimePath.get()) } }
 }

@@ -1,10 +1,11 @@
-import org.gradle.api.tasks.GradleBuild
 import org.gradle.api.publish.maven.MavenPublication
 import org.gradle.plugins.signing.SigningExtension
 
 plugins { base }
 val centralRelease = providers.gradleProperty("meguviz.central").isPresent
 val centralStaging = layout.buildDirectory.dir("central-staging")
+val isWindows = System.getProperty("os.name").lowercase().contains("win")
+val wrapperPath = layout.projectDirectory.file(if (isWindows) "gradlew.bat" else "gradlew").asFile.absolutePath
 allprojects {
     group = "io.github.jichuo1.meguviz"
     version = providers.gradleProperty("meguviz.version").get()
@@ -46,54 +47,71 @@ allprojects {
 }
 val python = providers.gradleProperty("meguviz.python").orElse("python")
 val profile = providers.gradleProperty("meguviz.profile").orElse("host")
+val releaseVersion = providers.gradleProperty("meguviz.version").get()
+val localMavenDir = layout.buildDirectory.dir("local-maven").get().asFile.absolutePath
 tasks.register<Exec>("verificationStart") {
-    commandLine(python.get(), "tools/build_gate.py", "begin", "--version", version.toString())
+    commandLine(python.get(), "tools/build_gate.py", "begin", "--version", releaseVersion)
 }
 val publishLocal = tasks.register("publishLocal") {
     dependsOn(":ref-core:publishAllPublicationsToLocalRepository", ":ref-diagnostics:publishAllPublicationsToLocalRepository")
     if (profile.get() == "android") dependsOn(":ref-android:publishAllPublicationsToLocalRepository")
 }
-fun independentConsumer(taskName: String, directory: String, targets: List<String>) = tasks.register<GradleBuild>(taskName) {
+fun independentConsumer(taskName: String, directory: String, targets: List<String>) = tasks.register<Exec>(taskName) {
     dependsOn(publishLocal)
-    dir = file(directory)
-    tasks = targets
-    startParameter.projectProperties = mapOf("meguviz.repository" to layout.buildDirectory.dir("local-maven").get().asFile.absolutePath,
-        "meguviz.version" to version.toString())
+    val cmd = mutableListOf<String>()
+    if (!isWindows) cmd.add("bash")
+    cmd.add(wrapperPath)
+    cmd.addAll(listOf("-p", layout.projectDirectory.dir(directory).asFile.absolutePath,
+        "-Pmeguviz.repository=$localMavenDir", "-Pmeguviz.version=$releaseVersion", "--no-daemon"))
+    cmd.addAll(targets)
+    commandLine(cmd)
+    environment = environment.filterKeys { it !in setOf("JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS") }
 }
 val javaConsumer = independentConsumer("verifyJvmConsumer", "samples/jvm-consumer", listOf("verifyConsumer"))
 val kotlinConsumer = independentConsumer("verifyKotlinConsumer", "samples/kotlin-consumer", listOf("run", "runtimeEvidence"))
+val isAndroidProfile = profile.get() == "android"
 tasks.register<Exec>("apiDump") {
     dependsOn(":ref-core:jar", ":ref-diagnostics:jar")
-    commandLine(python.get(), "tools/build_gate.py", "api", "--version", version.toString())
+    commandLine(python.get(), "tools/build_gate.py", "api", "--version", releaseVersion)
+}
+tasks.register<Exec>("apiDumpAndroid") {
+    if (isAndroidProfile) dependsOn(":ref-android:assembleRelease")
+    commandLine(python.get(), "tools/build_gate.py", "api-android", "--version", releaseVersion)
 }
 tasks.register<Exec>("verifyAbi") {
     dependsOn(publishLocal, kotlinConsumer)
-    commandLine(python.get(), "tools/build_abi.py", "verify", "--version", version.toString())
+    commandLine(python.get(), "tools/build_abi.py", "verify", "--version", releaseVersion)
 }
 tasks.register<Exec>("verifyHost") {
     group = "verification"
     dependsOn("verificationStart", ":ref-core:contractTests", ":ref-diagnostics:contractTests", javaConsumer, kotlinConsumer, "apiDump", "verifyAbi")
-    commandLine(python.get(), "tools/build_gate.py", "host", "--version", version.toString())
+    commandLine(python.get(), "tools/build_gate.py", "host", "--version", releaseVersion)
 }
 tasks.register("verifyAndroid") {
     group = "verification"
-    require(profile.get() == "android" || !gradle.startParameter.taskNames.any { it == "verifyAndroid" || it.endsWith(":verifyAndroid") }) { "verifyAndroid requires -Pmeguviz.profile=android" }
-    if (profile.get() == "android") dependsOn(":ref-android:assembleRelease", ":ref-android:lintRelease", ":samples:android-consumer:assembleRelease", ":samples:android-consumer:releaseDependencyReport")
+    if (isAndroidProfile) dependsOn(":ref-android:assembleRelease", ":ref-android:lintRelease", "apiDumpAndroid", ":samples:android-consumer:assembleRelease", ":samples:android-consumer:releaseDependencyReport")
 }
 tasks.register<Exec>("packageRelease") {
     group = "distribution"
-    require(profile.get() == "android" || !gradle.startParameter.taskNames.any { it == "packageRelease" || it.endsWith(":packageRelease") }) { "packageRelease requires -Pmeguviz.profile=android" }
     dependsOn("verifyHost", "verifyAndroid", publishLocal)
-    commandLine(python.get(), "tools/package_release.py", "--version", version.toString())
+    commandLine(python.get(), "tools/package_release.py", "--version", releaseVersion)
 }
 val centralClean = tasks.register<Delete>("centralClean") { delete(centralStaging) }
 tasks.register<Zip>("centralBundle") {
     group = "publishing"
-    description = "Signed bundle for manual upload to the Central Portal; requires -Pmeguviz.central=true"
-    require(centralRelease || !gradle.startParameter.taskNames.any { it == "centralBundle" || it.endsWith(":centralBundle") }) { "centralBundle requires -Pmeguviz.central=true" }
+    description = "Signed bundle for manual upload to the Central Portal; requires -Pmeguviz.central=true and -Pmeguviz.profile=android"
     dependsOn(centralClean, ":ref-core:publishAllPublicationsToCentralRepository", ":ref-diagnostics:publishAllPublicationsToCentralRepository")
-    if (profile.get() == "android") dependsOn(":ref-android:publishAllPublicationsToCentralRepository")
+    if (isAndroidProfile) dependsOn(":ref-android:publishAllPublicationsToCentralRepository")
     from(centralStaging)
-    archiveFileName.set("meguviz-ref-$version-central.zip")
+    archiveFileName.set("meguviz-ref-$releaseVersion-central.zip")
     destinationDirectory.set(layout.buildDirectory.dir("central"))
+}
+gradle.taskGraph.whenReady {
+    val scheduled = allTasks.map { it.path }.toSet()
+    if (":apiDumpAndroid" in scheduled && !isAndroidProfile) error("apiDumpAndroid requires -Pmeguviz.profile=android")
+    if (":verifyAndroid" in scheduled && !isAndroidProfile) error("verifyAndroid requires -Pmeguviz.profile=android")
+    if (":packageRelease" in scheduled && !isAndroidProfile) error("packageRelease requires -Pmeguviz.profile=android")
+    if (":centralBundle" in scheduled && (!centralRelease || !isAndroidProfile)) {
+        error("centralBundle requires -Pmeguviz.central=true and -Pmeguviz.profile=android")
+    }
 }

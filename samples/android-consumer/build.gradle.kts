@@ -44,6 +44,32 @@ val dexFixture = tasks.register<PrepareDexFixture>("prepareDexFixture") {
 }
 androidComponents.onVariants { variant ->
     variant.androidTest?.sources?.assets?.addGeneratedSourceDirectory(dexFixture) { it.outputDirectory }
+    if (variant.name == "release") {
+        val reportText = variant.runtimeConfiguration.incoming.resolutionResult.rootComponent.map { root ->
+            val seen = linkedSetOf<String>()
+            val stack = ArrayDeque<org.gradle.api.artifacts.result.ResolvedComponentResult>()
+            stack.add(root)
+            while (stack.isNotEmpty()) {
+                val current = stack.removeLast()
+                if (seen.add(current.id.displayName)) {
+                    for (dep in current.dependencies) {
+                        if (dep is org.gradle.api.artifacts.result.ResolvedDependencyResult) stack.add(dep.selected)
+                    }
+                }
+            }
+            seen.sorted().joinToString("\n") + "\n"
+        }
+        tasks.register("releaseDependencyReport") {
+            dependsOn(":publishLocal")
+            val report = reportText
+            inputs.property("report", report)
+            val output = layout.buildDirectory.file("releaseRuntimeClasspath.txt")
+            outputs.file(output)
+            doLast {
+                output.get().asFile.apply { parentFile.mkdirs(); writeText(report.get()) }
+            }
+        }
+    }
 }
 dependencies {
     implementation("io.github.jichuo1.meguviz:meguviz-ref-core:${project.version}")
@@ -56,16 +82,6 @@ dependencies {
     }
 }
 dependencyLocking { lockAllConfigurations() }
-tasks.register("releaseDependencyReport") {
-    dependsOn(":publishLocal")
-    val output = layout.buildDirectory.file("releaseRuntimeClasspath.txt")
-    outputs.file(output)
-    doLast {
-        val report = configurations.getByName("releaseRuntimeClasspath").incoming.resolutionResult.allComponents
-            .map { it.id.displayName }.sorted().joinToString("\n")
-        output.get().asFile.apply { parentFile.mkdirs(); writeText(report + "\n") }
-    }
-}
 tasks.configureEach {
     if (name.startsWith("pre") && name.endsWith("Build")) dependsOn(":ref-core:publishAllPublicationsToLocalRepository", ":ref-android:publishAllPublicationsToLocalRepository")
 }

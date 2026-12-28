@@ -23,23 +23,24 @@ jobs:
       - name: Verify release identity
         shell: bash
         run: |
-          version=$(sed -n 's/^meguviz.version=//p' gradle.properties)
+          version=$(sed -n 's/^meguviz.version=//p' gradle.properties | tr -d '\r')
           test "$GITHUB_REF_NAME" = "$version"
           test "$version" = "$(printf '%s' "$version" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$')"
+          test -f "docs/releases/$GITHUB_REF_NAME.md"
       - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           cmdline-tools-version: '16111833'
           packages: 'platforms;android-37.2 build-tools;37.0.0'
           log-accepted-android-sdk-licenses: false
       - name: Verify and package once
-        run: bash gradlew -Pmeguviz.profile=android packageRelease --build-cache --no-daemon --console=plain
+        run: bash gradlew -Pmeguviz.profile=android -Pmeguviz.python=python3 packageRelease --build-cache --no-daemon --console=plain
       - name: Publish same tested bytes to Maven and GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           gh auth setup-git
-          python tools/publish_maven.py --version "$GITHUB_REF_NAME"
+          python3 tools/publish_maven.py --version "$GITHUB_REF_NAME"
           gh release create "$GITHUB_REF_NAME" build/release/* --verify-tag --title "MeguvizRef $GITHUB_REF_NAME" --notes-file "docs/releases/$GITHUB_REF_NAME.md" --latest
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
