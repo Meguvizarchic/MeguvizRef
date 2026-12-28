@@ -27,12 +27,13 @@ final class ProviderCoverageVerifier {
                 for (Member member : domain) {
                     if (Thread.currentThread().isInterrupted() || ++inspected > query.candidateBudget()) return null;
                     if (!ReflectionResolver.cheapMatches(member, query)) continue;
-                    if (query.returnClass() != null) {
+                    if (query.returnClass() != null || query.returnAssignableTo() != null) {
                         Class<?> type;
                         if (member instanceof Method) type = ((Method) member).getReturnType();
                         else if (member instanceof Constructor<?>) type = void.class;
                         else type = ((Field) member).getType();
-                        if (type != query.returnClass()) continue;
+                        if (query.returnClass() != null && type != query.returnClass()) continue;
+                        if (query.returnAssignableTo() != null && !query.returnAssignableTo().isAssignableFrom(type)) continue;
                     }
                     if (requiredParameters != null || argumentTypes != null) {
                         Class<?>[] parameters;

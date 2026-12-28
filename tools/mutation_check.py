@@ -89,11 +89,18 @@ MUTATIONS = [
      "        if (type == null) { try { type = descriptor.resolve(loader); } catch (ClassNotFoundException e) { rememberType(loader, value, Void.class); throw e; } rememberType(loader, value, type); }",
      RESOLVER),
     ("type-cache-unbounded", "the type cache ignores the scope capacity",
-     "        if (loadedTypes >= schemaCapacity) return;\n", "", RESOLVER),
+     "            if (loadedTypes > schemaCapacity) {\n", "            if (false) {\n", RESOLVER),
     ("table-memo-survives-clear", "clear keeps the member-table memo",
      "tableMembers = 0; lastTable = null; loaded = null;", "tableMembers = 0; loaded = null;", RESOLVER),
     ("type-cache-survives-clear", "clear keeps the exact-descriptor type cache",
      "lastTable = null; loaded = null; loadedTypes = 0; }", "lastTable = null; }", RESOLVER),
+    ("recent-table-survives-close", "close keeps the multi-slot hot query table",
+     "if (recentTable != null) recentTable = null;\n            rawCacheMap = null;", "rawCacheMap = null;", SCOPE, None),
+    ("recent-table-survives-epoch", "advanceCodeEpoch keeps the multi-slot hot query table",
+     "if (recentTable != null) recentTable = null;\n            if (rawCacheMap != null) rawCacheMap.clear();", "if (rawCacheMap != null) rawCacheMap.clear();", SCOPE, None),
+    ("cheap-matches-skips-modifiers", "cheapMatches skips required/forbidden modifier constraints",
+     "if ((required | forbidden) != 0 && ((modifiers & required) != required || (modifiers & forbidden) != 0)) return false;",
+     "if (false) return false;", RESOLVER),
 ]
 
 # Mutations applied together under one id.
@@ -172,8 +179,10 @@ def check(name, edits, timeout):
 
 
 def has_jcstress_target(entry):
+    if len(entry) > 5:
+        return entry[5] is not None
     file = entry[4] if len(entry) > 4 else SCOPE
-    return file != RESOLVER or len(entry) > 5
+    return file != RESOLVER
 
 
 def main():

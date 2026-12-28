@@ -25,7 +25,8 @@ public final class QuerySpec {
     private final Selection selection;
     private final CompatibilityPolicy compatibility;
     private final Boolean staticOnly, bridge, synthetic;
-    private final int parameterCount, candidateBudget, resultLimit, depthLimit;
+    private final int parameterCount, candidateBudget, resultLimit, depthLimit, requiredModifiers, forbiddenModifiers;
+    private final Class<?> returnAssignableTo;
     private final String providerId;
     private final int hash;
     /** Memoized summary(); racy single-check of an immutable String. */
@@ -34,30 +35,40 @@ public final class QuerySpec {
         owner = b.owner; runtimeOwner = b.runtimeOwner; kind = b.kind; name = b.name;
         parameterClasses = b.parameterClasses;
         argumentClasses = b.argumentClasses;
-        returnClass = b.returnClass; exact = b.exact; hierarchy = b.hierarchy; selection = b.selection;
+        returnClass = b.returnClass; returnAssignableTo = b.returnAssignableTo; exact = b.exact; hierarchy = b.hierarchy; selection = b.selection;
         compatibility = b.compatibility; staticOnly = b.staticOnly; bridge = b.bridge; synthetic = b.synthetic;
-        parameterCount = b.parameterCount; candidateBudget = b.candidateBudget; resultLimit = b.resultLimit; depthLimit = b.depthLimit; providerId = b.providerId;
+        parameterCount = b.parameterCount; candidateBudget = b.candidateBudget; resultLimit = b.resultLimit; depthLimit = b.depthLimit;
+        requiredModifiers = b.requiredModifiers; forbiddenModifiers = b.forbiddenModifiers; providerId = b.providerId;
         if (selection == Selection.EXACT && exact == null) throw new IllegalArgumentException("EXACT requires a complete portable descriptor");
         if (kind == MemberKind.CONSTRUCTOR && hierarchy != Hierarchy.DECLARED) throw new IllegalArgumentException("constructors are not inherited");
+        if ((requiredModifiers & forbiddenModifiers) != 0) throw new IllegalArgumentException("conflicting modifiers");
+        if (staticOnly != null) {
+            if (staticOnly && (forbiddenModifiers & java.lang.reflect.Modifier.STATIC) != 0) throw new IllegalArgumentException("conflicting modifiers");
+            if (!staticOnly && (requiredModifiers & java.lang.reflect.Modifier.STATIC) != 0) throw new IllegalArgumentException("conflicting modifiers");
+        }
         hash = computeHash(owner, name, kind, exact, hierarchy, selection, compatibility, staticOnly, bridge, synthetic,
-                parameterCount, candidateBudget, resultLimit, depthLimit, providerId, runtimeOwner, returnClass, parameterClasses, argumentClasses);
+                parameterCount, candidateBudget, resultLimit, depthLimit, providerId, runtimeOwner, returnClass, parameterClasses, argumentClasses,
+                requiredModifiers, forbiddenModifiers, returnAssignableTo);
     }
     private QuerySpec(MemberDescriptor descriptor) {
         Objects.requireNonNull(descriptor, "descriptor");
         owner = descriptor.owner(); runtimeOwner = null; kind = descriptor.kind(); name = descriptor.name();
-        parameterClasses = null; argumentClasses = null; returnClass = null; exact = descriptor;
+        parameterClasses = null; argumentClasses = null; returnClass = null; returnAssignableTo = null; exact = descriptor;
         hierarchy = Hierarchy.DECLARED; selection = Selection.EXACT; compatibility = null;
         staticOnly = null; bridge = null; synthetic = null;
-        parameterCount = -1; candidateBudget = 16384; resultLimit = 4096; depthLimit = 256; providerId = null;
+        parameterCount = -1; candidateBudget = 16384; resultLimit = 4096; depthLimit = 256;
+        requiredModifiers = 0; forbiddenModifiers = 0; providerId = null;
         hash = computeHash(owner, name, kind, exact, hierarchy, selection, compatibility, staticOnly, bridge, synthetic,
-                parameterCount, candidateBudget, resultLimit, depthLimit, providerId, runtimeOwner, returnClass, parameterClasses, argumentClasses);
+                parameterCount, candidateBudget, resultLimit, depthLimit, providerId, runtimeOwner, returnClass, parameterClasses, argumentClasses,
+                0, 0, null);
     }
     private static int computeHash(String owner, String name, MemberKind kind, MemberDescriptor exact,
                                    Hierarchy hierarchy, Selection selection, CompatibilityPolicy compatibility,
                                    Boolean staticOnly, Boolean bridge, Boolean synthetic,
                                    int parameterCount, int candidateBudget, int resultLimit, int depthLimit,
                                    String providerId, Class<?> runtimeOwner, Class<?> returnClass,
-                                   Class<?>[] parameterClasses, Class<?>[] argumentClasses) {
+                                   Class<?>[] parameterClasses, Class<?>[] argumentClasses,
+                                   int requiredModifiers, int forbiddenModifiers, Class<?> returnAssignableTo) {
         // Same values and order as Objects.hash, without its varargs array and integer boxing.
         int value = 1;
         value = 31 * value + Objects.hashCode(owner);
@@ -79,6 +90,11 @@ public final class QuerySpec {
         value = 31 * value + Objects.hashCode(returnClass);
         value = 31 * value + Arrays.hashCode(parameterClasses);
         value = 31 * value + Arrays.hashCode(argumentClasses);
+        if (requiredModifiers != 0 || forbiddenModifiers != 0 || returnAssignableTo != null) {
+            value = 31 * value + requiredModifiers;
+            value = 31 * value + forbiddenModifiers;
+            value = 31 * value + Objects.hashCode(returnAssignableTo);
+        }
         return value;
     }
     public static QuerySpec exact(MemberDescriptor descriptor) {
@@ -87,10 +103,21 @@ public final class QuerySpec {
     public static Builder builder(Class<?> owner, MemberKind kind) { return new Builder(owner.getName(), owner, kind); }
     /** {@code builder(owner, METHOD).name(name).parameters(parameters).build()}: UNIQUE, DECLARED, exact parameter Class identities. */
     public static QuerySpec method(Class<?> owner, String name, Class<?>... parameters) { return builder(owner, MemberKind.METHOD).name(name).parameters(parameters).build(); }
+    /** Runtime-exact declared method lookup with return type; bypasses full declared-method table enumeration when unique. */
+    public static QuerySpec exactMethod(Class<?> owner, String name, Class<?> returnType, Class<?>... parameters) {
+        return builder(owner, MemberKind.METHOD).name(name).returns(returnType).parameters(parameters).build();
+    }
     /** {@code builder(owner, FIELD).name(name).build()}: UNIQUE, DECLARED. */
     public static QuerySpec field(Class<?> owner, String name) { return builder(owner, MemberKind.FIELD).name(name).build(); }
+    /** Runtime-exact declared field lookup with field type; bypasses full declared-field table enumeration. */
+    public static QuerySpec exactField(Class<?> owner, String name, Class<?> fieldType) {
+        if (Objects.requireNonNull(fieldType, "fieldType") == void.class) throw new IllegalArgumentException("field type");
+        return builder(owner, MemberKind.FIELD).name(name).returns(fieldType).build();
+    }
     /** {@code builder(owner, CONSTRUCTOR).parameters(parameters).build()}: UNIQUE, exact parameter Class identities. */
     public static QuerySpec constructor(Class<?> owner, Class<?>... parameters) { return builder(owner, MemberKind.CONSTRUCTOR).parameters(parameters).build(); }
+    /** Runtime-exact declared constructor lookup; alias for {@link #constructor(Class, Class[])}. */
+    public static QuerySpec exactConstructor(Class<?> owner, Class<?>... parameters) { return constructor(owner, parameters); }
     public static Builder builder(String owner, MemberKind kind) { return new Builder(owner, null, kind); }
     public String owner() { return owner; }
     public String name() { return name; }
@@ -107,22 +134,31 @@ public final class QuerySpec {
     public int candidateBudget() { return candidateBudget; }
     public int resultLimit() { return resultLimit; }
     public int depthLimit() { return depthLimit; }
+    public int requiredModifiers() { return requiredModifiers; }
+    public int forbiddenModifiers() { return forbiddenModifiers; }
     public String providerId() { return providerId; }
     public Class<?>[] parameterClasses() { return parameterClasses == null ? null : parameterClasses.length == 0 ? EMPTY_CLASSES : parameterClasses.clone(); }
     public Class<?>[] argumentClasses() { return argumentClasses == null ? null : argumentClasses.length == 0 ? EMPTY_CLASSES : argumentClasses.clone(); }
     public Class<?> returnClass() { return returnClass; }
-    public boolean portable() { return runtimeOwner == null && parameterClasses == null && argumentClasses == null && returnClass == null; }
+    public Class<?> returnAssignableTo() { return returnAssignableTo; }
+    public boolean portable() { return runtimeOwner == null && parameterClasses == null && argumentClasses == null && returnClass == null && returnAssignableTo == null; }
     /** Descriptive value only, never a runtime cache key (Class identity is significant). */
     public String summary() {
         String value = summary;
         if (value == null) summary = value = describe();
         return value;
     }
-    private String describe() { return RULE_VERSION + ":" + kind + ":" + owner + ":" + name + ":" + selection + ":" + hierarchy + ":" + exact + ":" + staticOnly + ":" + bridge + ":" + synthetic + ":" + parameterCount + ":" + candidateBudget + ":" + resultLimit + ":" + depthLimit + ":" + compatibility + ":" + Arrays.toString(parameterClasses) + ":" + Arrays.toString(argumentClasses) + ":" + returnClass + ":" + providerId; }
+    private String describe() {
+        String base = RULE_VERSION + ":" + kind + ":" + owner + ":" + name + ":" + selection + ":" + hierarchy + ":" + exact + ":" + staticOnly + ":" + bridge + ":" + synthetic + ":" + parameterCount + ":" + candidateBudget + ":" + resultLimit + ":" + depthLimit + ":" + compatibility + ":" + Arrays.toString(parameterClasses) + ":" + Arrays.toString(argumentClasses) + ":" + returnClass + ":" + providerId;
+        if (requiredModifiers == 0 && forbiddenModifiers == 0 && returnAssignableTo == null) return base;
+        return base + ":req=" + requiredModifiers + ":forb=" + forbiddenModifiers + ":assign=" + returnAssignableTo;
+    }
     @Override public boolean equals(Object other) {
         if (!(other instanceof QuerySpec)) return false;
         QuerySpec q = (QuerySpec) other;
-        return runtimeOwner == q.runtimeOwner && returnClass == q.returnClass && Arrays.equals(parameterClasses, q.parameterClasses) && Arrays.equals(argumentClasses, q.argumentClasses)
+        return runtimeOwner == q.runtimeOwner && returnClass == q.returnClass && returnAssignableTo == q.returnAssignableTo
+                && requiredModifiers == q.requiredModifiers && forbiddenModifiers == q.forbiddenModifiers
+                && Arrays.equals(parameterClasses, q.parameterClasses) && Arrays.equals(argumentClasses, q.argumentClasses)
                 && owner.equals(q.owner) && Objects.equals(name, q.name) && kind == q.kind && Objects.equals(exact, q.exact)
                 && hierarchy == q.hierarchy && selection == q.selection && compatibility == q.compatibility
                 && Objects.equals(staticOnly, q.staticOnly) && Objects.equals(bridge, q.bridge) && Objects.equals(synthetic, q.synthetic)
@@ -135,14 +171,14 @@ public final class QuerySpec {
         private final Class<?> runtimeOwner;
         private final MemberKind kind;
         private String name, providerId;
-        private Class<?> returnClass;
+        private Class<?> returnClass, returnAssignableTo;
         private Class<?>[] parameterClasses, argumentClasses;
         private MemberDescriptor exact;
         private Hierarchy hierarchy = Hierarchy.DECLARED;
         private Selection selection = Selection.UNIQUE;
         private CompatibilityPolicy compatibility;
         private Boolean staticOnly, bridge, synthetic;
-        private int parameterCount = -1, candidateBudget = 16384, resultLimit = 4096, depthLimit = 256;
+        private int parameterCount = -1, candidateBudget = 16384, resultLimit = 4096, depthLimit = 256, requiredModifiers, forbiddenModifiers;
         private Builder(String owner, Class<?> runtimeOwner, MemberKind kind) {
             validateOwner(Objects.requireNonNull(owner));
             this.owner = owner.replace('/', '.'); // same result as the former substring/replace round trip
@@ -151,14 +187,17 @@ public final class QuerySpec {
         private Builder exact(MemberDescriptor descriptor) { exact = descriptor; name = descriptor.name(); selection = Selection.EXACT; return this; }
         public Builder name(String value) { if (value == null || value.length() > 1024 || value.isEmpty()) throw new IllegalArgumentException("name"); name = value; return this; }
         public Builder parameters(Class<?>... values) {
+            Objects.requireNonNull(values, "parameters");
             if (values.length > 255) throw new IllegalArgumentException("parameters");
             Class<?>[] copy = values.length == 0 ? EMPTY_CLASSES : values.clone();
             for (Class<?> value : copy) if (value == null || value == void.class) throw new IllegalArgumentException("parameter type");
             parameterClasses = copy; parameterCount = copy.length; return this;
         }
         public Builder arguments(CompatibilityPolicy policy, Object... arguments) {
+            Objects.requireNonNull(policy, "policy");
+            Objects.requireNonNull(arguments, "arguments");
             if (arguments.length > 255) throw new IllegalArgumentException("arguments");
-            compatibility = Objects.requireNonNull(policy);
+            compatibility = policy;
             if (arguments.length == 0) {
                 argumentClasses = EMPTY_CLASSES;
             } else {
@@ -168,12 +207,16 @@ public final class QuerySpec {
             }
             parameterCount = arguments.length; return this;
         }
-        public Builder returns(Class<?> type) { returnClass = Objects.requireNonNull(type); return this; }
+        public Builder returns(Class<?> type) { returnClass = Objects.requireNonNull(type, "returnType"); return this; }
+        /** Requires the member's return or field type to be assignable to {@code type} ({@code type.isAssignableFrom(memberType)}). */
+        public Builder returnAssignableTo(Class<?> type) { returnAssignableTo = Objects.requireNonNull(type, "returnAssignableTo"); return this; }
         public Builder hierarchy(Hierarchy value) { hierarchy = Objects.requireNonNull(value); return this; }
         public Builder selection(Selection value) { selection = Objects.requireNonNull(value); return this; }
         public Builder staticOnly(boolean value) { staticOnly = value; return this; }
         public Builder bridge(boolean value) { bridge = value; return this; }
         public Builder synthetic(boolean value) { synthetic = value; return this; }
+        public Builder requiredModifiers(int mask) { requiredModifiers = mask; return this; }
+        public Builder forbiddenModifiers(int mask) { forbiddenModifiers = mask; return this; }
         public Builder parameterCount(int count) { if (count < 0 || count > 255) throw new IllegalArgumentException("arity"); parameterCount = count; return this; }
         public Builder candidateBudget(int count) { if (count < 1 || count > 1000000) throw new IllegalArgumentException("budget"); candidateBudget = count; return this; }
         public Builder resultLimit(int count) { if (count < 1 || count > 1000000) throw new IllegalArgumentException("limit"); resultLimit = count; return this; }

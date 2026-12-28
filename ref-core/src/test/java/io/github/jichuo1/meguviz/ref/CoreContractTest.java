@@ -51,6 +51,7 @@ public final class CoreContractTest {
         descriptorFastPathContracts();
         apiAdditionContracts();
         hardeningContracts();
+        v123Contracts();
         if (args.length > 0) {
             Path output = Path.of(args[0]); Files.createDirectories(output.toAbsolutePath().getParent());
             Files.writeString(output, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><testsuite name=\"MeguvizRef.CoreContracts\" tests=\"" + count + "\" failures=\"" + failures + "\">" + String.join("", xml) + "</testsuite>");
@@ -2084,6 +2085,383 @@ public final class CoreContractTest {
                 eq(null, af1.get()); eq(null, af2.get()); eq(null, af3.get());
                 eq(42, ar1.get()); eq(42, ar2.get()); eq(42, ar3.get());
             } finally { release.countDown(); acyclic.close(); for (Thread t : new Thread[]{w1, w2, w3}) { t.interrupt(); t.join(2000); } }
+        });
+    }
+    public static final class PrimitiveHolder {
+        public boolean z;
+        public byte b;
+        public char c;
+        public short s;
+        public int i;
+        public long j;
+        public float f;
+        public double d;
+        private final String secretFinal = "ok";
+        public ArrayList<String> listField = new ArrayList<>();
+        public PrimitiveHolder() { }
+        public PrimitiveHolder(int i) { this.i = i; }
+        public String echo1(String a) { return a == null ? "null-arg" : a; }
+        public String echo2(String a, int n) { return a + ":" + n; }
+        public static String greetStatic(String who) { return "hi:" + who; }
+        public ArrayList<String> getList() { return listField; }
+    }
+    public interface ReturnI1 { String pickFirst(); }
+    public interface ReturnI2 { CharSequence pickFirst(); }
+    public interface ReturnSub extends ReturnI2, ReturnI1 { }
+    private static void v123Contracts() {
+        test("direct-structural-fast-path-bypasses-member-tables", () -> {
+            try (CodeScope scope = CodeScope.open(LOADER)) {
+                // exactMethod, exactField, exactConstructor, FIRST+name+params, and missing QuerySpec.method all bypass table enumeration.
+                ResolutionResult m = scope.resolve(QuerySpec.exactMethod(Target.class, "four", int.class, int.class, int.class, int.class, int.class));
+                eq(ResolutionStatus.RESOLVED, m.status()); eq(0, memberTables(scope)); eq(0L, scope.diagnostics().get("schemas"));
+                ResolutionResult f = scope.resolve(QuerySpec.exactField(Target.class, "number", int.class));
+                eq(ResolutionStatus.RESOLVED, f.status()); eq(0, memberTables(scope));
+                ResolutionResult c = scope.resolve(QuerySpec.exactConstructor(Target.class, int.class));
+                eq(ResolutionStatus.RESOLVED, c.status()); eq(0, memberTables(scope));
+                ResolutionResult first = scope.resolve(QuerySpec.builder(Target.class, MemberKind.METHOD).name("one").parameters(int.class).selection(Selection.FIRST).build());
+                eq(ResolutionStatus.RESOLVED, first.status()); eq(0, memberTables(scope));
+                ResolutionResult missingMethod = scope.resolve(QuerySpec.method(Target.class, "doesNotExist", String.class));
+                eq(ResolutionStatus.NOT_FOUND_IN_VISIBLE_UNIVERSE, missingMethod.status()); check(missingMethod.receipt().coverage().complete(), "missing direct method complete"); eq(0, memberTables(scope));
+                ResolutionResult missingField = scope.resolve(QuerySpec.exactField(Target.class, "doesNotExist", int.class));
+                eq(ResolutionStatus.NOT_FOUND_IN_VISIBLE_UNIVERSE, missingField.status()); eq(0, memberTables(scope));
+                ResolutionResult missingCtor = scope.resolve(QuerySpec.exactConstructor(Target.class, String.class, String.class));
+                eq(ResolutionStatus.NOT_FOUND_IN_VISIBLE_UNIVERSE, missingCtor.status()); eq(0, memberTables(scope));
+                ResolutionResult pubFirst = scope.resolve(QuerySpec.builder(Target.class, MemberKind.METHOD).name("one").parameters(int.class).hierarchy(Hierarchy.JAVA_PUBLIC).selection(Selection.FIRST).build());
+                eq(ResolutionStatus.RESOLVED, pubFirst.status()); eq(0, memberTables(scope));
+                ResolutionResult superFirst = scope.resolve(QuerySpec.builder(Child.class, MemberKind.FIELD).name("shadow").hierarchy(Hierarchy.SUPERCLASSES).selection(Selection.FIRST).build());
+                eq(ResolutionStatus.RESOLVED, superFirst.status()); eq(0, memberTables(scope));
+                // Covariant bridge exactMethod falls back cleanly and finds both return types accurately.
+                ResolutionResult bridge = scope.resolve(QuerySpec.exactMethod(Child.class, "covariant", Object.class));
+                eq(ResolutionStatus.RESOLVED, bridge.status()); eq(Object.class, ((Method) scope.exportRaw(bridge.requireSingle())).getReturnType());
+                ResolutionResult real = scope.resolve(QuerySpec.exactMethod(Child.class, "covariant", String.class));
+                eq(ResolutionStatus.RESOLVED, real.status()); eq(String.class, ((Method) scope.exportRaw(real.requireSingle())).getReturnType());
+                expect(IllegalArgumentException.class, () -> QuerySpec.exactField(Target.class, "number", void.class));
+                expect(NullPointerException.class, () -> QuerySpec.exactField(Target.class, "number", null));
+            }
+        });
+        test("modifier-and-assignable-filters-structural-direct-and-provider", () -> {
+            expect(IllegalArgumentException.class, () -> QuerySpec.builder(PrimitiveHolder.class, MemberKind.FIELD)
+                    .requiredModifiers(Modifier.PRIVATE).forbiddenModifiers(Modifier.PRIVATE).build());
+            expect(NullPointerException.class, () -> QuerySpec.builder(PrimitiveHolder.class, MemberKind.FIELD).returnAssignableTo(null));
+            QuerySpec privFinal = QuerySpec.builder(PrimitiveHolder.class, MemberKind.FIELD)
+                    .requiredModifiers(Modifier.PRIVATE | Modifier.FINAL).forbiddenModifiers(Modifier.STATIC).build();
+            check(privFinal.summary().contains(":req="), "non-default modifier summary");
+            check(!privFinal.portable(), "runtime Class owner query is not portable");
+            QuerySpec portableMod = QuerySpec.builder(PrimitiveHolder.class.getName(), MemberKind.FIELD).requiredModifiers(Modifier.PRIVATE).build();
+            check(portableMod.portable(), "portable string query with modifiers");
+            QuerySpec listField = QuerySpec.builder(PrimitiveHolder.class, MemberKind.FIELD).returnAssignableTo(List.class).build();
+            check(!listField.portable(), "returnAssignableTo makes query non-portable");
+            QuerySpec listMethod = QuerySpec.builder(PrimitiveHolder.class, MemberKind.METHOD).returnAssignableTo(Collection.class).build();
+            try (CodeScope scope = CodeScope.open(LOADER, AccessPolicy.TRY_SUPPRESS_JAVA_CHECKS)) {
+                FieldPlan secret = scope.bindField(privFinal);
+                eq("secretFinal", secret.descriptor().name());
+                eq("ok", secret.get(new PrimitiveHolder()));
+                FieldPlan listPlan = scope.bindField(listField);
+                eq("listField", listPlan.descriptor().name());
+                MethodPlan methodPlan = scope.bindMethod(listMethod);
+                eq("getList", methodPlan.descriptor().name());
+                // Direct fast-path respects required/forbidden modifiers.
+                ResolutionResult directMismatch = scope.resolve(QuerySpec.builder(PrimitiveHolder.class, MemberKind.FIELD)
+                        .name("secretFinal").returns(String.class).requiredModifiers(Modifier.PUBLIC).build());
+                eq(ResolutionStatus.NOT_FOUND_IN_VISIBLE_UNIVERSE, directMismatch.status());
+                // Distinct equals/hashCode for modifier and assignable filters.
+                QuerySpec base = QuerySpec.builder(PrimitiveHolder.class, MemberKind.FIELD).build();
+                check(!base.equals(privFinal) && !base.equals(listField), "filters participate in equals");
+            }
+            Provider p = new Provider("p", "");
+            p.candidates = Collections.singletonList(MemberDescriptor.field(PrimitiveHolder.class.getName(), "listField", "Ljava/util/ArrayList;"));
+            try (CodeScope scope = providerScope(p)) {
+                QuerySpec pq = QuerySpec.builder(PrimitiveHolder.class, MemberKind.FIELD)
+                        .requiredModifiers(Modifier.PUBLIC).returnAssignableTo(List.class).provider("p").build();
+                ResolutionResult r = scope.resolve(pq);
+                eq(ResolutionStatus.RESOLVED, r.status()); check(r.receipt().coverage().complete(), "provider verifier checks modifiers and assignability");
+            }
+        });
+        test("scope-options-negative-cache-raw-cache-and-configurable-timeout", () -> {
+            CodeScope.Options defaults = CodeScope.Options.defaults();
+            eq(AccessPolicy.PRESERVE_JAVA_ACCESS, defaults.accessPolicy());
+            eq(4096, defaults.capacity()); eq(2000L, defaults.singleFlightTimeoutMillis());
+            check(!defaults.negativeCache() && !defaults.rawCache(), "defaults false");
+            expect(IllegalArgumentException.class, () -> defaults.withCapacity(0));
+            expect(IllegalArgumentException.class, () -> defaults.withSingleFlightTimeoutMillis(0));
+            expect(IllegalArgumentException.class, () -> defaults.withSingleFlightTimeoutMillis(600001));
+            expect(NullPointerException.class, () -> CodeScope.openWithOptions(LOADER, null));
+
+            CodeScope.Options opts = defaults.withNegativeCache(true).withRawCache(true).withSingleFlightTimeoutMillis(150);
+            try (CodeScope scope = CodeScope.openWithOptions(LOADER, opts)) {
+                QuerySpec miss = QuerySpec.exactMethod(Target.class, "noSuchMethod", void.class);
+                ResolutionResult first = scope.resolve(miss);
+                eq(ResolutionStatus.NOT_FOUND_IN_VISIBLE_UNIVERSE, first.status());
+                long lookupsAfterFirst = scope.diagnostics().get("lookups");
+                ResolutionResult second = scope.resolve(miss);
+                check(first == second, "negative cache hit returns same result");
+                eq(lookupsAfterFirst, scope.diagnostics().get("lookups"));
+                eq(1L, scope.diagnostics().get("cacheHits"));
+
+                QuerySpec exactMiss = QuerySpec.exact(MemberDescriptor.method(Target.class.getName(), "noSuchExact", "V"));
+                ResolutionResult em1 = scope.resolve(exactMiss);
+                eq(ResolutionStatus.UNAVAILABLE, em1.status());
+                long lookupsBeforeEm2 = scope.diagnostics().get("lookups");
+                check(scope.resolve(exactMiss) == em1, "exact UNAVAILABLE cached when negativeCache enabled");
+                eq(lookupsBeforeEm2, scope.diagnostics().get("lookups"));
+
+                // rawCache caches prepared resolveRaw results without creating bindings.
+                QuerySpec rawQuery = QuerySpec.exactMethod(Target.class, "zero", int.class);
+                RawResolution r1 = scope.resolveRaw(rawQuery);
+                eq(ResolutionStatus.RESOLVED, r1.status()); eq(0L, scope.diagnostics().get("bindings"));
+                long lookupsBeforeR2 = scope.diagnostics().get("lookups");
+                RawResolution r2 = scope.resolveRaw(rawQuery);
+                check(r1 == r2, "rawCache hit returns same RawResolution");
+                eq(lookupsBeforeR2, scope.diagnostics().get("lookups"));
+
+                scope.advanceCodeEpoch("clear caches");
+                eq(0L, scope.diagnostics().get("cachedQueries"));
+                check(scope.resolve(miss) != first, "epoch cleared negative cache");
+                check(scope.resolveRaw(rawQuery) != r1, "epoch cleared raw cache");
+            }
+            // Configurable singleFlightTimeoutMillis actually applies (100ms instead of 2000ms).
+            CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+            CandidateProvider slow = new CandidateProvider() {
+                @Override public ProviderDescriptor descriptor() { return new ProviderDescriptor("p", "1", 1, 0, "", Collections.emptyList()); }
+                @Override public CandidateBatch discover(CandidateRequest req) throws Exception {
+                    entered.countDown(); release.await(5, TimeUnit.SECONDS);
+                    return new CandidateBatch(Collections.singletonList(CoreContractTest.descriptor("zero", "I")), req.codeFingerprint(), "slow", true);
+                }
+                @Override public void close() { }
+            };
+            try (CodeScope scope = CodeScope.openWithOptions(LOADER, defaults.withSingleFlightTimeoutMillis(80))) {
+                scope.installProviders(ProviderRegistry.create(Collections.singletonList(slow)), IDENTITY);
+                QuerySpec q = QuerySpec.builder(Target.class, MemberKind.METHOD).name("zero").provider("p").build();
+                Thread owner = new Thread(() -> scope.resolve(q));
+                owner.setDaemon(true); owner.start();
+                await(entered);
+                long startNanos = System.nanoTime();
+                ResolutionResult timedOut = scope.resolve(q);
+                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                eq(ResolutionStatus.PARTIAL, timedOut.status()); eq("single_flight_timeout", timedOut.receipt().reason());
+                check(elapsedMs < 1500, "custom timeout fired well before 2000ms default: " + elapsedMs + "ms");
+                release.countDown(); owner.join(3000);
+            }
+        });
+        test("multi-slot-recent-table-serves-alternating-queries-and-preserves-lru-and-close", () -> {
+            try (CodeScope scope = CodeScope.open(LOADER, AccessPolicy.PRESERVE_JAVA_ACCESS, 16)) {
+                List<QuerySpec> queries = new ArrayList<>();
+                List<ResolutionResult> results = new ArrayList<>();
+                for (int i = 0; i < 6; i++) {
+                    QuerySpec q = QuerySpec.builder(Target.class, MemberKind.METHOD).name("zero").candidateBudget(100 + i).build();
+                    queries.add(q);
+                    results.add(scope.resolve(q));
+                }
+                // Warm into recentTable via lock hits.
+                for (int i = 0; i < queries.size(); i++) check(scope.resolve(queries.get(i)) == results.get(i), "warm " + i);
+                Field rtField = field(CodeScope.class, "recentTable");
+                check(rtField.get(scope) != null, "recentTable allocated on alternating hits");
+                long hitsBefore = scope.diagnostics().get("cacheHits");
+                for (int round = 0; round < 10; round++) {
+                    for (int i = 0; i < queries.size(); i++) check(scope.resolve(queries.get(i)) == results.get(i), "hot " + i);
+                }
+                eq(hitsBefore + 60L, scope.diagnostics().get("cacheHits"));
+                // Fill cache to capacity (16) and trigger eviction; recentTable clears cleanly and replays touched LRU.
+                for (int i = 6; i < 18; i++) {
+                    scope.resolve(QuerySpec.builder(Target.class, MemberKind.METHOD).name("zero").candidateBudget(100 + i).build());
+                }
+                eq(null, rtField.get(scope)); eq(16L, scope.diagnostics().get("cachedQueries"));
+                scope.advanceCodeEpoch("rt"); eq(null, rtField.get(scope));
+                // Re-populate recentTable, then verify advanceCodeEpoch clears it and issues new-epoch tokens.
+                QuerySpec qa = QuerySpec.method(Target.class, "zero"), qb = QuerySpec.method(Target.class, "one", int.class);
+                scope.resolve(qa); scope.resolve(qb); scope.resolve(qa); scope.resolve(qb);
+                check(rtField.get(scope) != null, "recentTable repopulated before epoch");
+                scope.advanceCodeEpoch("rt-populated");
+                eq(null, rtField.get(scope));
+                eq(2L, scope.resolve(qa).members().get(0).codeEpoch());
+                // Re-populate again and verify close clears recentTable.
+                scope.resolve(qb); scope.resolve(qa); scope.resolve(qb);
+                check(rtField.get(scope) != null, "recentTable repopulated before close");
+                scope.close();
+                eq(null, rtField.get(scope));
+                eq(ResolutionStatus.STALE, scope.resolve(qa).status());
+                eq(ResolutionStatus.STALE, scope.resolve(qb).status());
+            }
+        });
+        test("loaded-type-cache-evicts-lru-instead-of-freezing", () -> {
+            try (CodeScope small = CodeScope.open(LOADER, AccessPolicy.PRESERVE_JAVA_ACCESS, 2)) {
+                QuerySpec q1 = QuerySpec.exact(MemberDescriptor.method(Target.class.getName(), "zero", "I"));
+                QuerySpec q2 = QuerySpec.exact(MemberDescriptor.method(Child.class.getName(), "covariant", "Ljava/lang/String;"));
+                QuerySpec q3 = QuerySpec.exact(MemberDescriptor.method(ArityFixture.class.getName(), "choose", "I"));
+                QuerySpec q4 = QuerySpec.exact(MemberDescriptor.method(PrimitiveHolder.class.getName(), "echo1", "Ljava/lang/String;", "Ljava/lang/String;"));
+                // First lookup is uncached; subsequent lookups populate and evict via LRU bounded by 2.
+                small.resolveRaw(q1); small.resolveRaw(q2); small.resolveRaw(q3); small.resolveRaw(q4);
+                Map<?, ?> loaded = loadedTypes(small);
+                int entries = 0; for (Object names : loaded.values()) entries += ((Map<?, ?>) names).size();
+                eq(2, entries);
+                // The most recently resolved owner (PrimitiveHolder) must be retained instead of frozen at old entries!
+                Map<?, ?> loaderMap = (Map<?, ?>) loaded.get(LOADER);
+                check(loaderMap != null && loaderMap.containsKey(PrimitiveHolder.class.getName()), "most recent type retained by LRU: " + loaderMap);
+            }
+        });
+        test("plan-ergonomic-arity-and-zero-boxing-primitive-field-accessors", () -> {
+            try (CodeScope scope = CodeScope.open(LOADER)) {
+                ConstructorPlan ctor0 = scope.bindConstructor(QuerySpec.exactConstructor(PrimitiveHolder.class));
+                ConstructorPlan ctor1 = scope.bindConstructor(QuerySpec.exactConstructor(PrimitiveHolder.class, int.class));
+                PrimitiveHolder h0 = (PrimitiveHolder) ctor0.create0(); eq(0, h0.i);
+                PrimitiveHolder h1 = (PrimitiveHolder) ctor1.create1(77); eq(77, h1.i);
+
+                MethodPlan m0 = scope.bindMethod(QuerySpec.exactMethod(Target.class, "zero", int.class));
+                eq(0, m0.call0(new Target()));
+                MethodPlan m1 = scope.bindMethod(QuerySpec.exactMethod(PrimitiveHolder.class, "echo1", String.class, String.class));
+                eq("null-arg", m1.call1(h0, null));
+                eq("abc", m1.call1(h0, "abc"));
+                MethodPlan m2 = scope.bindMethod(QuerySpec.exactMethod(PrimitiveHolder.class, "echo2", String.class, String.class, int.class));
+                eq("k:5", m2.call2(h0, "k", 5));
+                MethodPlan ms = scope.bindMethod(QuerySpec.exactMethod(PrimitiveHolder.class, "greetStatic", String.class, String.class));
+                eq("hi:world", ms.callStatic("world"));
+
+                FieldPlan fz = scope.bindField(QuerySpec.exactField(PrimitiveHolder.class, "z", boolean.class));
+                FieldPlan fb = scope.bindField(QuerySpec.exactField(PrimitiveHolder.class, "b", byte.class));
+                FieldPlan fc = scope.bindField(QuerySpec.exactField(PrimitiveHolder.class, "c", char.class));
+                FieldPlan fs = scope.bindField(QuerySpec.exactField(PrimitiveHolder.class, "s", short.class));
+                FieldPlan fi = scope.bindField(QuerySpec.exactField(PrimitiveHolder.class, "i", int.class));
+                FieldPlan fj = scope.bindField(QuerySpec.exactField(PrimitiveHolder.class, "j", long.class));
+                FieldPlan ff = scope.bindField(QuerySpec.exactField(PrimitiveHolder.class, "f", float.class));
+                FieldPlan fd = scope.bindField(QuerySpec.exactField(PrimitiveHolder.class, "d", double.class));
+                fz.setBoolean(h0, true); eq(true, fz.getBoolean(h0));
+                fb.setByte(h0, (byte) 12); eq((byte) 12, fb.getByte(h0));
+                fc.setChar(h0, 'Z'); eq('Z', fc.getChar(h0));
+                fs.setShort(h0, (short) 321); eq((short) 321, fs.getShort(h0));
+                fi.setInt(h0, 123456); eq(123456, fi.getInt(h0));
+                fj.setLong(h0, 9876543210L); eq(9876543210L, fj.getLong(h0));
+                ff.setFloat(h0, 1.5f); eq(1.5f, ff.getFloat(h0));
+                fd.setDouble(h0, 2.25d); eq(2.25d, fd.getDouble(h0));
+
+                scope.close();
+                expect(StalePlanException.class, () -> fz.getBoolean(h0)); expect(StalePlanException.class, () -> fz.setBoolean(h0, false));
+                expect(StalePlanException.class, () -> fb.getByte(h0)); expect(StalePlanException.class, () -> fb.setByte(h0, (byte) 0));
+                expect(StalePlanException.class, () -> fc.getChar(h0)); expect(StalePlanException.class, () -> fc.setChar(h0, 'a'));
+                expect(StalePlanException.class, () -> fs.getShort(h0)); expect(StalePlanException.class, () -> fs.setShort(h0, (short) 0));
+                expect(StalePlanException.class, () -> fi.getInt(h0)); expect(StalePlanException.class, () -> fi.setInt(h0, 1));
+                expect(StalePlanException.class, () -> fj.getLong(h0)); expect(StalePlanException.class, () -> fj.setLong(h0, 1L));
+                expect(StalePlanException.class, () -> ff.getFloat(h0)); expect(StalePlanException.class, () -> ff.setFloat(h0, 1f));
+                expect(StalePlanException.class, () -> fd.getDouble(h0)); expect(StalePlanException.class, () -> fd.setDouble(h0, 1d));
+                expect(StalePlanException.class, () -> m0.call0(new Target()));
+                expect(StalePlanException.class, () -> ctor0.create0());
+            }
+            try (CodeScope wrongKindScope = CodeScope.open(LOADER)) {
+                ResolvedMember methodToken = wrongKindScope.resolve(QuerySpec.exactMethod(Target.class, "zero", int.class)).requireSingle();
+                expect(IllegalArgumentException.class, () -> wrongKindScope.getBooleanField(methodToken, new Target()));
+                expect(IllegalArgumentException.class, () -> wrongKindScope.setBooleanField(methodToken, new Target(), true));
+                expect(IllegalArgumentException.class, () -> wrongKindScope.getIntField(methodToken, new Target()));
+                expect(IllegalArgumentException.class, () -> wrongKindScope.setIntField(methodToken, new Target(), 1));
+                expect(IllegalArgumentException.class, () -> wrongKindScope.getDoubleField(methodToken, new Target()));
+                expect(IllegalArgumentException.class, () -> wrongKindScope.setDoubleField(methodToken, new Target(), 1.0));
+            }
+        });
+        test("v123-review-hardening-contracts", () -> {
+            // 1. FIELD directStructural respects non-empty parameterClasses().
+            try (CodeScope scope = CodeScope.open(LOADER)) {
+                QuerySpec fieldWithParams = QuerySpec.builder(Target.class, MemberKind.FIELD)
+                        .name("number").returns(int.class).parameters(int.class).parameterCount(0).build();
+                eq(ResolutionStatus.NOT_FOUND_IN_VISIBLE_UNIVERSE, scope.resolve(fieldWithParams).status());
+                // Multi-interface FIRST returns a valid matching method with complete == false.
+                ResolutionResult ifaceFirst = scope.resolve(QuerySpec.builder(ReturnSub.class, MemberKind.METHOD)
+                        .name("pickFirst").parameters().hierarchy(Hierarchy.JAVA_PUBLIC).selection(Selection.FIRST).build());
+                eq(ResolutionStatus.RESOLVED, ifaceFirst.status());
+                check(!ifaceFirst.receipt().coverage().complete(), "FIRST coverage stays incomplete");
+            }
+            // 2. QuerySpec staticOnly vs Modifier.STATIC conflict and null varargs/return guards.
+            expect(IllegalArgumentException.class, () -> QuerySpec.builder(Target.class, MemberKind.METHOD)
+                    .staticOnly(true).forbiddenModifiers(Modifier.STATIC).build());
+            expect(IllegalArgumentException.class, () -> QuerySpec.builder(Target.class, MemberKind.METHOD)
+                    .staticOnly(false).requiredModifiers(Modifier.STATIC).build());
+            expect(NullPointerException.class, () -> QuerySpec.exactMethod(Target.class, "zero", int.class, (Class<?>[]) null));
+            expect(NullPointerException.class, () -> QuerySpec.builder(Target.class, MemberKind.METHOD).returns(null));
+
+            // 3. negativeCache never caches PARTIAL, CANCELLED, AMBIGUOUS, or STALE; rawCache respects interruption.
+            CodeScope.Options opts = CodeScope.Options.defaults().withNegativeCache(true).withRawCache(true);
+            try (CodeScope scope = CodeScope.openWithOptions(LOADER, opts)) {
+                QuerySpec partialQ = QuerySpec.builder(Target.class, MemberKind.METHOD).name("missing").candidateBudget(1).build();
+                ResolutionResult p1 = scope.resolve(partialQ), p2 = scope.resolve(partialQ);
+                eq(ResolutionStatus.PARTIAL, p1.status()); check(p1 != p2, "PARTIAL not cached");
+                QuerySpec ambigQ = QuerySpec.builder(Target.class, MemberKind.METHOD).name("pick").build();
+                ResolutionResult a1 = scope.resolve(ambigQ), a2 = scope.resolve(ambigQ);
+                eq(ResolutionStatus.AMBIGUOUS, a1.status()); check(a1 != a2, "AMBIGUOUS not cached");
+                QuerySpec rawQ = QuerySpec.exactMethod(Target.class, "zero", int.class);
+                RawResolution cachedRaw = scope.resolveRaw(rawQ);
+                eq(ResolutionStatus.RESOLVED, cachedRaw.status());
+                try {
+                    Thread.currentThread().interrupt();
+                    eq(ResolutionStatus.CANCELLED, scope.resolveRaw(rawQ).status());
+                    check(Thread.currentThread().isInterrupted(), "rawCache hit checks interrupt");
+                } finally { Thread.interrupted(); }
+            }
+            // 4. resolveRaw hitting token cache preserves recent's LRU tail invariant.
+            try (CodeScope scope = CodeScope.open(LOADER, AccessPolicy.PRESERVE_JAVA_ACCESS, 2)) {
+                QuerySpec qa = QuerySpec.method(Target.class, "zero"), qb = QuerySpec.method(Target.class, "one", int.class);
+                scope.resolve(qa); scope.resolve(qb);
+                scope.resolve(qb); // recent points to qb
+                scope.resolveRaw(qa); // moves qa to LRU tail in cache -> must clear stale recent!
+                Field recentField = field(CodeScope.class, "recent");
+                eq(null, recentField.get(scope));
+            }
+            // 5. recentTable concurrent close race (CoW safe, zero stale hits after close returns).
+            for (int round = 0; round < 40; round++) {
+                CodeScope scope = CodeScope.open(LOADER, AccessPolicy.PRESERVE_JAVA_ACCESS, 32);
+                QuerySpec q1 = QuerySpec.exactMethod(Target.class, "zero", int.class);
+                QuerySpec q2 = QuerySpec.exactMethod(Target.class, "one", int.class, int.class);
+                ResolutionResult r1 = scope.resolve(q1), r2 = scope.resolve(q2);
+                scope.resolve(q1); scope.resolve(q2);
+                AtomicBoolean closed = new AtomicBoolean(); AtomicInteger violations = new AtomicInteger();
+                CountDownLatch started = new CountDownLatch(4); List<Thread> workers = new ArrayList<>();
+                for (int w = 0; w < 4; w++) {
+                    final int id = w;
+                    Thread t = new Thread(() -> {
+                        boolean first = true;
+                        for (int step = 0; step < 50000; step++) {
+                            boolean late = closed.get();
+                            QuerySpec q = ((step + id) & 1) == 0 ? q1 : q2;
+                            ResolutionResult res = scope.resolve(q);
+                            if (res == r1 || res == r2) { if (late) violations.incrementAndGet(); }
+                            else if (res.status() == ResolutionStatus.STALE) { if (first) started.countDown(); return; }
+                            else violations.incrementAndGet();
+                            if (first) { first = false; started.countDown(); }
+                        }
+                    });
+                    t.setDaemon(true); workers.add(t); t.start();
+                }
+                await(started); scope.close(); closed.set(true);
+                for (Thread t : workers) { t.join(3000); check(!t.isAlive(), "recentTable worker stopped"); }
+                eq(0, violations.get());
+            }
+            // 6. Deterministic guard against increment-then-check on closed admission cells (no rejected-caller drain).
+            CountDownLatch inFlight = new CountDownLatch(1), finishInFlight = new CountDownLatch(1);
+            AtomicInteger providerCloses = new AtomicInteger();
+            CandidateProvider blockingProvider = new CandidateProvider() {
+                @Override public ProviderDescriptor descriptor() { return new ProviderDescriptor("p", "1", 1, 0, "", Collections.emptyList()); }
+                @Override public CandidateBatch discover(CandidateRequest req) throws Exception {
+                    inFlight.countDown(); finishInFlight.await(5, TimeUnit.SECONDS);
+                    return new CandidateBatch(Collections.singletonList(CoreContractTest.descriptor("zero", "I")), req.codeFingerprint(), "block", true);
+                }
+                @Override public void close() { providerCloses.incrementAndGet(); }
+            };
+            CodeScope draining = CodeScope.open(LOADER);
+            draining.installProviders(ProviderRegistry.create(Collections.singletonList(blockingProvider)), IDENTITY);
+            inflate(draining);
+            Thread baseWork = new Thread(() -> draining.resolve(QuerySpec.builder(Target.class, MemberKind.METHOD).name("zero").provider("p").build()));
+            baseWork.setDaemon(true); baseWork.start();
+            try {
+                await(inFlight);
+                draining.close();
+                eq(0, providerCloses.get());
+                AtomicIntegerArray cellTable = (AtomicIntegerArray) field(CodeScope.class, "cells").get(draining);
+                Method admitCell = CodeScope.class.getDeclaredMethod("admitCell", AtomicIntegerArray.class);
+                admitCell.setAccessible(true);
+                InvocationTargetException rejected = expect(InvocationTargetException.class, () -> admitCell.invoke(draining, cellTable));
+                check(rejected.getCause() instanceof StalePlanException, "closed cell rejects with StalePlanException");
+                eq(0, providerCloses.get()); // rejected caller must never decrement PENDING or drain providers early
+            } finally {
+                finishInFlight.countDown();
+                baseWork.join(5000);
+            }
+            eq(1, providerCloses.get());
         });
     }
     private static QuerySpec exactWithBudget(Class<?> owner, MemberDescriptor descriptor, int budget) throws ReflectiveOperationException {

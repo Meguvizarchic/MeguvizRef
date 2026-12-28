@@ -23,6 +23,52 @@ import java.util.concurrent.atomic.*;
 /** Synchronous code lifetime. close rejects new work without waiting for in-flight target methods. */
 public final class CodeScope implements AutoCloseable {
     public enum State { OPEN, RETIRING, CLOSED }
+    /** Immutable configuration for {@link #openWithOptions(ClassLoader, Options)}. */
+    public static final class Options {
+        private static final Options DEFAULTS = new Options(AccessPolicy.PRESERVE_JAVA_ACCESS, 4096, 2000, false, false);
+        private final AccessPolicy accessPolicy;
+        private final int capacity;
+        private final long singleFlightTimeoutMillis;
+        private final boolean negativeCache;
+        private final boolean rawCache;
+        private Options(AccessPolicy accessPolicy, int capacity, long singleFlightTimeoutMillis, boolean negativeCache, boolean rawCache) {
+            this.accessPolicy = Objects.requireNonNull(accessPolicy, "accessPolicy");
+            if (capacity < 1 || capacity > 1000000) throw new IllegalArgumentException("capacity");
+            if (singleFlightTimeoutMillis < 1L || singleFlightTimeoutMillis > 600000L) throw new IllegalArgumentException("singleFlightTimeoutMillis");
+            this.capacity = capacity;
+            this.singleFlightTimeoutMillis = singleFlightTimeoutMillis;
+            this.negativeCache = negativeCache;
+            this.rawCache = rawCache;
+        }
+        public static Options defaults() { return DEFAULTS; }
+        public AccessPolicy accessPolicy() { return accessPolicy; }
+        public int capacity() { return capacity; }
+        public long singleFlightTimeoutMillis() { return singleFlightTimeoutMillis; }
+        public boolean negativeCache() { return negativeCache; }
+        public boolean rawCache() { return rawCache; }
+        public Options withAccessPolicy(AccessPolicy policy) { return new Options(policy, capacity, singleFlightTimeoutMillis, negativeCache, rawCache); }
+        public Options withCapacity(int value) { return new Options(accessPolicy, value, singleFlightTimeoutMillis, negativeCache, rawCache); }
+        public Options withSingleFlightTimeoutMillis(long millis) { return new Options(accessPolicy, capacity, millis, negativeCache, rawCache); }
+        public Options withNegativeCache(boolean enabled) { return new Options(accessPolicy, capacity, singleFlightTimeoutMillis, enabled, rawCache); }
+        public Options withRawCache(boolean enabled) { return new Options(accessPolicy, capacity, singleFlightTimeoutMillis, negativeCache, enabled); }
+        @Override public boolean equals(Object other) {
+            if (this == other) return true;
+            if (!(other instanceof Options)) return false;
+            Options o = (Options) other;
+            return accessPolicy == o.accessPolicy && capacity == o.capacity
+                    && singleFlightTimeoutMillis == o.singleFlightTimeoutMillis
+                    && negativeCache == o.negativeCache && rawCache == o.rawCache;
+        }
+        @Override public int hashCode() {
+            int value = Objects.hashCode(accessPolicy);
+            value = 31 * value + capacity;
+            value = 31 * value + Long.hashCode(singleFlightTimeoutMillis);
+            value = 31 * value + (negativeCache ? 1231 : 1237);
+            return 31 * value + (rawCache ? 1231 : 1237);
+        }
+    }
+    /** Number of lock-free hot query slots kept alongside {@link #recent} while cache has headroom below capacity. */
+    private static final int RECENT_SLOTS = 8;
     /** Sign bit of every admission word; set exactly once per word by close, under the lock. */
     private static final int CLOSING = Integer.MIN_VALUE;
     /** Bit 30 of the base word only: set under the lock right after {@link #cells} is published. */
@@ -51,6 +97,8 @@ public final class CodeScope implements AutoCloseable {
     private final Object lock = new Object();
     private final AccessPolicy accessPolicy;
     private final int capacity;
+    private final int singleFlightTimeoutMillis;
+    private final boolean negativeCache, rawCache;
     /**
      * Base admission word: in-flight resolutions/invocations in the low 30 bits, INFLATED in bit 30, CLOSING in the
      * sign bit. Plan calls CAS the count only while CLOSING and INFLATED are clear, so the uncontended path reads one
@@ -73,13 +121,19 @@ public final class CodeScope implements AutoCloseable {
     private long codeEpoch, nextSlot = 1, cacheHits;
     private boolean resolved;
     private Map<QuerySpec, ResolutionResult> cache;
+    private Map<QuerySpec, RawResolution> rawCacheMap;
     /**
      * Lock-free view of the cache's most recently used entry. Set under the lock by a cache hit, cleared by every put
      * (the new entry becomes the tail) and with the cache, so whenever it is non-null it is the LRU tail and serving it
      * leaves the eviction order unchanged. A scope whose results are never hit allocates nothing for it.
      */
     private volatile Recent recent;
-    /** Hits served from {@link #recent}, created with the first memo; diagnostics add its sum to cacheHits. */
+    /**
+     * Copy-on-write 8-slot lock-free hot table for alternating queries while {@code capacity > RECENT_SLOTS} and cache
+     * is below capacity; cleared and replayed into approximate LRU order before eviction, and cleared on epoch/close.
+     */
+    private volatile Recent[] recentTable;
+    /** Hits served from {@link #recent} or {@link #recentTable}, created with the first memo; diagnostics add its sum to cacheHits. */
     private LongAdder recentHits;
     private Map<Member, Slot> memberSlots;
     /** Current identity, epoch and append-only slot table; replaced under the lock, read lock-free by plan calls. */
@@ -91,16 +145,22 @@ public final class CodeScope implements AutoCloseable {
     private ProviderRegistry providers;
     private String codeFingerprint;
     private volatile String closeFailureType;
-    private CodeScope(ClassLoader loader, AccessPolicy accessPolicy, int capacity) {
+    private CodeScope(ClassLoader loader, AccessPolicy accessPolicy, int capacity, int singleFlightTimeoutMillis, boolean negativeCache, boolean rawCache) {
         if (capacity < 1 || capacity > 1000000) throw new IllegalArgumentException("capacity");
         this.loader = loader; this.accessPolicy = Objects.requireNonNull(accessPolicy); this.capacity = capacity;
+        this.singleFlightTimeoutMillis = singleFlightTimeoutMillis;
+        this.negativeCache = negativeCache; this.rawCache = rawCache;
         bindings = new Bindings(identity, 0, nextSlot, capacity);
     }
     private static String newIdentity() { return new UUID(IDENTITY_PREFIX, IDENTITY_SEQUENCE.incrementAndGet()).toString(); }
-    public static CodeScope open(ClassLoader loader) { return new CodeScope(loader, AccessPolicy.PRESERVE_JAVA_ACCESS, 4096); }
+    public static CodeScope open(ClassLoader loader) { return new CodeScope(loader, AccessPolicy.PRESERVE_JAVA_ACCESS, 4096, 2000, false, false); }
     /** Default capacity 4096 with an explicit access policy. */
-    public static CodeScope open(ClassLoader loader, AccessPolicy accessPolicy) { return new CodeScope(loader, accessPolicy, 4096); }
-    public static CodeScope open(ClassLoader loader, AccessPolicy accessPolicy, int capacity) { return new CodeScope(loader, accessPolicy, capacity); }
+    public static CodeScope open(ClassLoader loader, AccessPolicy accessPolicy) { return new CodeScope(loader, accessPolicy, 4096, 2000, false, false); }
+    public static CodeScope open(ClassLoader loader, AccessPolicy accessPolicy, int capacity) { return new CodeScope(loader, accessPolicy, capacity, 2000, false, false); }
+    public static CodeScope openWithOptions(ClassLoader loader, Options options) {
+        Objects.requireNonNull(options, "options");
+        return new CodeScope(loader, options.accessPolicy(), options.capacity(), (int) options.singleFlightTimeoutMillis(), options.negativeCache(), options.rawCache());
+    }
     public AccessPolicy accessPolicy() { return accessPolicy; }
     public boolean usesLoader(ClassLoader candidate) { synchronized (lock) { return state == State.OPEN && loader == candidate; } }
     /**
@@ -128,7 +188,20 @@ public final class CodeScope implements AutoCloseable {
         Objects.requireNonNull(query);
         // A non-null memo was read before close/epoch cleared it, so this hit is ordered before that change.
         Recent last = recent;
-        if (last != null && last.matches(query) && !Thread.currentThread().isInterrupted()) { last.hits.increment(); return last.result; }
+        if (last != null && last.matches(query) && !Thread.currentThread().isInterrupted()) {
+            if (!last.touched) last.touched = true;
+            last.hits.increment();
+            return last.result;
+        }
+        Recent[] hot = recentTable;
+        if (hot != null && !Thread.currentThread().isInterrupted()) {
+            Recent slot = hot[recentSlot(query.hashCode())];
+            if (slot != null && slot.matches(query)) {
+                if (!slot.touched) slot.touched = true;
+                slot.hits.increment();
+                return slot.result;
+            }
+        }
         Context context;
         synchronized (lock) {
             if (state != State.OPEN) return failure(query, ResolutionStatus.STALE, "scope_closed");
@@ -139,12 +212,13 @@ public final class CodeScope implements AutoCloseable {
             context = context();
             admission.incrementAndGet(); // OPEN under the lock, so CLOSING cannot be set concurrently
         }
-        try { return (ResolutionResult) coordinate(context, query, query, () -> resolveUncached(query, context)); }
+        try { return (ResolutionResult) coordinate(context, query, query, singleFlightTimeoutMillis, () -> resolveUncached(query, context)); }
         finally { release(BASE); }
     }
     /**
-     * Same lookup, statuses and receipt as {@link #resolve}, but returns raw members without creating bindings or
-     * caching the result, so it never reports binding_capacity. A cached token result for an equal query is reused.
+     * Same lookup, statuses and receipt as {@link #resolve}, but returns raw members without creating bindings,
+     * so it never reports binding_capacity. A cached token result for an equal query is reused; when
+     * {@link Options#rawCache()} is enabled, prepared raw results are also cached up to scope capacity.
      * Each returned member is prepared like {@link #exportRaw}: under TRY_SUPPRESS_JAVA_CHECKS the first rejected
      * setAccessible throws IllegalAccessException. The members are an explicit ownership escape and survive close.
      */
@@ -156,7 +230,11 @@ public final class CodeScope implements AutoCloseable {
             if (state != State.OPEN) return RawResolution.failed(failure(query, ResolutionStatus.STALE, "scope_closed"));
             if (Thread.currentThread().isInterrupted()) return RawResolution.failed(failure(query, ResolutionStatus.CANCELLED, "interrupted"));
             resolved = true;
-            ResolutionResult cached = cached(query);
+            if (rawCacheMap != null) {
+                RawResolution cachedRaw = rawCacheMap.get(query);
+                if (cachedRaw != null) { cacheHits++; return cachedRaw; }
+            }
+            ResolutionResult cached = cachedWithoutMemo(query);
             if (cached != null) {
                 hit = raw(cached);
                 cacheHits++;
@@ -168,10 +246,19 @@ public final class CodeScope implements AutoCloseable {
             RawResolution result = hit;
             if (result == null) {
                 Context miss = context;
-                Object value = coordinate(miss, new RawKey(query), query, () -> resolveUncachedRaw(query, miss));
+                Object value = coordinate(miss, new RawKey(query), query, singleFlightTimeoutMillis, () -> resolveUncachedRaw(query, miss));
                 result = value instanceof RawResolution ? (RawResolution) value : RawResolution.failed((ResolutionResult) value);
             }
             for (Member member : result.members()) prepareAccess(member);
+            if (hit == null && rawCache && isCacheable(result.status(), result.receipt().coverage(), result.receipt().reason())) {
+                synchronized (lock) {
+                    if (current(context)) {
+                        if (rawCacheMap == null) rawCacheMap = new LinkedHashMap<>(16, .75f, true);
+                        rawCacheMap.put(query, result);
+                        if (rawCacheMap.size() > capacity) rawCacheMap.remove(rawCacheMap.keySet().iterator().next());
+                    }
+                }
+            }
             return result;
         } finally { release(BASE); }
     }
@@ -194,9 +281,9 @@ public final class CodeScope implements AutoCloseable {
         return new RawResolution(cached.status(), members, cached.receipt());
     }
     /** Single-flight miss shared by both result shapes; coordinator failures map to the same incomplete results. */
-    private static Object coordinate(Context context, Object key, QuerySpec query, java.util.function.Supplier<Object> work) {
+    private static Object coordinate(Context context, Object key, QuerySpec query, long timeoutMillis, java.util.function.Supplier<Object> work) {
         try {
-            return context.coordinator.execute(key, work, 2000, interrupted -> {
+            return context.coordinator.execute(key, work, timeoutMillis, interrupted -> {
                 Thread.currentThread().interrupt();
                 return failure(query, ResolutionStatus.CANCELLED, "wait_interrupted", ResolutionReceipt.InterruptionOrigin.SINGLE_FLIGHT_WAITER);
             });
@@ -213,7 +300,11 @@ public final class CodeScope implements AutoCloseable {
     private RawResolution resolveUncachedRaw(QuerySpec query, Context context) {
         synchronized (lock) {
             if (!current(context)) return RawResolution.failed(failure(query, ResolutionStatus.STALE, "scope_invalidated"));
-            ResolutionResult cached = cached(query);
+            if (rawCacheMap != null) {
+                RawResolution cachedRaw = rawCacheMap.get(query);
+                if (cachedRaw != null) { cacheHits++; return cachedRaw; }
+            }
+            ResolutionResult cached = cachedWithoutMemo(query);
             if (cached != null) { cacheHits++; return raw(cached); }
         }
         ReflectionResolver.Outcome outcome = context.resolver.resolve(query, context.loader, context.providers, context.codeFingerprint);
@@ -292,13 +383,22 @@ public final class CodeScope implements AutoCloseable {
             }
             ResolutionReceipt receipt = new ResolutionReceipt(query.summary(), query.selection(), outcome.status, outcome.coverage, descriptors, outcome.reason, outcome.cause);
             ResolutionResult result = new ResolutionResult(outcome.status, members, receipt);
-            if (outcome.coverage.complete() && (outcome.status == ResolutionStatus.RESOLVED || outcome.status == ResolutionStatus.ALL_MATCHES)) {
+            if (isCacheable(outcome.status, outcome.coverage, outcome.reason)) {
                 if (cache == null) cache = new LinkedHashMap<>(16, .75f, true);
+                if (recentTable != null && cache.size() + 1 >= capacity) flushAndClearRecentTable();
                 cache.put(query, result); if (recent != null) recent = null;
                 if (cache.size() > capacity) cache.remove(cache.keySet().iterator().next());
             }
             return result;
         }
+    }
+    private boolean isCacheable(ResolutionStatus status, Coverage coverage, String reason) {
+        if (coverage.complete() && (status == ResolutionStatus.RESOLVED || status == ResolutionStatus.ALL_MATCHES)) return true;
+        if (!negativeCache) return false;
+        if (status == ResolutionStatus.NOT_FOUND_IN_VISIBLE_UNIVERSE && coverage.complete()) return true;
+        return status == ResolutionStatus.UNAVAILABLE && ("not_found_or_filtered".equals(reason)
+                || "owner_type_unavailable".equals(reason) || "method_return_mismatch".equals(reason)
+                || "field_type_mismatch".equals(reason));
     }
     /** Caller holds the lock. Every access-ordered hit moves the entry to the tail, so the memo follows it. */
     private ResolutionResult cached(QuerySpec query) {
@@ -307,9 +407,55 @@ public final class CodeScope implements AutoCloseable {
         if (cached != null) { Recent last = recent; if (last == null || last.result != cached) remember(query, cached); }
         return cached;
     }
+    /** Caller holds the lock. Serves a token-cache hit for resolveRaw without allocating memo structures, while preserving recent's LRU-tail invariant. */
+    private ResolutionResult cachedWithoutMemo(QuerySpec query) {
+        if (cache == null) return null;
+        ResolutionResult cached = cache.get(query);
+        if (cached != null && recent != null && recent.result != cached) recent = null;
+        return cached;
+    }
     private void remember(QuerySpec query, ResolutionResult result) {
         if (recentHits == null) recentHits = new LongAdder();
-        recent = new Recent(query, result, recentHits);
+        Recent[] table = recentTable;
+        int idx = recentSlot(query.hashCode());
+        if (table != null) {
+            Recent existing = table[idx];
+            if (existing != null && existing.result == result && existing.query.equals(query)) {
+                recent = existing;
+                return;
+            }
+        }
+        Recent entry = new Recent(query, result, recentHits);
+        if (capacity > RECENT_SLOTS && cache != null && cache.size() < capacity) {
+            if (table == null && recent != null) {
+                table = new Recent[RECENT_SLOTS];
+                Recent prev = recent;
+                table[recentSlot(prev.query.hashCode())] = prev;
+                table[idx] = entry;
+                recentTable = table;
+            } else if (table != null) {
+                Recent old = table[idx];
+                if (old != null && old.result != result && old.touched) {
+                    cache.get(old.query);
+                    cache.get(entry.query);
+                }
+                Recent[] next = table.clone();
+                next[idx] = entry;
+                recentTable = next;
+            }
+        }
+        recent = entry;
+    }
+    private void flushAndClearRecentTable() {
+        Recent[] table = recentTable;
+        recentTable = null;
+        if (table == null || cache == null) return;
+        for (Recent entry : table) {
+            if (entry != null && entry.touched) cache.get(entry.query);
+        }
+    }
+    private static int recentSlot(int hash) {
+        return (hash ^ (hash >>> 16)) & (RECENT_SLOTS - 1);
     }
     private boolean current(Context context) { return state == State.OPEN && identity.equals(context.identity) && codeEpoch == context.epoch; }
     private static ResolutionResult failure(QuerySpec query, ResolutionStatus status, String reason) {
@@ -372,6 +518,102 @@ public final class CodeScope implements AutoCloseable {
         int word = admit();
         try { ((Field) member).set(receiver, value); } finally { release(word); }
     }
+    public boolean getBooleanField(ResolvedMember token, Object receiver) throws IllegalAccessException {
+        Member member = bindings.find(token).member;
+        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        int word = admit();
+        try { return ((Field) member).getBoolean(receiver); } finally { release(word); }
+    }
+    public void setBooleanField(ResolvedMember token, Object receiver, boolean value) throws IllegalAccessException {
+        Member member = bindings.find(token).member;
+        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        int word = admit();
+        try { ((Field) member).setBoolean(receiver, value); } finally { release(word); }
+    }
+    public byte getByteField(ResolvedMember token, Object receiver) throws IllegalAccessException {
+        Member member = bindings.find(token).member;
+        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        int word = admit();
+        try { return ((Field) member).getByte(receiver); } finally { release(word); }
+    }
+    public void setByteField(ResolvedMember token, Object receiver, byte value) throws IllegalAccessException {
+        Member member = bindings.find(token).member;
+        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        int word = admit();
+        try { ((Field) member).setByte(receiver, value); } finally { release(word); }
+    }
+    public char getCharField(ResolvedMember token, Object receiver) throws IllegalAccessException {
+        Member member = bindings.find(token).member;
+        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        int word = admit();
+        try { return ((Field) member).getChar(receiver); } finally { release(word); }
+    }
+    public void setCharField(ResolvedMember token, Object receiver, char value) throws IllegalAccessException {
+        Member member = bindings.find(token).member;
+        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        int word = admit();
+        try { ((Field) member).setChar(receiver, value); } finally { release(word); }
+    }
+    public short getShortField(ResolvedMember token, Object receiver) throws IllegalAccessException {
+        Member member = bindings.find(token).member;
+        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        int word = admit();
+        try { return ((Field) member).getShort(receiver); } finally { release(word); }
+    }
+    public void setShortField(ResolvedMember token, Object receiver, short value) throws IllegalAccessException {
+        Member member = bindings.find(token).member;
+        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        int word = admit();
+        try { ((Field) member).setShort(receiver, value); } finally { release(word); }
+    }
+    public int getIntField(ResolvedMember token, Object receiver) throws IllegalAccessException {
+        Member member = bindings.find(token).member;
+        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        int word = admit();
+        try { return ((Field) member).getInt(receiver); } finally { release(word); }
+    }
+    public void setIntField(ResolvedMember token, Object receiver, int value) throws IllegalAccessException {
+        Member member = bindings.find(token).member;
+        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        int word = admit();
+        try { ((Field) member).setInt(receiver, value); } finally { release(word); }
+    }
+    public long getLongField(ResolvedMember token, Object receiver) throws IllegalAccessException {
+        Member member = bindings.find(token).member;
+        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        int word = admit();
+        try { return ((Field) member).getLong(receiver); } finally { release(word); }
+    }
+    public void setLongField(ResolvedMember token, Object receiver, long value) throws IllegalAccessException {
+        Member member = bindings.find(token).member;
+        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        int word = admit();
+        try { ((Field) member).setLong(receiver, value); } finally { release(word); }
+    }
+    public float getFloatField(ResolvedMember token, Object receiver) throws IllegalAccessException {
+        Member member = bindings.find(token).member;
+        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        int word = admit();
+        try { return ((Field) member).getFloat(receiver); } finally { release(word); }
+    }
+    public void setFloatField(ResolvedMember token, Object receiver, float value) throws IllegalAccessException {
+        Member member = bindings.find(token).member;
+        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        int word = admit();
+        try { ((Field) member).setFloat(receiver, value); } finally { release(word); }
+    }
+    public double getDoubleField(ResolvedMember token, Object receiver) throws IllegalAccessException {
+        Member member = bindings.find(token).member;
+        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        int word = admit();
+        try { return ((Field) member).getDouble(receiver); } finally { release(word); }
+    }
+    public void setDoubleField(ResolvedMember token, Object receiver, double value) throws IllegalAccessException {
+        Member member = bindings.find(token).member;
+        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        int word = admit();
+        try { ((Field) member).setDouble(receiver, value); } finally { release(word); }
+    }
     public Object construct(ResolvedMember token, Object[] arguments) throws IllegalAccessException, InvocationTargetException, InstantiationException {
         Member member = bindings.find(token).member;
         if (!(member instanceof Constructor<?>)) throw new IllegalArgumentException("wrong member kind");
@@ -424,6 +666,8 @@ public final class CodeScope implements AutoCloseable {
             if (state != State.OPEN) throw new StalePlanException("scope closed");
             if (codeEpoch == Long.MAX_VALUE) { identity = newIdentity(); codeEpoch = 0; } else codeEpoch++;
             if (cache != null) cache.clear(); if (recent != null) recent = null; if (memberSlots != null) memberSlots.clear(); bindings = new Bindings(identity, codeEpoch, nextSlot, capacity);
+            if (recentTable != null) recentTable = null;
+            if (rawCacheMap != null) rawCacheMap.clear();
             if (resolver != null) resolver.clear();
             resolver = null; codeFingerprint = null;
             oldCoordinator = coordinator; coordinator = null;
@@ -433,7 +677,7 @@ public final class CodeScope implements AutoCloseable {
     public Map<String, Long> diagnostics() {
         synchronized (lock) {
             Map<String, Long> values = new LinkedHashMap<>();
-            values.put("cacheHits", cacheHits + (recentHits == null ? 0 : recentHits.sum())); values.put("cachedQueries", cache == null ? 0L : (long) cache.size()); values.put("bindings", (long) bindings.size);
+            values.put("cacheHits", cacheHits + (recentHits == null ? 0 : recentHits.sum())); values.put("cachedQueries", (cache == null ? 0L : (long) cache.size()) + (rawCacheMap == null ? 0L : (long) rawCacheMap.size())); values.put("bindings", (long) bindings.size);
             values.put("schemas", resolver == null ? 0L : (long) resolver.schemaSize()); values.put("parameterReads", resolver == null ? 0L : resolver.parameterReads());
             values.put("candidateChecks", resolver == null ? 0L : resolver.candidateChecks()); values.put("lookups", resolver == null ? 0L : resolver.lookups());
             values.put("inFlight", inFlight());
@@ -465,6 +709,8 @@ public final class CodeScope implements AutoCloseable {
                 drained = idle == CELLS + 1 || table.addAndGet(PENDING, -(idle + 1)) == 0;
             }
             state = State.RETIRING; loader = null; bindings = Bindings.CLOSED; cache = null; if (recent != null) recent = null; memberSlots = null; codeFingerprint = null;
+            if (recentTable != null) recentTable = null;
+            rawCacheMap = null;
             if (resolver != null) resolver.clear();
             previous = coordinator; coordinator = null;
             if (drained) { state = State.CLOSED; retired = providers; providers = null; }
@@ -559,6 +805,7 @@ public final class CodeScope implements AutoCloseable {
         final QuerySpec query;
         final ResolutionResult result;
         final LongAdder hits;
+        volatile boolean touched;
         Recent(QuerySpec query, ResolutionResult result, LongAdder hits) { this.query = query; this.result = result; this.hits = hits; }
         boolean matches(QuerySpec candidate) { return candidate == query || (candidate.hashCode() == query.hashCode() && candidate.equals(query)); }
     }

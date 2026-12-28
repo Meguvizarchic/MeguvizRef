@@ -32,28 +32,38 @@ public class ResolveBenchmark {
     /** Exact descriptor with reference parameter and return types (each resolved through Class.forName on a miss). */
     final QuerySpec exactReference = QuerySpec.exact(MemberDescriptor.method(WideTarget.class.getName(), "pick", "Ljava/lang/String;", "Ljava/lang/String;"));
     final QuerySpec structural = QuerySpec.builder(WideTarget.class, MemberKind.METHOD).name("m077").parameters(int.class).build();
+    final QuerySpec directExactMethod = QuerySpec.exactMethod(WideTarget.class, "m077", int.class, int.class);
+    final QuerySpec directMissingMethod = QuerySpec.method(WideTarget.class, "nonexistent", int.class);
     /** Same shape as the Hook bridge default query: name + arity, ALL, no bridge/synthetic. */
     final QuerySpec bridgeAll = QuerySpec.builder(WideTarget.class, MemberKind.METHOD).name("pick").selection(Selection.ALL)
             .resultLimit(4096).bridge(false).synthetic(false).parameterCount(1).build();
     final QuerySpec inherited = QuerySpec.builder(WideChild.class, MemberKind.METHOD).name("hashCode").parameters()
             .hierarchy(Hierarchy.SUPERCLASSES).build();
     final QuerySpec[] session = new QuerySpec[8];
-    CodeScope shared;
+    final QuerySpec[] alternating = new QuerySpec[4];
+    CodeScope shared, optionsScope;
 
     @Setup
-    public void setUp() {
+    public void setUp() throws Exception {
         for (int i = 0; i < session.length; i++) {
             int index = 10 + i * 17;
             session[i] = QuerySpec.builder(WideTarget.class, MemberKind.METHOD).name(String.format("m%03d", index))
                     .selection(Selection.ALL).parameterCount(index % 4).bridge(false).synthetic(false).build();
         }
+        for (int i = 0; i < alternating.length; i++) {
+            alternating[i] = QuerySpec.exactMethod(WideTarget.class, String.format("m%03d", i * 4 + 1), int.class, int.class);
+        }
         shared = CodeScope.open(LOADER);
         shared.resolve(exact).requireSingle();
         shared.resolve(structural).requireSingle();
+        for (QuerySpec q : alternating) { shared.resolve(q).requireSingle(); shared.resolve(q).requireSingle(); }
+        optionsScope = CodeScope.openWithOptions(LOADER, CodeScope.Options.defaults().withNegativeCache(true).withRawCache(true));
+        optionsScope.resolve(directMissingMethod);
+        optionsScope.resolveRaw(directExactMethod);
     }
 
     @TearDown
-    public void tearDown() { shared.close(); }
+    public void tearDown() { shared.close(); optionsScope.close(); }
 
     @Benchmark
     public CodeScope scopeOpenClose() {
@@ -94,6 +104,24 @@ public class ResolveBenchmark {
     public ResolutionResult structuralMissFreshScope() {
         try (CodeScope scope = CodeScope.open(LOADER)) { return scope.resolve(structural); }
     }
+
+    @Benchmark
+    public ResolutionResult directExactMethodMissFreshScope() {
+        try (CodeScope scope = CodeScope.open(LOADER)) { return scope.resolve(directExactMethod); }
+    }
+
+    @Benchmark
+    public int alternatingFourHits() {
+        int sum = 0;
+        for (QuerySpec q : alternating) sum += shared.resolve(q).members().size();
+        return sum;
+    }
+
+    @Benchmark
+    public ResolutionResult negativeCacheHit() { return optionsScope.resolve(directMissingMethod); }
+
+    @Benchmark
+    public int rawCacheHit() throws Exception { return optionsScope.resolveRaw(directExactMethod).members().size(); }
 
     @Benchmark
     public ResolutionResult bridgeAllMissFreshScope() {

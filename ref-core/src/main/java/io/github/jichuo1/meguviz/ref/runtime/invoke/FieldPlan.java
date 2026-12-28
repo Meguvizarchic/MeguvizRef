@@ -25,4 +25,20 @@ public final class FieldPlan {
     public MemberDescriptor descriptor() { return member.descriptor(); }
     public Object get(Object receiver) throws IllegalAccessException { return scope.getField(member, receiver); }
     public void set(Object receiver, Object value) throws IllegalAccessException { scope.setField(member, receiver, value); }
+    public boolean getBoolean(Object receiver) throws IllegalAccessException { return scope.getBooleanField(member, receiver); }
+    public void setBoolean(Object receiver, boolean value) throws IllegalAccessException { scope.setBooleanField(member, receiver, value); }
+    public byte getByte(Object receiver) throws IllegalAccessException { return scope.getByteField(member, receiver); }
+    public void setByte(Object receiver, byte value) throws IllegalAccessException { scope.setByteField(member, receiver, value); }
+    public char getChar(Object receiver) throws IllegalAccessException { return scope.getCharField(member, receiver); }
+    public void setChar(Object receiver, char value) throws IllegalAccessException { scope.setCharField(member, receiver, value); }
+    public short getShort(Object receiver) throws IllegalAccessException { return scope.getShortField(member, receiver); }
+    public void setShort(Object receiver, short value) throws IllegalAccessException { scope.setShortField(member, receiver, value); }
+    public int getInt(Object receiver) throws IllegalAccessException { return scope.getIntField(member, receiver); }
+    public void setInt(Object receiver, int value) throws IllegalAccessException { scope.setIntField(member, receiver, value); }
+    public long getLong(Object receiver) throws IllegalAccessException { return scope.getLongField(member, receiver); }
+    public void setLong(Object receiver, long value) throws IllegalAccessException { scope.setLongField(member, receiver, value); }
+    public float getFloat(Object receiver) throws IllegalAccessException { return scope.getFloatField(member, receiver); }
+    public void setFloat(Object receiver, float value) throws IllegalAccessException { scope.setFloatField(member, receiver, value); }
+    public double getDouble(Object receiver) throws IllegalAccessException { return scope.getDoubleField(member, receiver); }
+    public void setDouble(Object receiver, double value) throws IllegalAccessException { scope.setDoubleField(member, receiver, value); }
 }

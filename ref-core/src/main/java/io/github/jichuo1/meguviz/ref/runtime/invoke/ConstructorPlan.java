@@ -16,6 +16,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.util.Objects;
 
 public final class ConstructorPlan {
+    private static final Object[] EMPTY_ARGS = new Object[0];
     private final CodeScope scope;
     private final ResolvedMember member;
     public ConstructorPlan(CodeScope scope, ResolvedMember member) {
@@ -27,4 +28,8 @@ public final class ConstructorPlan {
     public Object newInstance(Object[] arguments) throws IllegalAccessException, InvocationTargetException, InstantiationException { return scope.construct(member, arguments); }
     /** Varargs form of {@link #newInstance}, with Constructor.newInstance's array convention. */
     public Object create(Object... arguments) throws IllegalAccessException, InvocationTargetException, InstantiationException { return scope.construct(member, arguments); }
+    /** Zero-argument construction without varargs array allocation. */
+    public Object create0() throws IllegalAccessException, InvocationTargetException, InstantiationException { return scope.construct(member, EMPTY_ARGS); }
+    /** Single-argument construction that avoids Java/Kotlin varargs {@code null} ambiguity. */
+    public Object create1(Object arg0) throws IllegalAccessException, InvocationTargetException, InstantiationException { return scope.construct(member, new Object[]{arg0}); }
 }

@@ -16,6 +16,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.util.Objects;
 
 public final class MethodPlan {
+    private static final Object[] EMPTY_ARGS = new Object[0];
     private final CodeScope scope;
     private final ResolvedMember member;
     public MethodPlan(CodeScope scope, ResolvedMember member) {
@@ -27,4 +28,12 @@ public final class MethodPlan {
     public Object invoke(Object receiver, Object[] arguments) throws IllegalAccessException, InvocationTargetException { return scope.invokeMethod(member, receiver, arguments); }
     /** Varargs form of {@link #invoke}, with Method.invoke's array convention; same conversion and exceptions. */
     public Object call(Object receiver, Object... arguments) throws IllegalAccessException, InvocationTargetException { return scope.invokeMethod(member, receiver, arguments); }
+    /** Zero-argument call without varargs array allocation. */
+    public Object call0(Object receiver) throws IllegalAccessException, InvocationTargetException { return scope.invokeMethod(member, receiver, EMPTY_ARGS); }
+    /** Single-argument call that avoids Java/Kotlin varargs {@code null} ambiguity. */
+    public Object call1(Object receiver, Object arg0) throws IllegalAccessException, InvocationTargetException { return scope.invokeMethod(member, receiver, new Object[]{arg0}); }
+    /** Two-argument call without varargs overload ambiguity. */
+    public Object call2(Object receiver, Object arg0, Object arg1) throws IllegalAccessException, InvocationTargetException { return scope.invokeMethod(member, receiver, new Object[]{arg0, arg1}); }
+    /** Static-method shortcut equivalent to {@code call(null, arguments)}. */
+    public Object callStatic(Object... arguments) throws IllegalAccessException, InvocationTargetException { return scope.invokeMethod(member, null, arguments); }
 }

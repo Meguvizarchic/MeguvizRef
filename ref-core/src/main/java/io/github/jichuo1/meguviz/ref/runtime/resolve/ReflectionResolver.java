@@ -16,7 +16,11 @@ import java.lang.reflect.*;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicLong;
 
-/** Public reflection only. Candidate enumeration order is preserved for explicit FIRST. */
+/**
+ * Public reflection only. Structural enumeration preserves reflection order for explicit FIRST; exact-name/parameter
+ * direct lookups use {@code getDeclaredMethod}/{@code getMethod}/{@code getDeclaredField}/{@code getField} semantics
+ * (skipping bridge matches and falling back to full structural enumeration when needed).
+ */
 public final class ReflectionResolver {
     private final int schemaCapacity;
     private final Map<Member, MethodSchema> schemas = new LinkedHashMap<>(16, .75f, true);
@@ -43,6 +47,7 @@ public final class ReflectionResolver {
      * {@code schemaCapacity} entries; dropped with the resolver (epoch, close).
      */
     private IdentityHashMap<ClassLoader, Map<String, Class<?>>> loaded;
+    private LinkedHashMap<LoadedKey, Boolean> loadedLru;
     private int loadedTypes;
     /** Last coverage universe built by this resolver; immutable, so a racy read sees a complete value or another one. */
     private Universe lastUniverse;
@@ -52,17 +57,36 @@ public final class ReflectionResolver {
     public long candidateChecks() { return candidateChecks.get(); }
     public long lookups() { return lookups.get(); }
     public synchronized int schemaSize() { return schemas.size(); }
-    public synchronized void clear() { lastUniverse = null; schemas.clear(); tables.clear(); tableMembers = 0; lastTable = null; loaded = null; loadedTypes = 0; }
+    public synchronized void clear() { lastUniverse = null; schemas.clear(); tables.clear(); loadedLru = null; tableMembers = 0; lastTable = null; loaded = null; loadedTypes = 0; }
     private synchronized Class<?> loadedType(ClassLoader loader, String name) {
         Map<String, Class<?>> names = loaded == null ? null : loaded.get(loader);
-        return names == null ? null : names.get(name);
+        Class<?> type = names == null ? null : names.get(name);
+        if (type != null && loadedLru != null) loadedLru.get(new LoadedKey(loader, name));
+        return type;
     }
     private synchronized void rememberType(ClassLoader loader, String name, Class<?> type) {
-        if (loadedTypes >= schemaCapacity) return;
-        if (loaded == null) loaded = new IdentityHashMap<>(4);
+        if (schemaCapacity <= 0) return;
+        if (loaded == null) { loaded = new IdentityHashMap<>(4); loadedLru = new LinkedHashMap<>(16, .75f, true); }
         Map<String, Class<?>> names = loaded.get(loader);
         if (names == null) loaded.put(loader, names = new HashMap<>());
-        if (names.putIfAbsent(name, type) == null) loadedTypes++;
+        LoadedKey key = new LoadedKey(loader, name);
+        if (names.putIfAbsent(name, type) == null) {
+            loadedTypes++;
+            loadedLru.put(key, Boolean.TRUE);
+            if (loadedTypes > schemaCapacity) {
+                Iterator<LoadedKey> eldest = loadedLru.keySet().iterator();
+                LoadedKey victim = eldest.next();
+                eldest.remove();
+                Map<String, Class<?>> victimMap = loaded.get(victim.loader);
+                if (victimMap != null) {
+                    victimMap.remove(victim.name);
+                    if (victimMap.isEmpty()) loaded.remove(victim.loader);
+                }
+                loadedTypes--;
+            }
+        } else {
+            loadedLru.get(key);
+        }
     }
     /** {@code Class.forName(name, false, loader)} through the per-scope cache. */
     private Class<?> loadOwner(String name, ClassLoader loader, boolean reuse) throws ClassNotFoundException {
@@ -106,6 +130,8 @@ public final class ReflectionResolver {
             Class<?> owner = query.runtimeOwner() == null ? loadOwner(query.owner(), loader, reuse) : query.runtimeOwner();
             if (query.providerId() != null) return provider(query, owner, loader, registry, codeFingerprint);
             if (query.exactDescriptor() != null) return exact(query, owner, loader, reuse);
+            Outcome direct = directStructural(query, owner);
+            if (direct != null) return direct;
             return structural(query, owner);
         } catch (ClassNotFoundException e) { return failure(ResolutionStatus.UNAVAILABLE, query, "owner_type_unavailable", e); }
         catch (LinkageError e) { return failure(ResolutionStatus.PARTIAL, query, "signature_linkage_failure", e); }
@@ -164,6 +190,242 @@ public final class ReflectionResolver {
             } else member = owner.getDeclaredConstructor(parameters);
             return single(member, d, query, 1);
         } catch (NoSuchMethodException | NoSuchFieldException e) { return failure(ResolutionStatus.UNAVAILABLE, query, "not_found_or_filtered", e); }
+    }
+    /**
+     * Direct O(1)/O(log N) lookup fast path for runtime-typed queries that can be answered definitively without
+     * enumerating whole declared/public member tables (critical on Android ART). Uses {@code getDeclaredConstructor},
+     * {@code getDeclaredMethod}/{@code getMethod}, and {@code getDeclaredField}/{@code getField} semantics (skipping
+     * bridge methods for {@code Selection.FIRST}). Returns {@code null} whenever full structural enumeration is
+     * required (wildcards, covariant/bridge ambiguity, {@code JAVA_PUBLIC} non-FIRST hits, or linkage/security fallback).
+     */
+    private Outcome directStructural(QuerySpec query, Class<?> owner) {
+        if (query.argumentClasses() != null) return null;
+        MemberKind kind = query.kind();
+        Hierarchy hierarchy = query.hierarchy();
+        Selection selection = query.selection();
+        Class<?> returnClass = query.returnClass();
+        Class<?> returnAssignable = query.returnAssignableTo();
+        if (kind == MemberKind.CONSTRUCTOR) {
+            Class<?>[] parameters = query.parameterClasses();
+            if (parameters == null) return null;
+            if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, Collections.emptyList(), false, 0, "interrupted", null);
+            int inspected = 0;
+            try {
+                inspected = 1;
+                Constructor<?> ctor = owner.getDeclaredConstructor(parameters);
+                if (Thread.currentThread().isInterrupted()) {
+                    candidateChecks.addAndGet(inspected);
+                    return outcome(ResolutionStatus.CANCELLED, query, Collections.emptyList(), false, inspected, "interrupted", null);
+                }
+                if (!cheapMatches(ctor, query)
+                        || (returnClass != null && returnClass != void.class)
+                        || (returnAssignable != null && !returnAssignable.isAssignableFrom(void.class))) {
+                    candidateChecks.addAndGet(inspected);
+                    return select(query, Collections.emptyList(), true, inspected, "complete_visible_universe", null);
+                }
+                Entry entry = new Entry(ctor, MemberDescriptor.from(ctor));
+                candidateChecks.addAndGet(inspected);
+                if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, Collections.emptyList(), false, inspected, "interrupted", null);
+                if (selection == Selection.FIRST) return select(query, Collections.singletonList(entry), false, inspected, "first_in_reflection_order", null);
+                if (selection == Selection.ALL && query.resultLimit() == 1) return select(query, Collections.singletonList(entry), false, inspected, "result_limit", null);
+                return select(query, Collections.singletonList(entry), true, inspected, "complete_visible_universe", null);
+            } catch (NoSuchMethodException absent) {
+                candidateChecks.addAndGet(inspected);
+                if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, Collections.emptyList(), false, inspected, "interrupted", null);
+                return select(query, Collections.emptyList(), true, inspected, "complete_visible_universe", null);
+            } catch (LinkageError | SecurityException fallback) {
+                if (inspected != 0) candidateChecks.addAndGet(inspected);
+                return null;
+            }
+        }
+        String name = query.name();
+        if (name == null) return null;
+        if (kind == MemberKind.METHOD) {
+            Class<?>[] parameters = query.parameterClasses();
+            if (parameters == null) return null;
+            if (hierarchy == Hierarchy.JAVA_PUBLIC) {
+                if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, Collections.emptyList(), false, 0, "interrupted", null);
+                try {
+                    Method direct = owner.getMethod(name, parameters);
+                    if (Thread.currentThread().isInterrupted()) {
+                        candidateChecks.addAndGet(1);
+                        return outcome(ResolutionStatus.CANCELLED, query, Collections.emptyList(), false, 1, "interrupted", null);
+                    }
+                    if (selection == Selection.FIRST && !direct.isBridge()
+                            && cheapMatches(direct, query)
+                            && (returnClass == null || direct.getReturnType() == returnClass)
+                            && (returnAssignable == null || returnAssignable.isAssignableFrom(direct.getReturnType()))) {
+                        Entry entry = new Entry(direct, MemberDescriptor.from(direct));
+                        candidateChecks.addAndGet(1);
+                        if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, Collections.emptyList(), false, 1, "interrupted", null);
+                        return select(query, Collections.singletonList(entry), false, 1, "first_in_reflection_order", null);
+                    }
+                    candidateChecks.addAndGet(1);
+                    return null;
+                } catch (NoSuchMethodException absent) {
+                    candidateChecks.addAndGet(1);
+                    if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, Collections.emptyList(), false, 1, "interrupted", null);
+                    return select(query, Collections.emptyList(), true, 1, "complete_visible_universe", null);
+                } catch (LinkageError | SecurityException fallback) {
+                    candidateChecks.addAndGet(1);
+                    return null;
+                }
+            }
+            // DECLARED or SUPERCLASSES
+            int depth = 0, inspected = 0;
+            List<Entry> matches = null;
+            try {
+                for (Class<?> current = owner; current != null; current = current.getSuperclass()) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        return outcome(ResolutionStatus.CANCELLED, query, matches == null ? Collections.emptyList() : matches, false, inspected, "interrupted", null);
+                    }
+                    if (++depth > query.depthLimit()) {
+                        return select(query, matches == null ? Collections.emptyList() : matches, false, inspected, "hierarchy_budget", null);
+                    }
+                    if (inspected >= query.candidateBudget()) {
+                        return select(query, matches == null ? Collections.emptyList() : matches, false, inspected, "candidate_budget", null);
+                    }
+                    inspected++;
+                    Method direct;
+                    try { direct = current.getDeclaredMethod(name, parameters); }
+                    catch (NoSuchMethodException absent) {
+                        if (hierarchy != Hierarchy.SUPERCLASSES) break;
+                        continue;
+                    } catch (LinkageError | SecurityException fallback) {
+                        return null;
+                    }
+                    if (returnClass != null) {
+                        if (direct.getReturnType() != returnClass) return null; // potential covariant bridge mismatch
+                        if (cheapMatches(direct, query)
+                                && (returnAssignable == null || returnAssignable.isAssignableFrom(returnClass))) {
+                            Entry entry;
+                            try { entry = new Entry(direct, MemberDescriptor.from(direct)); }
+                            catch (LinkageError fallback) { return null; }
+                            if (selection == Selection.FIRST) {
+                                return select(query, Collections.singletonList(entry), false, inspected, "first_in_reflection_order", null);
+                            }
+                            if (matches == null) matches = new ArrayList<>(2);
+                            matches.add(entry);
+                            if (selection == Selection.UNIQUE && matches.size() == 2) {
+                                return select(query, matches, false, inspected, "multiple_matches", null);
+                            }
+                            if (selection == Selection.ALL && matches.size() == query.resultLimit()) {
+                                return select(query, matches, false, inspected, "result_limit", null);
+                            }
+                        }
+                    } else if (selection == Selection.FIRST) {
+                        if (!direct.isBridge() && cheapMatches(direct, query)
+                                && (returnAssignable == null || returnAssignable.isAssignableFrom(direct.getReturnType()))) {
+                            Entry entry;
+                            try { entry = new Entry(direct, MemberDescriptor.from(direct)); }
+                            catch (LinkageError fallback) { return null; }
+                            return select(query, Collections.singletonList(entry), false, inspected, "first_in_reflection_order", null);
+                        }
+                        return null;
+                    } else {
+                        // UNIQUE/ALL without returnClass: a class may declare a covariant bridge alongside the real method.
+                        return null;
+                    }
+                    if (hierarchy != Hierarchy.SUPERCLASSES) break;
+                }
+                List<Entry> found = matches == null ? Collections.emptyList() : matches;
+                if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, found, false, inspected, "interrupted", null);
+                return select(query, found, true, inspected, "complete_visible_universe", null);
+            } finally {
+                if (inspected != 0) candidateChecks.addAndGet(inspected);
+            }
+        }
+        // FIELD with explicit name
+        Class<?>[] fieldParams = query.parameterClasses();
+        if (fieldParams != null && fieldParams.length != 0) return null;
+        if (hierarchy == Hierarchy.JAVA_PUBLIC) {
+            if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, Collections.emptyList(), false, 0, "interrupted", null);
+            try {
+                Field direct = owner.getField(name);
+                if (Thread.currentThread().isInterrupted()) {
+                    candidateChecks.addAndGet(1);
+                    return outcome(ResolutionStatus.CANCELLED, query, Collections.emptyList(), false, 1, "interrupted", null);
+                }
+                if (selection == Selection.FIRST && cheapMatches(direct, query)
+                        && (returnClass == null || direct.getType() == returnClass)
+                        && (returnAssignable == null || returnAssignable.isAssignableFrom(direct.getType()))) {
+                    Entry entry = new Entry(direct, MemberDescriptor.from(direct));
+                    candidateChecks.addAndGet(1);
+                    if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, Collections.emptyList(), false, 1, "interrupted", null);
+                    return select(query, Collections.singletonList(entry), false, 1, "first_in_reflection_order", null);
+                }
+                candidateChecks.addAndGet(1);
+                return null;
+            } catch (NoSuchFieldException absent) {
+                candidateChecks.addAndGet(1);
+                if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, Collections.emptyList(), false, 1, "interrupted", null);
+                return select(query, Collections.emptyList(), true, 1, "complete_visible_universe", null);
+            } catch (LinkageError | SecurityException fallback) {
+                candidateChecks.addAndGet(1);
+                return null;
+            }
+        }
+        int depth = 0, inspected = 0;
+        List<Entry> matches = null;
+        try {
+            for (Class<?> current = owner; current != null; current = current.getSuperclass()) {
+                if (Thread.currentThread().isInterrupted()) {
+                    return outcome(ResolutionStatus.CANCELLED, query, matches == null ? Collections.emptyList() : matches, false, inspected, "interrupted", null);
+                }
+                if (++depth > query.depthLimit()) {
+                    return select(query, matches == null ? Collections.emptyList() : matches, false, inspected, "hierarchy_budget", null);
+                }
+                if (inspected >= query.candidateBudget()) {
+                    return select(query, matches == null ? Collections.emptyList() : matches, false, inspected, "candidate_budget", null);
+                }
+                inspected++;
+                Field direct;
+                try { direct = current.getDeclaredField(name); }
+                catch (NoSuchFieldException absent) {
+                    if (hierarchy != Hierarchy.SUPERCLASSES) break;
+                    continue;
+                } catch (LinkageError | SecurityException fallback) {
+                    return null;
+                }
+                if (returnClass != null) {
+                    if (direct.getType() != returnClass) return null; // potential synthetic multi-type same-name field
+                    if (cheapMatches(direct, query)
+                            && (returnAssignable == null || returnAssignable.isAssignableFrom(returnClass))) {
+                        Entry entry;
+                        try { entry = new Entry(direct, MemberDescriptor.from(direct)); }
+                        catch (LinkageError fallback) { return null; }
+                        if (selection == Selection.FIRST) {
+                            return select(query, Collections.singletonList(entry), false, inspected, "first_in_reflection_order", null);
+                        }
+                        if (matches == null) matches = new ArrayList<>(2);
+                        matches.add(entry);
+                        if (selection == Selection.UNIQUE && matches.size() == 2) {
+                            return select(query, matches, false, inspected, "multiple_matches", null);
+                        }
+                        if (selection == Selection.ALL && matches.size() == query.resultLimit()) {
+                            return select(query, matches, false, inspected, "result_limit", null);
+                        }
+                    }
+                } else if (selection == Selection.FIRST) {
+                    if (cheapMatches(direct, query)
+                            && (returnAssignable == null || returnAssignable.isAssignableFrom(direct.getType()))) {
+                        Entry entry;
+                        try { entry = new Entry(direct, MemberDescriptor.from(direct)); }
+                        catch (LinkageError fallback) { return null; }
+                        return select(query, Collections.singletonList(entry), false, inspected, "first_in_reflection_order", null);
+                    }
+                    return null;
+                } else {
+                    return null;
+                }
+                if (hierarchy != Hierarchy.SUPERCLASSES) break;
+            }
+            List<Entry> found = matches == null ? Collections.emptyList() : matches;
+            if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, found, false, inspected, "interrupted", null);
+            return select(query, found, true, inspected, "complete_visible_universe", null);
+        } finally {
+            if (inspected != 0) candidateChecks.addAndGet(inspected);
+        }
     }
     /**
      * The walked domain has no equal Members: one declared table per distinct class (Member equality includes the
@@ -268,7 +530,10 @@ public final class ReflectionResolver {
             String name = member instanceof Constructor<?> ? "<init>" : member.getName();
             if (!query.name().equals(name)) return false;
         }
-        if (query.staticOnly() != null && query.staticOnly() != Modifier.isStatic(member.getModifiers())) return false;
+        int modifiers = member.getModifiers();
+        if (query.staticOnly() != null && query.staticOnly() != Modifier.isStatic(modifiers)) return false;
+        int required = query.requiredModifiers(), forbidden = query.forbiddenModifiers();
+        if ((required | forbidden) != 0 && ((modifiers & required) != required || (modifiers & forbidden) != 0)) return false;
         if (query.parameterCount() >= 0) {
             int count = member instanceof Method ? ((Method) member).getParameterCount() : member instanceof Constructor<?> ? ((Constructor<?>) member).getParameterCount() : 0;
             if (query.parameterCount() != count) return false;
@@ -279,7 +544,8 @@ public final class ReflectionResolver {
     private boolean matches(MethodSchema schema, QuerySpec query, Class<?>[] parameters, Class<?>[] arguments) {
         if (parameters != null && !schema.parametersEqual(parameters)) return false;
         if (arguments != null && !schema.argumentsMatch(arguments, query.compatibility())) return false;
-        return query.returnClass() == null || query.returnClass() == schema.type();
+        if (query.returnClass() != null && query.returnClass() != schema.type()) return false;
+        return query.returnAssignableTo() == null || query.returnAssignableTo().isAssignableFrom(schema.type());
     }
     private Outcome provider(QuerySpec query, Class<?> owner, ClassLoader loader, ProviderRegistry registry, String fingerprint) {
         if (registry == null || fingerprint == null) return failure(ResolutionStatus.UNAVAILABLE, query, "provider_or_code_identity_missing", null);
@@ -443,6 +709,23 @@ public final class ReflectionResolver {
         final int shape;
         final Member[] members;
         LastTable(Class<?> owner, int shape, Member[] members) { this.owner = owner; this.shape = shape; this.members = members; }
+    }
+    private static final class LoadedKey {
+        final ClassLoader loader;
+        final String name;
+        final int hash;
+        LoadedKey(ClassLoader loader, String name) {
+            this.loader = loader;
+            this.name = name;
+            this.hash = System.identityHashCode(loader) * 31 + name.hashCode();
+        }
+        @Override public boolean equals(Object other) {
+            if (this == other) return true;
+            if (!(other instanceof LoadedKey)) return false;
+            LoadedKey that = (LoadedKey) other;
+            return loader == that.loader && name.equals(that.name);
+        }
+        @Override public int hashCode() { return hash; }
     }
     private static final class TableKey {
         final Class<?> owner;

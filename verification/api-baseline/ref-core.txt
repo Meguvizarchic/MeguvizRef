@@ -106,8 +106,11 @@ public final class io.github.jichuo1.meguviz.ref.api.query.QuerySpec {
   public static io.github.jichuo1.meguviz.ref.api.query.QuerySpec exact(io.github.jichuo1.meguviz.ref.api.descriptor.MemberDescriptor);
   public static io.github.jichuo1.meguviz.ref.api.query.QuerySpec$Builder builder(java.lang.Class<?>, io.github.jichuo1.meguviz.ref.api.descriptor.MemberKind);
   public static io.github.jichuo1.meguviz.ref.api.query.QuerySpec method(java.lang.Class<?>, java.lang.String, java.lang.Class<?>...);
+  public static io.github.jichuo1.meguviz.ref.api.query.QuerySpec exactMethod(java.lang.Class<?>, java.lang.String, java.lang.Class<?>, java.lang.Class<?>...);
   public static io.github.jichuo1.meguviz.ref.api.query.QuerySpec field(java.lang.Class<?>, java.lang.String);
+  public static io.github.jichuo1.meguviz.ref.api.query.QuerySpec exactField(java.lang.Class<?>, java.lang.String, java.lang.Class<?>);
   public static io.github.jichuo1.meguviz.ref.api.query.QuerySpec constructor(java.lang.Class<?>, java.lang.Class<?>...);
+  public static io.github.jichuo1.meguviz.ref.api.query.QuerySpec exactConstructor(java.lang.Class<?>, java.lang.Class<?>...);
   public static io.github.jichuo1.meguviz.ref.api.query.QuerySpec$Builder builder(java.lang.String, io.github.jichuo1.meguviz.ref.api.descriptor.MemberKind);
   public java.lang.String owner();
   public java.lang.String name();
@@ -124,10 +127,13 @@ public final class io.github.jichuo1.meguviz.ref.api.query.QuerySpec {
   public int candidateBudget();
   public int resultLimit();
   public int depthLimit();
+  public int requiredModifiers();
+  public int forbiddenModifiers();
   public java.lang.String providerId();
   public java.lang.Class<?>[] parameterClasses();
   public java.lang.Class<?>[] argumentClasses();
   public java.lang.Class<?> returnClass();
+  public java.lang.Class<?> returnAssignableTo();
   public boolean portable();
   public java.lang.String summary();
   public boolean equals(java.lang.Object);
@@ -139,11 +145,14 @@ public final class io.github.jichuo1.meguviz.ref.api.query.QuerySpec$Builder {
   public io.github.jichuo1.meguviz.ref.api.query.QuerySpec$Builder parameters(java.lang.Class<?>...);
   public io.github.jichuo1.meguviz.ref.api.query.QuerySpec$Builder arguments(io.github.jichuo1.meguviz.ref.api.query.CompatibilityPolicy, java.lang.Object...);
   public io.github.jichuo1.meguviz.ref.api.query.QuerySpec$Builder returns(java.lang.Class<?>);
+  public io.github.jichuo1.meguviz.ref.api.query.QuerySpec$Builder returnAssignableTo(java.lang.Class<?>);
   public io.github.jichuo1.meguviz.ref.api.query.QuerySpec$Builder hierarchy(io.github.jichuo1.meguviz.ref.api.query.Hierarchy);
   public io.github.jichuo1.meguviz.ref.api.query.QuerySpec$Builder selection(io.github.jichuo1.meguviz.ref.api.query.Selection);
   public io.github.jichuo1.meguviz.ref.api.query.QuerySpec$Builder staticOnly(boolean);
   public io.github.jichuo1.meguviz.ref.api.query.QuerySpec$Builder bridge(boolean);
   public io.github.jichuo1.meguviz.ref.api.query.QuerySpec$Builder synthetic(boolean);
+  public io.github.jichuo1.meguviz.ref.api.query.QuerySpec$Builder requiredModifiers(int);
+  public io.github.jichuo1.meguviz.ref.api.query.QuerySpec$Builder forbiddenModifiers(int);
   public io.github.jichuo1.meguviz.ref.api.query.QuerySpec$Builder parameterCount(int);
   public io.github.jichuo1.meguviz.ref.api.query.QuerySpec$Builder candidateBudget(int);
   public io.github.jichuo1.meguviz.ref.api.query.QuerySpec$Builder resultLimit(int);
@@ -209,6 +218,8 @@ public final class io.github.jichuo1.meguviz.ref.runtime.invoke.ConstructorPlan 
   public io.github.jichuo1.meguviz.ref.api.descriptor.MemberDescriptor descriptor();
   public java.lang.Object newInstance(java.lang.Object[]) throws java.lang.IllegalAccessException, java.lang.reflect.InvocationTargetException, java.lang.InstantiationException;
   public java.lang.Object create(java.lang.Object...) throws java.lang.IllegalAccessException, java.lang.reflect.InvocationTargetException, java.lang.InstantiationException;
+  public java.lang.Object create0() throws java.lang.IllegalAccessException, java.lang.reflect.InvocationTargetException, java.lang.InstantiationException;
+  public java.lang.Object create1(java.lang.Object) throws java.lang.IllegalAccessException, java.lang.reflect.InvocationTargetException, java.lang.InstantiationException;
 }
 Compiled from "FieldPlan.java"
 public final class io.github.jichuo1.meguviz.ref.runtime.invoke.FieldPlan {
@@ -216,6 +227,22 @@ public final class io.github.jichuo1.meguviz.ref.runtime.invoke.FieldPlan {
   public io.github.jichuo1.meguviz.ref.api.descriptor.MemberDescriptor descriptor();
   public java.lang.Object get(java.lang.Object) throws java.lang.IllegalAccessException;
   public void set(java.lang.Object, java.lang.Object) throws java.lang.IllegalAccessException;
+  public boolean getBoolean(java.lang.Object) throws java.lang.IllegalAccessException;
+  public void setBoolean(java.lang.Object, boolean) throws java.lang.IllegalAccessException;
+  public byte getByte(java.lang.Object) throws java.lang.IllegalAccessException;
+  public void setByte(java.lang.Object, byte) throws java.lang.IllegalAccessException;
+  public char getChar(java.lang.Object) throws java.lang.IllegalAccessException;
+  public void setChar(java.lang.Object, char) throws java.lang.IllegalAccessException;
+  public short getShort(java.lang.Object) throws java.lang.IllegalAccessException;
+  public void setShort(java.lang.Object, short) throws java.lang.IllegalAccessException;
+  public int getInt(java.lang.Object) throws java.lang.IllegalAccessException;
+  public void setInt(java.lang.Object, int) throws java.lang.IllegalAccessException;
+  public long getLong(java.lang.Object) throws java.lang.IllegalAccessException;
+  public void setLong(java.lang.Object, long) throws java.lang.IllegalAccessException;
+  public float getFloat(java.lang.Object) throws java.lang.IllegalAccessException;
+  public void setFloat(java.lang.Object, float) throws java.lang.IllegalAccessException;
+  public double getDouble(java.lang.Object) throws java.lang.IllegalAccessException;
+  public void setDouble(java.lang.Object, double) throws java.lang.IllegalAccessException;
 }
 Compiled from "MethodPlan.java"
 public final class io.github.jichuo1.meguviz.ref.runtime.invoke.MethodPlan {
@@ -223,6 +250,10 @@ public final class io.github.jichuo1.meguviz.ref.runtime.invoke.MethodPlan {
   public io.github.jichuo1.meguviz.ref.api.descriptor.MemberDescriptor descriptor();
   public java.lang.Object invoke(java.lang.Object, java.lang.Object[]) throws java.lang.IllegalAccessException, java.lang.reflect.InvocationTargetException;
   public java.lang.Object call(java.lang.Object, java.lang.Object...) throws java.lang.IllegalAccessException, java.lang.reflect.InvocationTargetException;
+  public java.lang.Object call0(java.lang.Object) throws java.lang.IllegalAccessException, java.lang.reflect.InvocationTargetException;
+  public java.lang.Object call1(java.lang.Object, java.lang.Object) throws java.lang.IllegalAccessException, java.lang.reflect.InvocationTargetException;
+  public java.lang.Object call2(java.lang.Object, java.lang.Object, java.lang.Object) throws java.lang.IllegalAccessException, java.lang.reflect.InvocationTargetException;
+  public java.lang.Object callStatic(java.lang.Object...) throws java.lang.IllegalAccessException, java.lang.reflect.InvocationTargetException;
 }
 Compiled from "StalePlanException.java"
 public final class io.github.jichuo1.meguviz.ref.runtime.invoke.StalePlanException extends java.lang.IllegalStateException {
@@ -273,6 +304,7 @@ public final class io.github.jichuo1.meguviz.ref.scope.CodeScope implements java
   public static io.github.jichuo1.meguviz.ref.scope.CodeScope open(java.lang.ClassLoader);
   public static io.github.jichuo1.meguviz.ref.scope.CodeScope open(java.lang.ClassLoader, io.github.jichuo1.meguviz.ref.api.query.AccessPolicy);
   public static io.github.jichuo1.meguviz.ref.scope.CodeScope open(java.lang.ClassLoader, io.github.jichuo1.meguviz.ref.api.query.AccessPolicy, int);
+  public static io.github.jichuo1.meguviz.ref.scope.CodeScope openWithOptions(java.lang.ClassLoader, io.github.jichuo1.meguviz.ref.scope.CodeScope$Options);
   public io.github.jichuo1.meguviz.ref.api.query.AccessPolicy accessPolicy();
   public boolean usesLoader(java.lang.ClassLoader);
   public boolean isCurrent(java.lang.ClassLoader, java.lang.String, long);
@@ -293,10 +325,42 @@ public final class io.github.jichuo1.meguviz.ref.scope.CodeScope implements java
   public java.lang.Object invokeMethod(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object, java.lang.Object[]) throws java.lang.IllegalAccessException, java.lang.reflect.InvocationTargetException;
   public java.lang.Object getField(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object) throws java.lang.IllegalAccessException;
   public void setField(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object, java.lang.Object) throws java.lang.IllegalAccessException;
+  public boolean getBooleanField(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object) throws java.lang.IllegalAccessException;
+  public void setBooleanField(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object, boolean) throws java.lang.IllegalAccessException;
+  public byte getByteField(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object) throws java.lang.IllegalAccessException;
+  public void setByteField(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object, byte) throws java.lang.IllegalAccessException;
+  public char getCharField(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object) throws java.lang.IllegalAccessException;
+  public void setCharField(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object, char) throws java.lang.IllegalAccessException;
+  public short getShortField(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object) throws java.lang.IllegalAccessException;
+  public void setShortField(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object, short) throws java.lang.IllegalAccessException;
+  public int getIntField(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object) throws java.lang.IllegalAccessException;
+  public void setIntField(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object, int) throws java.lang.IllegalAccessException;
+  public long getLongField(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object) throws java.lang.IllegalAccessException;
+  public void setLongField(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object, long) throws java.lang.IllegalAccessException;
+  public float getFloatField(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object) throws java.lang.IllegalAccessException;
+  public void setFloatField(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object, float) throws java.lang.IllegalAccessException;
+  public double getDoubleField(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object) throws java.lang.IllegalAccessException;
+  public void setDoubleField(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object, double) throws java.lang.IllegalAccessException;
   public java.lang.Object construct(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object[]) throws java.lang.IllegalAccessException, java.lang.reflect.InvocationTargetException, java.lang.InstantiationException;
   public void advanceCodeEpoch(java.lang.String);
   public java.util.Map<java.lang.String, java.lang.Long> diagnostics();
   public void close();
+}
+Compiled from "CodeScope.java"
+public final class io.github.jichuo1.meguviz.ref.scope.CodeScope$Options {
+  public static io.github.jichuo1.meguviz.ref.scope.CodeScope$Options defaults();
+  public io.github.jichuo1.meguviz.ref.api.query.AccessPolicy accessPolicy();
+  public int capacity();
+  public long singleFlightTimeoutMillis();
+  public boolean negativeCache();
+  public boolean rawCache();
+  public io.github.jichuo1.meguviz.ref.scope.CodeScope$Options withAccessPolicy(io.github.jichuo1.meguviz.ref.api.query.AccessPolicy);
+  public io.github.jichuo1.meguviz.ref.scope.CodeScope$Options withCapacity(int);
+  public io.github.jichuo1.meguviz.ref.scope.CodeScope$Options withSingleFlightTimeoutMillis(long);
+  public io.github.jichuo1.meguviz.ref.scope.CodeScope$Options withNegativeCache(boolean);
+  public io.github.jichuo1.meguviz.ref.scope.CodeScope$Options withRawCache(boolean);
+  public boolean equals(java.lang.Object);
+  public int hashCode();
 }
 Compiled from "CodeScope.java"
 public final class io.github.jichuo1.meguviz.ref.scope.CodeScope$State extends java.lang.Enum<io.github.jichuo1.meguviz.ref.scope.CodeScope$State> {
@@ -359,4 +423,7 @@ Compiled from "ReceiptStore.java"
 public interface io.github.jichuo1.meguviz.ref.spi.ReceiptStore {
   public abstract java.util.Optional<byte[]> read(java.lang.String) throws java.io.IOException;
   public abstract void write(java.lang.String, byte[]) throws java.io.IOException;
+  public default boolean delete(java.lang.String) throws java.io.IOException;
+  public default void clear() throws java.io.IOException;
+  public default void writeAll(java.util.Map<java.lang.String, byte[]>) throws java.io.IOException;
 }

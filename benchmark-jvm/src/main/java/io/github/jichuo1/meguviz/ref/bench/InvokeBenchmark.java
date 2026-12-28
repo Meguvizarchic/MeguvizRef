@@ -37,7 +37,7 @@ public class InvokeBenchmark {
     Field field;
     Constructor<?> constructor;
     CodeScope scope, wideScope, contendedScope;
-    MethodPlan plan, highSlotPlan, contendedPlan;
+    MethodPlan plan, highSlotPlan, contendedPlan, zeroArgPlan;
     FieldPlan fieldPlan;
     ConstructorPlan constructorPlan;
 
@@ -50,6 +50,7 @@ public class InvokeBenchmark {
         MemberDescriptor sum = MemberDescriptor.method(owner, "sum", "I", "I", "I");
         scope = CodeScope.open(LOADER);
         plan = scope.bindMethod(scope.resolve(QuerySpec.exact(sum)).requireSingle());
+        zeroArgPlan = scope.bindMethod(QuerySpec.exactMethod(WideTarget.class, "m000", int.class));
         fieldPlan = scope.bindField(scope.resolve(QuerySpec.exact(MemberDescriptor.field(owner, "value", "I"))).requireSingle());
         constructorPlan = scope.bindConstructor(scope.resolve(QuerySpec.exact(MemberDescriptor.constructor(owner, "I"))).requireSingle());
         // A long-lived scope whose plan sits beyond the small Long cache (slot > 127).
@@ -157,6 +158,12 @@ public class InvokeBenchmark {
 
     @Benchmark
     public Object planFieldGet() throws Exception { return fieldPlan.get(target); }
+
+    @Benchmark
+    public int planFieldGetInt() throws Exception { return fieldPlan.getInt(target); }
+
+    @Benchmark
+    public Object planCall0() throws Exception { return zeroArgPlan.call0(target); }
 
     @Benchmark
     public Object directNewInstance() throws Exception { return constructor.newInstance(constructorArguments); }
