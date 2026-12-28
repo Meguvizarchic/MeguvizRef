@@ -20,13 +20,18 @@ import java.util.*;
  * CodeScope creates instances.
  */
 public final class RawResolution {
+    private static final List<Member> EMPTY_MEMBERS = Collections.unmodifiableList(Collections.emptyList());
     private final ResolutionStatus status;
     private final List<Member> members;
     private final ResolutionReceipt receipt;
     RawResolution(ResolutionStatus status, List<Member> members, ResolutionReceipt receipt) {
-        this.status = Objects.requireNonNull(status); this.members = Collections.unmodifiableList(members); this.receipt = Objects.requireNonNull(receipt);
+        this.status = Objects.requireNonNull(status);
+        this.members = members.isEmpty() ? EMPTY_MEMBERS
+                : members.size() == 1 ? members
+                : Collections.unmodifiableList(members);
+        this.receipt = Objects.requireNonNull(receipt);
     }
-    static RawResolution failed(ResolutionResult failure) { return new RawResolution(failure.status(), Collections.emptyList(), failure.receipt()); }
+    static RawResolution failed(ResolutionResult failure) { return new RawResolution(failure.status(), EMPTY_MEMBERS, failure.receipt()); }
     public ResolutionStatus status() { return status; }
     /** Unmodifiable; scope close or epoch changes do not revoke these references. */
     public List<Member> members() { return members; }

@@ -72,7 +72,7 @@ public final class CodeScope implements AutoCloseable {
     private String identity = newIdentity();
     private long codeEpoch, nextSlot = 1, cacheHits;
     private boolean resolved;
-    private final Map<QuerySpec, ResolutionResult> cache = new LinkedHashMap<>(16, .75f, true);
+    private Map<QuerySpec, ResolutionResult> cache;
     /**
      * Lock-free view of the cache's most recently used entry. Set under the lock by a cache hit, cleared by every put
      * (the new entry becomes the tail) and with the cache, so whenever it is non-null it is the LRU tail and serving it
@@ -81,7 +81,7 @@ public final class CodeScope implements AutoCloseable {
     private volatile Recent recent;
     /** Hits served from {@link #recent}, created with the first memo; diagnostics add its sum to cacheHits. */
     private LongAdder recentHits;
-    private final Map<Member, Slot> memberSlots = new HashMap<>();
+    private Map<Member, Slot> memberSlots;
     /** Current identity, epoch and append-only slot table; replaced under the lock, read lock-free by plan calls. */
     private volatile Bindings bindings;
     /** Created on the first cache miss and dropped by advanceCodeEpoch; diagnostics treat null as empty. */
@@ -136,8 +136,8 @@ public final class CodeScope implements AutoCloseable {
             resolved = true;
             ResolutionResult cached = cached(query);
             if (cached != null) { cacheHits++; return cached; }
-            admission.incrementAndGet(); // OPEN under the lock, so CLOSING cannot be set concurrently
             context = context();
+            admission.incrementAndGet(); // OPEN under the lock, so CLOSING cannot be set concurrently
         }
         try { return (ResolutionResult) coordinate(context, query, query, () -> resolveUncached(query, context)); }
         finally { release(BASE); }
@@ -157,8 +157,12 @@ public final class CodeScope implements AutoCloseable {
             if (Thread.currentThread().isInterrupted()) return RawResolution.failed(failure(query, ResolutionStatus.CANCELLED, "interrupted"));
             resolved = true;
             ResolutionResult cached = cached(query);
-            admission.incrementAndGet(); // access preparation below still counts as in-flight work
-            if (cached != null) { cacheHits++; hit = raw(cached); } else context = context();
+            if (cached != null) {
+                hit = raw(cached);
+                cacheHits++;
+                if (accessPolicy == AccessPolicy.PRESERVE_JAVA_ACCESS) return hit;
+            } else context = context();
+            admission.incrementAndGet(); // access preparation or uncached resolution counts as in-flight work
         }
         try {
             RawResolution result = hit;
@@ -178,8 +182,15 @@ public final class CodeScope implements AutoCloseable {
     }
     /** Caller holds the lock; cached tokens always belong to the current bindings. */
     private RawResolution raw(ResolutionResult cached) {
-        List<Member> members = new ArrayList<>(cached.members().size());
-        for (ResolvedMember token : cached.members()) members.add(bindings.find(token).member);
+        List<ResolvedMember> tokens = cached.members();
+        int count = tokens.size();
+        List<Member> members;
+        if (count == 0) members = Collections.emptyList();
+        else if (count == 1) members = Collections.singletonList(bindings.find(tokens.get(0)).member);
+        else {
+            members = new ArrayList<>(count);
+            for (ResolvedMember token : tokens) members.add(bindings.find(token).member);
+        }
         return new RawResolution(cached.status(), members, cached.receipt());
     }
     /** Single-flight miss shared by both result shapes; coordinator failures map to the same incomplete results. */
@@ -209,9 +220,21 @@ public final class CodeScope implements AutoCloseable {
         synchronized (lock) {
             // Nothing is published here; the lock orders the currency check against close and epoch changes.
             if (!current(context)) return RawResolution.failed(failure(query, ResolutionStatus.STALE, "scope_invalidated"));
-            List<Member> members = new ArrayList<>(outcome.entries.size());
-            List<MemberDescriptor> descriptors = new ArrayList<>(outcome.entries.size());
-            for (ReflectionResolver.Entry entry : outcome.entries) { members.add(entry.member); descriptors.add(entry.descriptor); }
+            int entryCount = outcome.entries.size();
+            List<Member> members;
+            List<MemberDescriptor> descriptors;
+            if (entryCount == 0) {
+                members = Collections.emptyList();
+                descriptors = Collections.emptyList();
+            } else if (entryCount == 1) {
+                ReflectionResolver.Entry entry = outcome.entries.get(0);
+                members = Collections.singletonList(entry.member);
+                descriptors = Collections.singletonList(entry.descriptor);
+            } else {
+                members = new ArrayList<>(entryCount);
+                descriptors = new ArrayList<>(entryCount);
+                for (ReflectionResolver.Entry entry : outcome.entries) { members.add(entry.member); descriptors.add(entry.descriptor); }
+            }
             return new RawResolution(outcome.status, members, new ResolutionReceipt(query.summary(), query.selection(), outcome.status, outcome.coverage, descriptors, outcome.reason, outcome.cause));
         }
     }
@@ -225,27 +248,52 @@ public final class CodeScope implements AutoCloseable {
         synchronized (lock) {
             if (!current(context)) return failure(query, ResolutionStatus.STALE, "scope_invalidated");
             // Resolver outcomes are distinct by Member: structural uses visited, provider uses seen, and exact has one entry.
-            int missing = 0;
-            for (ReflectionResolver.Entry entry : outcome.entries) if (!memberSlots.containsKey(entry.member)) missing++;
+            int entryCount = outcome.entries.size();
             Bindings table = bindings;
-            if ((long) table.size + missing > capacity) {
-                if (outcome.status == ResolutionStatus.CANCELLED) {
-                    ResolutionReceipt receipt = new ResolutionReceipt(query.summary(), query.selection(), outcome.status, outcome.coverage, Collections.emptyList(), outcome.reason, outcome.cause);
-                    return new ResolutionResult(outcome.status, Collections.emptyList(), receipt);
+            if ((long) table.size + entryCount > capacity) {
+                int missing;
+                if (memberSlots == null) missing = entryCount;
+                else {
+                    missing = 0;
+                    for (ReflectionResolver.Entry entry : outcome.entries) if (!memberSlots.containsKey(entry.member)) missing++;
                 }
-                return failure(query, ResolutionStatus.PARTIAL, "binding_capacity");
+                if ((long) table.size + missing > capacity) {
+                    if (outcome.status == ResolutionStatus.CANCELLED) {
+                        ResolutionReceipt receipt = new ResolutionReceipt(query.summary(), query.selection(), outcome.status, outcome.coverage, Collections.emptyList(), outcome.reason, outcome.cause);
+                        return new ResolutionResult(outcome.status, Collections.emptyList(), receipt);
+                    }
+                    return failure(query, ResolutionStatus.PARTIAL, "binding_capacity");
+                }
             }
-            List<ResolvedMember> members = new ArrayList<>(outcome.entries.size());
-            List<MemberDescriptor> descriptors = new ArrayList<>(outcome.entries.size());
-            for (ReflectionResolver.Entry entry : outcome.entries) {
-                Slot slot = memberSlots.get(entry.member);
-                if (slot == null) { slot = new Slot(nextSlot++, entry.member, entry.descriptor); memberSlots.put(entry.member, slot); table.append(slot); }
-                // Tokens share the slot's (equal) descriptor instance so plan calls usually pass the identity check.
-                members.add(new ResolvedMember(identity, codeEpoch, slot.number, slot.descriptor)); descriptors.add(entry.descriptor);
+            List<ResolvedMember> members;
+            List<MemberDescriptor> descriptors;
+            if (entryCount == 0) {
+                members = Collections.emptyList();
+                descriptors = Collections.emptyList();
+            } else {
+                if (memberSlots == null) memberSlots = new HashMap<>();
+                if (entryCount == 1) {
+                    ReflectionResolver.Entry entry = outcome.entries.get(0);
+                    Slot slot = memberSlots.get(entry.member);
+                    if (slot == null) { slot = new Slot(nextSlot++, entry.member, entry.descriptor); memberSlots.put(entry.member, slot); table.append(slot); }
+                    // Tokens share the slot's (equal) descriptor instance so plan calls usually pass the identity check.
+                    members = Collections.singletonList(new ResolvedMember(identity, codeEpoch, slot.number, slot.descriptor));
+                    descriptors = Collections.singletonList(entry.descriptor);
+                } else {
+                    members = new ArrayList<>(entryCount);
+                    descriptors = new ArrayList<>(entryCount);
+                    for (ReflectionResolver.Entry entry : outcome.entries) {
+                        Slot slot = memberSlots.get(entry.member);
+                        if (slot == null) { slot = new Slot(nextSlot++, entry.member, entry.descriptor); memberSlots.put(entry.member, slot); table.append(slot); }
+                        // Tokens share the slot's (equal) descriptor instance so plan calls usually pass the identity check.
+                        members.add(new ResolvedMember(identity, codeEpoch, slot.number, slot.descriptor)); descriptors.add(entry.descriptor);
+                    }
+                }
             }
             ResolutionReceipt receipt = new ResolutionReceipt(query.summary(), query.selection(), outcome.status, outcome.coverage, descriptors, outcome.reason, outcome.cause);
             ResolutionResult result = new ResolutionResult(outcome.status, members, receipt);
             if (outcome.coverage.complete() && (outcome.status == ResolutionStatus.RESOLVED || outcome.status == ResolutionStatus.ALL_MATCHES)) {
+                if (cache == null) cache = new LinkedHashMap<>(16, .75f, true);
                 cache.put(query, result); if (recent != null) recent = null;
                 if (cache.size() > capacity) cache.remove(cache.keySet().iterator().next());
             }
@@ -254,6 +302,7 @@ public final class CodeScope implements AutoCloseable {
     }
     /** Caller holds the lock. Every access-ordered hit moves the entry to the tail, so the memo follows it. */
     private ResolutionResult cached(QuerySpec query) {
+        if (cache == null) return null;
         ResolutionResult cached = cache.get(query);
         if (cached != null) { Recent last = recent; if (last == null || last.result != cached) remember(query, cached); }
         return cached;
@@ -280,6 +329,7 @@ public final class CodeScope implements AutoCloseable {
     /** {@code bindConstructor(resolve(query).requireSingle())}. */
     public ConstructorPlan bindConstructor(QuerySpec query) throws IllegalAccessException { return bindConstructor(resolve(query).requireSingle()); }
     private void prepare(ResolvedMember token, MemberKind kind) throws IllegalAccessException {
+        Objects.requireNonNull(token, "member");
         if (token.descriptor().kind() != kind) throw new IllegalArgumentException("wrong member kind");
         Member member = bindings.find(token).member;
         int word = admit();
@@ -306,21 +356,25 @@ public final class CodeScope implements AutoCloseable {
      */
     public Object invokeMethod(ResolvedMember token, Object receiver, Object[] arguments) throws IllegalAccessException, InvocationTargetException {
         Member member = bindings.find(token).member;
+        if (!(member instanceof Method)) throw new IllegalArgumentException("wrong member kind");
         int word = admit();
         try { return ((Method) member).invoke(receiver, arguments); } finally { release(word); }
     }
     public Object getField(ResolvedMember token, Object receiver) throws IllegalAccessException {
         Member member = bindings.find(token).member;
+        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
         int word = admit();
         try { return ((Field) member).get(receiver); } finally { release(word); }
     }
     public void setField(ResolvedMember token, Object receiver, Object value) throws IllegalAccessException {
         Member member = bindings.find(token).member;
+        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
         int word = admit();
         try { ((Field) member).set(receiver, value); } finally { release(word); }
     }
     public Object construct(ResolvedMember token, Object[] arguments) throws IllegalAccessException, InvocationTargetException, InstantiationException {
         Member member = bindings.find(token).member;
+        if (!(member instanceof Constructor<?>)) throw new IllegalArgumentException("wrong member kind");
         int word = admit();
         try { return ((Constructor<?>) member).newInstance(arguments); } finally { release(word); }
     }
@@ -369,7 +423,7 @@ public final class CodeScope implements AutoCloseable {
         synchronized (lock) {
             if (state != State.OPEN) throw new StalePlanException("scope closed");
             if (codeEpoch == Long.MAX_VALUE) { identity = newIdentity(); codeEpoch = 0; } else codeEpoch++;
-            cache.clear(); if (recent != null) recent = null; memberSlots.clear(); bindings = new Bindings(identity, codeEpoch, nextSlot, capacity);
+            if (cache != null) cache.clear(); if (recent != null) recent = null; if (memberSlots != null) memberSlots.clear(); bindings = new Bindings(identity, codeEpoch, nextSlot, capacity);
             if (resolver != null) resolver.clear();
             resolver = null; codeFingerprint = null;
             oldCoordinator = coordinator; coordinator = null;
@@ -379,7 +433,7 @@ public final class CodeScope implements AutoCloseable {
     public Map<String, Long> diagnostics() {
         synchronized (lock) {
             Map<String, Long> values = new LinkedHashMap<>();
-            values.put("cacheHits", cacheHits + (recentHits == null ? 0 : recentHits.sum())); values.put("cachedQueries", (long) cache.size()); values.put("bindings", (long) bindings.size);
+            values.put("cacheHits", cacheHits + (recentHits == null ? 0 : recentHits.sum())); values.put("cachedQueries", cache == null ? 0L : (long) cache.size()); values.put("bindings", (long) bindings.size);
             values.put("schemas", resolver == null ? 0L : (long) resolver.schemaSize()); values.put("parameterReads", resolver == null ? 0L : resolver.parameterReads());
             values.put("candidateChecks", resolver == null ? 0L : resolver.candidateChecks()); values.put("lookups", resolver == null ? 0L : resolver.lookups());
             values.put("inFlight", inFlight());
@@ -410,20 +464,28 @@ public final class CodeScope implements AutoCloseable {
                 // With every word idle no releaser can take a share, so close owns the hand-off without touching it.
                 drained = idle == CELLS + 1 || table.addAndGet(PENDING, -(idle + 1)) == 0;
             }
-            state = State.RETIRING; loader = null; bindings = Bindings.CLOSED; cache.clear(); if (recent != null) recent = null; memberSlots.clear(); codeFingerprint = null;
+            state = State.RETIRING; loader = null; bindings = Bindings.CLOSED; cache = null; if (recent != null) recent = null; memberSlots = null; codeFingerprint = null;
             if (resolver != null) resolver.clear();
-            previous = coordinator;
+            previous = coordinator; coordinator = null;
             if (drained) { state = State.CLOSED; retired = providers; providers = null; }
         }
-        if (previous != null) previous.close();
+        Throwable coordinatorFailure = null;
+        if (previous != null) {
+            try { previous.close(); }
+            catch (Throwable failure) { coordinatorFailure = failure; }
+        }
         if (retired != null) {
-            try { retired.close(); }
+            try { closeProviders(retired, true); }
             catch (Throwable failure) {
-                closeFailureType = failure.getClass().getName();
-                if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
-                throw rethrow(failure);
+                if (coordinatorFailure == null) throw rethrow(failure);
+                if (failure instanceof Error && !(coordinatorFailure instanceof Error)) {
+                    failure.addSuppressed(coordinatorFailure);
+                    throw (Error) failure;
+                }
+                if (failure != coordinatorFailure) coordinatorFailure.addSuppressed(failure);
             }
         }
+        if (coordinatorFailure != null) throw rethrow(coordinatorFailure);
     }
     private void release(int word) {
         // Only the release that drains the last admitted work of a word after close sees CLOSING with a zero count.
@@ -444,13 +506,14 @@ public final class CodeScope implements AutoCloseable {
                 if (resolver != null) resolver.clear();
             }
         }
-        if (retired != null) {
-            try { retired.close(); }
-            catch (Throwable failure) {
-                closeFailureType = failure.getClass().getName();
-                if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
-                if (failure instanceof Error) throw (Error) failure;
-            }
+        if (retired != null) closeProviders(retired, false);
+    }
+    private void closeProviders(ProviderRegistry retired, boolean propagate) {
+        try { retired.close(); }
+        catch (Throwable failure) {
+            closeFailureType = failure.getClass().getName();
+            if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+            if (propagate || failure instanceof Error) throw rethrow(failure);
         }
     }
     @SuppressWarnings("unchecked") private static <T extends Throwable> RuntimeException rethrow(Throwable failure) throws T { throw (T) failure; }
@@ -480,7 +543,8 @@ public final class CodeScope implements AutoCloseable {
             size = count + 1;
         }
         Slot find(ResolvedMember token) {
-            if (identity == null || !identity.equals(token.scopeId()) || epoch != token.codeEpoch()) throw new StalePlanException("scope identity or epoch is stale");
+            Objects.requireNonNull(token, "member");
+            if (identity == null || !identity.equals(token.scopeId()) || epoch != token.codeEpoch()) throw stale();
             long index = token.slot() - base;
             int count = size;
             if (index < 0 || index >= count) throw new StalePlanException("binding no longer exists");

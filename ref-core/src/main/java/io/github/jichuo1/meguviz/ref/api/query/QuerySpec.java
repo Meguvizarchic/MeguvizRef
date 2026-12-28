@@ -15,6 +15,7 @@ import java.util.*;
 public final class QuerySpec {
     public static final int SCHEMA_MAJOR = 1;
     public static final String RULE_VERSION = "mvx-ref-1";
+    private static final Class<?>[] EMPTY_CLASSES = new Class<?>[0];
     private final String owner, name;
     private final Class<?> runtimeOwner, returnClass;
     private final Class<?>[] parameterClasses, argumentClasses;
@@ -31,13 +32,32 @@ public final class QuerySpec {
     private String summary;
     private QuerySpec(Builder b) {
         owner = b.owner; runtimeOwner = b.runtimeOwner; kind = b.kind; name = b.name;
-        parameterClasses = b.parameterClasses == null ? null : b.parameterClasses.clone();
-        argumentClasses = b.argumentClasses == null ? null : b.argumentClasses.clone();
+        parameterClasses = b.parameterClasses;
+        argumentClasses = b.argumentClasses;
         returnClass = b.returnClass; exact = b.exact; hierarchy = b.hierarchy; selection = b.selection;
         compatibility = b.compatibility; staticOnly = b.staticOnly; bridge = b.bridge; synthetic = b.synthetic;
         parameterCount = b.parameterCount; candidateBudget = b.candidateBudget; resultLimit = b.resultLimit; depthLimit = b.depthLimit; providerId = b.providerId;
         if (selection == Selection.EXACT && exact == null) throw new IllegalArgumentException("EXACT requires a complete portable descriptor");
         if (kind == MemberKind.CONSTRUCTOR && hierarchy != Hierarchy.DECLARED) throw new IllegalArgumentException("constructors are not inherited");
+        hash = computeHash(owner, name, kind, exact, hierarchy, selection, compatibility, staticOnly, bridge, synthetic,
+                parameterCount, candidateBudget, resultLimit, depthLimit, providerId, runtimeOwner, returnClass, parameterClasses, argumentClasses);
+    }
+    private QuerySpec(MemberDescriptor descriptor) {
+        Objects.requireNonNull(descriptor, "descriptor");
+        owner = descriptor.owner(); runtimeOwner = null; kind = descriptor.kind(); name = descriptor.name();
+        parameterClasses = null; argumentClasses = null; returnClass = null; exact = descriptor;
+        hierarchy = Hierarchy.DECLARED; selection = Selection.EXACT; compatibility = null;
+        staticOnly = null; bridge = null; synthetic = null;
+        parameterCount = -1; candidateBudget = 16384; resultLimit = 4096; depthLimit = 256; providerId = null;
+        hash = computeHash(owner, name, kind, exact, hierarchy, selection, compatibility, staticOnly, bridge, synthetic,
+                parameterCount, candidateBudget, resultLimit, depthLimit, providerId, runtimeOwner, returnClass, parameterClasses, argumentClasses);
+    }
+    private static int computeHash(String owner, String name, MemberKind kind, MemberDescriptor exact,
+                                   Hierarchy hierarchy, Selection selection, CompatibilityPolicy compatibility,
+                                   Boolean staticOnly, Boolean bridge, Boolean synthetic,
+                                   int parameterCount, int candidateBudget, int resultLimit, int depthLimit,
+                                   String providerId, Class<?> runtimeOwner, Class<?> returnClass,
+                                   Class<?>[] parameterClasses, Class<?>[] argumentClasses) {
         // Same values and order as Objects.hash, without its varargs array and integer boxing.
         int value = 1;
         value = 31 * value + Objects.hashCode(owner);
@@ -59,10 +79,10 @@ public final class QuerySpec {
         value = 31 * value + Objects.hashCode(returnClass);
         value = 31 * value + Arrays.hashCode(parameterClasses);
         value = 31 * value + Arrays.hashCode(argumentClasses);
-        hash = value;
+        return value;
     }
     public static QuerySpec exact(MemberDescriptor descriptor) {
-        return new Builder(descriptor.owner(), null, descriptor.kind()).exact(descriptor).build();
+        return new QuerySpec(descriptor);
     }
     public static Builder builder(Class<?> owner, MemberKind kind) { return new Builder(owner.getName(), owner, kind); }
     /** {@code builder(owner, METHOD).name(name).parameters(parameters).build()}: UNIQUE, DECLARED, exact parameter Class identities. */
@@ -88,8 +108,8 @@ public final class QuerySpec {
     public int resultLimit() { return resultLimit; }
     public int depthLimit() { return depthLimit; }
     public String providerId() { return providerId; }
-    public Class<?>[] parameterClasses() { return parameterClasses == null ? null : parameterClasses.clone(); }
-    public Class<?>[] argumentClasses() { return argumentClasses == null ? null : argumentClasses.clone(); }
+    public Class<?>[] parameterClasses() { return parameterClasses == null ? null : parameterClasses.length == 0 ? EMPTY_CLASSES : parameterClasses.clone(); }
+    public Class<?>[] argumentClasses() { return argumentClasses == null ? null : argumentClasses.length == 0 ? EMPTY_CLASSES : argumentClasses.clone(); }
     public Class<?> returnClass() { return returnClass; }
     public boolean portable() { return runtimeOwner == null && parameterClasses == null && argumentClasses == null && returnClass == null; }
     /** Descriptive value only, never a runtime cache key (Class identity is significant). */
@@ -132,13 +152,20 @@ public final class QuerySpec {
         public Builder name(String value) { if (value == null || value.length() > 1024 || value.isEmpty()) throw new IllegalArgumentException("name"); name = value; return this; }
         public Builder parameters(Class<?>... values) {
             if (values.length > 255) throw new IllegalArgumentException("parameters");
-            for (Class<?> value : values) if (value == null || value == void.class) throw new IllegalArgumentException("parameter type");
-            parameterClasses = values.clone(); parameterCount = values.length; return this;
+            Class<?>[] copy = values.length == 0 ? EMPTY_CLASSES : values.clone();
+            for (Class<?> value : copy) if (value == null || value == void.class) throw new IllegalArgumentException("parameter type");
+            parameterClasses = copy; parameterCount = copy.length; return this;
         }
         public Builder arguments(CompatibilityPolicy policy, Object... arguments) {
             if (arguments.length > 255) throw new IllegalArgumentException("arguments");
-            compatibility = Objects.requireNonNull(policy); argumentClasses = new Class<?>[arguments.length];
-            for (int i = 0; i < arguments.length; i++) argumentClasses[i] = arguments[i] == null ? null : arguments[i].getClass();
+            compatibility = Objects.requireNonNull(policy);
+            if (arguments.length == 0) {
+                argumentClasses = EMPTY_CLASSES;
+            } else {
+                Class<?>[] copy = new Class<?>[arguments.length];
+                for (int i = 0; i < arguments.length; i++) copy[i] = arguments[i] == null ? null : arguments[i].getClass();
+                argumentClasses = copy;
+            }
             parameterCount = arguments.length; return this;
         }
         public Builder returns(Class<?> type) { returnClass = Objects.requireNonNull(type); return this; }
@@ -164,8 +191,14 @@ public final class QuerySpec {
             boolean previousSeparator = true;
             for (int i = 0; i < length; i++) {
                 char c = owner.charAt(i);
+                if (Character.isHighSurrogate(c)) {
+                    if (i + 1 >= length || !Character.isLowSurrogate(owner.charAt(i + 1))) throw new IllegalArgumentException("reference name");
+                    i++;
+                    previousSeparator = false;
+                    continue;
+                }
                 boolean separator = c == '.' || c == '/';
-                if ((separator && previousSeparator) || c == ';' || c == '[' || c == '(' || c == ')' || Character.isWhitespace(c)) throw new IllegalArgumentException("reference name");
+                if ((separator && previousSeparator) || c == '\0' || Character.isLowSurrogate(c) || c == ';' || c == '[' || c == '(' || c == ')' || Character.isWhitespace(c)) throw new IllegalArgumentException("reference name");
                 previousSeparator = separator;
             }
             if (previousSeparator) throw new IllegalArgumentException("reference name");

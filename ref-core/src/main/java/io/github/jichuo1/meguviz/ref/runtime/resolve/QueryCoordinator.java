@@ -16,7 +16,7 @@ import java.util.function.Function;
 /** Bounded synchronous single-flight. User work runs outside this monitor; waiters never cancel owners. */
 public final class QueryCoordinator<K, V> {
     private final Map<K, Flight<V>> flights = new HashMap<>();
-    private final Map<Thread, Thread> waits = new HashMap<>();
+    private Map<Thread, Thread> waits;
     private final int capacity;
     private boolean closed;
     public QueryCoordinator(int capacity) { if (capacity < 1) throw new IllegalArgumentException("capacity"); this.capacity = capacity; }
@@ -35,14 +35,20 @@ public final class QueryCoordinator<K, V> {
                 flight = new Flight<>(current); flights.put(key, flight);
             } else {
                 Thread dependency = flight.owner;
-                Set<Thread> seen = new HashSet<>();
-                while (dependency != null && seen.add(dependency)) {
-                    if (dependency == current) throw new IllegalStateException("recursive or cyclic query");
-                    dependency = waits.get(dependency);
+                if (dependency == current) throw new IllegalStateException("recursive or cyclic query");
+                Thread next = waits == null ? null : waits.get(dependency);
+                if (next != null) {
+                    Set<Thread> seen = new HashSet<>();
+                    seen.add(dependency);
+                    while (next != null && seen.add(next)) {
+                        if (next == current) throw new IllegalStateException("recursive or cyclic query");
+                        next = waits.get(next);
+                    }
                 }
-                waits.put(current, flight.owner);
                 // The first waiter creates the future; a flight nobody waits for never allocates one.
                 if (flight.future == null) flight.future = new CompletableFuture<>();
+                if (waits == null) waits = new HashMap<>();
+                waits.put(current, flight.owner);
                 future = flight.future;
             }
         }
@@ -64,7 +70,7 @@ public final class QueryCoordinator<K, V> {
             if (cause instanceof RuntimeException) throw (RuntimeException) cause;
             if (cause instanceof Error) throw (Error) cause;
             throw new IllegalStateException(cause);
-        } finally { synchronized (this) { waits.remove(current); } }
+        } finally { synchronized (this) { if (waits != null) waits.remove(current); } }
     }
     /**
      * Owner completion: removing the flight and reading its future under the monitor means every waiter that attached
@@ -79,7 +85,7 @@ public final class QueryCoordinator<K, V> {
     public synchronized void close() {
         closed = true;
         for (Flight<V> flight : flights.values()) if (flight.future != null) flight.future.completeExceptionally(new CancellationException("scope closed"));
-        flights.clear(); waits.clear();
+        flights.clear(); if (waits != null) waits.clear();
     }
     private static final class Flight<V> {
         final Thread owner;

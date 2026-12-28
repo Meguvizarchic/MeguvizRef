@@ -13,13 +13,17 @@ import java.util.*;
 
 /** Portable identity includes the declaring owner and full return/field type. */
 public final class MemberDescriptor {
+    private static final List<TypeDescriptor> EMPTY_PARAMETERS = Collections.unmodifiableList(Collections.emptyList());
     private final MemberKind kind;
     private final String owner, name;
     private final List<TypeDescriptor> parameters;
     private final TypeDescriptor type;
     /** Memoized {@link Objects#hash} value; 0 means not computed yet (racy single-check, value is deterministic). */
     private int hash;
-    /** {@code parameters} must be a fresh list owned by this instance; it is wrapped, not copied. */
+    /**
+     * {@code parameters} must be a fresh list owned by this instance when size > 1, or already-immutable
+     * {@link Collections#emptyList()} / {@link Collections#singletonList(Object)} when size <= 1.
+     */
     private MemberDescriptor(MemberKind kind, String owner, String name, TypeDescriptor type, List<TypeDescriptor> parameters) {
         this.kind = Objects.requireNonNull(kind);
         TypeDescriptor.validateOwner(Objects.requireNonNull(owner)); // same checks as of("L" + owner.replace('.', '/') + ";")
@@ -28,30 +32,52 @@ public final class MemberDescriptor {
         this.name = Objects.requireNonNull(name);
         if (name.isEmpty() || name.length() > 1024) throw new IllegalArgumentException("member name");
         if (!(kind == MemberKind.CONSTRUCTOR && name.equals("<init>"))) {
-            for (int i = 0; i < name.length(); i++) if (".;[/<>".indexOf(name.charAt(i)) >= 0) throw new IllegalArgumentException("member name");
+            for (int i = 0; i < name.length(); i++) {
+                char c = name.charAt(i);
+                if (Character.isHighSurrogate(c)) {
+                    if (i + 1 >= name.length() || !Character.isLowSurrogate(name.charAt(i + 1))) throw new IllegalArgumentException("member name");
+                    i++;
+                    continue;
+                }
+                if (c == '\0' || Character.isLowSurrogate(c) || ".;[/<>".indexOf(c) >= 0) throw new IllegalArgumentException("member name");
+            }
         }
         if (parameters.size() > 255) throw new IllegalArgumentException("parameter count");
         for (TypeDescriptor parameter : parameters) if (parameter.isVoid()) throw new IllegalArgumentException("void parameter");
         if (kind == MemberKind.FIELD && (type.isVoid() || !parameters.isEmpty())) throw new IllegalArgumentException("field signature");
         if (kind == MemberKind.CONSTRUCTOR && (!name.equals("<init>") || !type.isVoid())) throw new IllegalArgumentException("constructor signature");
         this.type = Objects.requireNonNull(type);
-        this.parameters = Collections.unmodifiableList(parameters);
+        this.parameters = parameters.isEmpty() ? EMPTY_PARAMETERS
+                : parameters.size() == 1 ? parameters
+                : Collections.unmodifiableList(parameters);
     }
     public static MemberDescriptor method(String owner, String name, String returnType, String... parameters) { return create(MemberKind.METHOD, owner, name, returnType, parameters); }
     public static MemberDescriptor field(String owner, String name, String type) { return create(MemberKind.FIELD, owner, name, type); }
     public static MemberDescriptor constructor(String owner, String... parameters) { return create(MemberKind.CONSTRUCTOR, owner, "<init>", "V", parameters); }
     public static MemberDescriptor create(MemberKind kind, String owner, String name, String type, String... parameters) {
-        List<TypeDescriptor> values = new ArrayList<>(parameters.length);
-        for (String parameter : parameters) values.add(TypeDescriptor.of(parameter));
+        List<TypeDescriptor> values;
+        if (parameters.length == 0) values = EMPTY_PARAMETERS;
+        else if (parameters.length == 1) values = Collections.singletonList(TypeDescriptor.of(parameters[0]));
+        else {
+            values = new ArrayList<>(parameters.length);
+            for (String parameter : parameters) values.add(TypeDescriptor.of(parameter));
+        }
         return new MemberDescriptor(kind, owner, name, TypeDescriptor.of(type), values);
     }
     /** Each type is validated once by fromClass; failures and their order match the former string round trip. */
     public static MemberDescriptor from(Member member) {
+        Objects.requireNonNull(member, "member");
+        if (member instanceof Field) return new MemberDescriptor(MemberKind.FIELD, member.getDeclaringClass().getName(), member.getName(), TypeDescriptor.fromClass(((Field) member).getType()), EMPTY_PARAMETERS);
+        if (!(member instanceof Method) && !(member instanceof Constructor<?>)) throw new IllegalArgumentException("unsupported member type: " + member.getClass().getName());
         String owner = member.getDeclaringClass().getName();
-        if (member instanceof Field) return new MemberDescriptor(MemberKind.FIELD, owner, member.getName(), TypeDescriptor.fromClass(((Field) member).getType()), new ArrayList<>(0));
         Class<?>[] params = member instanceof Method ? ((Method) member).getParameterTypes() : ((Constructor<?>) member).getParameterTypes();
-        List<TypeDescriptor> values = new ArrayList<>(params.length);
-        for (Class<?> param : params) values.add(TypeDescriptor.fromClass(param));
+        List<TypeDescriptor> values;
+        if (params.length == 0) values = EMPTY_PARAMETERS;
+        else if (params.length == 1) values = Collections.singletonList(TypeDescriptor.fromClass(params[0]));
+        else {
+            values = new ArrayList<>(params.length);
+            for (Class<?> param : params) values.add(TypeDescriptor.fromClass(param));
+        }
         return member instanceof Method
                 ? new MemberDescriptor(MemberKind.METHOD, owner, member.getName(), TypeDescriptor.fromClass(((Method) member).getReturnType()), values)
                 : new MemberDescriptor(MemberKind.CONSTRUCTOR, owner, "<init>", TypeDescriptor.fromClass(void.class), values);
@@ -62,10 +88,21 @@ public final class MemberDescriptor {
     public List<TypeDescriptor> parameters() { return parameters; }
     public TypeDescriptor type() { return type; }
     public String signature() {
-        StringBuilder value = new StringBuilder(owner).append('#').append(name);
-        if (kind != MemberKind.FIELD) { value.append('('); for (TypeDescriptor parameter : parameters) value.append(parameter.value()); value.append(')'); }
-        else value.append(':');
-        return value.append(type.value()).toString();
+        String typeValue = type.value();
+        int length = owner.length() + 1 + name.length() + 1 + typeValue.length();
+        if (kind != MemberKind.FIELD) {
+            length++;
+            for (int i = 0, n = parameters.size(); i < n; i++) length += parameters.get(i).value().length();
+        }
+        StringBuilder value = new StringBuilder(length).append(owner).append('#').append(name);
+        if (kind != MemberKind.FIELD) {
+            value.append('(');
+            for (int i = 0, n = parameters.size(); i < n; i++) value.append(parameters.get(i).value());
+            value.append(')');
+        } else {
+            value.append(':');
+        }
+        return value.append(typeValue).toString();
     }
     @Override public boolean equals(Object other) {
         if (!(other instanceof MemberDescriptor)) return false;
@@ -74,7 +111,16 @@ public final class MemberDescriptor {
     }
     @Override public int hashCode() {
         int value = hash;
-        if (value == 0) hash = value = Objects.hash(kind, owner, name, parameters, type);
+        if (value == 0) {
+            // Same values and order as Objects.hash, without its varargs array.
+            value = 1;
+            value = 31 * value + Objects.hashCode(kind);
+            value = 31 * value + Objects.hashCode(owner);
+            value = 31 * value + Objects.hashCode(name);
+            value = 31 * value + Objects.hashCode(parameters);
+            value = 31 * value + Objects.hashCode(type);
+            hash = value;
+        }
         return value;
     }
     @Override public String toString() { return signature(); }

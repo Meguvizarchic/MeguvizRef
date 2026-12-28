@@ -13,13 +13,19 @@ import java.util.*;
 
 /** complete is a provider claim about its universe; runtime verification never upgrades it to global coverage. */
 public final class CandidateBatch {
+    private static final List<MemberDescriptor> EMPTY_CANDIDATES = Collections.unmodifiableList(Collections.emptyList());
     private final List<MemberDescriptor> candidates;
     private final String codeFingerprint, universe;
     private final boolean complete;
     public CandidateBatch(List<MemberDescriptor> candidates, String codeFingerprint, String universe, boolean complete) {
-        if (candidates.size() > 1000000) throw new IllegalArgumentException("candidate limit");
-        for (MemberDescriptor candidate : candidates) Objects.requireNonNull(candidate, "candidate descriptor");
-        this.candidates = Collections.unmodifiableList(new ArrayList<>(candidates));
+        Objects.requireNonNull(candidates, "candidates");
+        if (candidates.size() > 1_000_000) throw new IllegalArgumentException("candidate limit");
+        ArrayList<MemberDescriptor> copy = new ArrayList<>(candidates);
+        if (copy.size() > 1_000_000) throw new IllegalArgumentException("candidate limit");
+        for (MemberDescriptor candidate : copy) Objects.requireNonNull(candidate, "candidate descriptor");
+        this.candidates = copy.isEmpty() ? EMPTY_CANDIDATES
+                : copy.size() == 1 ? Collections.singletonList(copy.get(0))
+                : Collections.unmodifiableList(copy);
         this.codeFingerprint = Objects.requireNonNull(codeFingerprint); this.universe = Objects.requireNonNull(universe); this.complete = complete;
     }
     public List<MemberDescriptor> candidates() { return candidates; }

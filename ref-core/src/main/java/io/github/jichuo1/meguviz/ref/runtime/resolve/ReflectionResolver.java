@@ -44,29 +44,29 @@ public final class ReflectionResolver {
      */
     private IdentityHashMap<ClassLoader, Map<String, Class<?>>> loaded;
     private int loadedTypes;
-    /** Last coverage universe built by any resolver; immutable, so a racy read sees a complete value or another one. */
-    private static Universe lastUniverse;
+    /** Last coverage universe built by this resolver; immutable, so a racy read sees a complete value or another one. */
+    private Universe lastUniverse;
     private final AtomicLong parameterReads = new AtomicLong(), candidateChecks = new AtomicLong(), lookups = new AtomicLong();
     public ReflectionResolver(int schemaCapacity) { this.schemaCapacity = schemaCapacity; }
     public long parameterReads() { return parameterReads.get(); }
     public long candidateChecks() { return candidateChecks.get(); }
     public long lookups() { return lookups.get(); }
     public synchronized int schemaSize() { return schemas.size(); }
-    public synchronized void clear() { schemas.clear(); tables.clear(); tableMembers = 0; lastTable = null; loaded = null; loadedTypes = 0; }
+    public synchronized void clear() { lastUniverse = null; schemas.clear(); tables.clear(); tableMembers = 0; lastTable = null; loaded = null; loadedTypes = 0; }
     private synchronized Class<?> loadedType(ClassLoader loader, String name) {
         Map<String, Class<?>> names = loaded == null ? null : loaded.get(loader);
         return names == null ? null : names.get(name);
     }
     private synchronized void rememberType(ClassLoader loader, String name, Class<?> type) {
         if (loadedTypes >= schemaCapacity) return;
-        if (loaded == null) loaded = new IdentityHashMap<>();
+        if (loaded == null) loaded = new IdentityHashMap<>(4);
         Map<String, Class<?>> names = loaded.get(loader);
         if (names == null) loaded.put(loader, names = new HashMap<>());
         if (names.putIfAbsent(name, type) == null) loadedTypes++;
     }
     /** {@code Class.forName(name, false, loader)} through the per-scope cache. */
-    private Class<?> loadOwner(String name, ClassLoader loader) throws ClassNotFoundException {
-        if (lookups.get() < 2) return Class.forName(name, false, loader);
+    private Class<?> loadOwner(String name, ClassLoader loader, boolean reuse) throws ClassNotFoundException {
+        if (!reuse) return Class.forName(name, false, loader);
         Class<?> type = loadedType(loader, name);
         if (type == null) { type = Class.forName(name, false, loader); rememberType(loader, name, type); }
         return type;
@@ -100,25 +100,25 @@ public final class ReflectionResolver {
         return result;
     }
     public Outcome resolve(QuerySpec query, ClassLoader loader, ProviderRegistry registry, String codeFingerprint) {
-        lookups.incrementAndGet();
+        boolean reuse = lookups.incrementAndGet() > 1;
         if (Thread.currentThread().isInterrupted()) return failure(ResolutionStatus.CANCELLED, query, "interrupted", null);
         try {
-            Class<?> owner = query.runtimeOwner() == null ? loadOwner(query.owner(), loader) : query.runtimeOwner();
+            Class<?> owner = query.runtimeOwner() == null ? loadOwner(query.owner(), loader, reuse) : query.runtimeOwner();
             if (query.providerId() != null) return provider(query, owner, loader, registry, codeFingerprint);
-            if (query.exactDescriptor() != null) return exact(query, owner, loader);
+            if (query.exactDescriptor() != null) return exact(query, owner, loader, reuse);
             return structural(query, owner);
         } catch (ClassNotFoundException e) { return failure(ResolutionStatus.UNAVAILABLE, query, "owner_type_unavailable", e); }
         catch (LinkageError e) { return failure(ResolutionStatus.PARTIAL, query, "signature_linkage_failure", e); }
         catch (SecurityException e) { return failure(ResolutionStatus.ACCESS_DENIED, query, "query_access_denied", e); }
     }
-    private Outcome exact(QuerySpec query, Class<?> owner, ClassLoader scopeLoader) throws ClassNotFoundException {
+    private Outcome exact(QuerySpec query, Class<?> owner, ClassLoader scopeLoader, boolean reuse) throws ClassNotFoundException {
         MemberDescriptor d = query.exactDescriptor();
         ClassLoader loader;
         try { loader = owner.getClassLoader(); }
         catch (SecurityException denied) { loader = scopeLoader; }
-        Class<?>[] parameters = new Class<?>[d.parameters().size()];
+        int parameterCount = d.parameters().size();
+        Class<?>[] parameters = parameterCount == 0 ? MethodSchema.EMPTY_CLASSES : new Class<?>[parameterCount];
         Class<?> type;
-        boolean reuse = lookups.get() > 1; // the first lookup of a resolver takes the direct path below
         try { type = resolveTypes(d, loader, parameters, reuse); }
         catch (SecurityException denied) {
             if (loader == scopeLoader) throw denied;
@@ -131,75 +131,104 @@ public final class ReflectionResolver {
                 if (method.getReturnType() != type) {
                     // A covariant bridge can share name and arguments. Search only the declared domain.
                     int inspected = 0;
-                    for (Method candidate : owner.getDeclaredMethods()) {
-                        if (++inspected > query.candidateBudget()) return failure(ResolutionStatus.PARTIAL, query, "candidate_budget", null);
-                        if (candidate.getName().equals(d.name()) && candidate.getReturnType() == type && Arrays.equals(candidate.getParameterTypes(), parameters)) return Outcome.single(candidate, d, query, inspected);
+                    try {
+                        for (Method candidate : owner.getDeclaredMethods()) {
+                            if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, Collections.emptyList(), false, inspected, "interrupted", null);
+                            if (inspected >= query.candidateBudget()) return outcome(ResolutionStatus.PARTIAL, query, Collections.emptyList(), false, inspected, "candidate_budget", null);
+                            inspected++;
+                            if (candidate.getName().equals(d.name()) && candidate.getReturnType() == type && candidate.getParameterCount() == parameters.length && Arrays.equals(candidate.getParameterTypes(), parameters)) return single(candidate, d, query, inspected);
+                        }
+                        return outcome(ResolutionStatus.UNAVAILABLE, query, Collections.emptyList(), false, inspected, "method_return_mismatch", null);
+                    } finally {
+                        if (inspected != 0) candidateChecks.addAndGet(inspected);
                     }
-                    return failure(ResolutionStatus.UNAVAILABLE, query, "not_found_or_filtered", null);
                 }
                 member = method;
             } else if (d.kind() == MemberKind.FIELD) {
                 Field field = owner.getDeclaredField(d.name());
-                if (field.getType() != type) return failure(ResolutionStatus.UNAVAILABLE, query, "field_type_mismatch", null);
+                if (field.getType() != type) {
+                    int inspected = 0;
+                    try {
+                        for (Field candidate : owner.getDeclaredFields()) {
+                            if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, Collections.emptyList(), false, inspected, "interrupted", null);
+                            if (inspected >= query.candidateBudget()) return outcome(ResolutionStatus.PARTIAL, query, Collections.emptyList(), false, inspected, "candidate_budget", null);
+                            inspected++;
+                            if (candidate.getName().equals(d.name()) && candidate.getType() == type) return single(candidate, d, query, inspected);
+                        }
+                        return outcome(ResolutionStatus.UNAVAILABLE, query, Collections.emptyList(), false, inspected, "field_type_mismatch", null);
+                    } finally {
+                        if (inspected != 0) candidateChecks.addAndGet(inspected);
+                    }
+                }
                 member = field;
             } else member = owner.getDeclaredConstructor(parameters);
-            return Outcome.single(member, d, query, 1);
+            return single(member, d, query, 1);
         } catch (NoSuchMethodException | NoSuchFieldException e) { return failure(ResolutionStatus.UNAVAILABLE, query, "not_found_or_filtered", e); }
-    }
-    private Outcome structural(QuerySpec query, Class<?> owner) {
-        int[] inspectedCount = new int[1];
-        try { return structural(query, owner, inspectedCount); }
-        finally { candidateChecks.addAndGet(inspectedCount[0]); }
     }
     /**
      * The walked domain has no equal Members: one declared table per distinct class (Member equality includes the
      * declaring class, and a class file cannot declare the same name and descriptor twice) or a single getMethods/
-     * getFields table, which the JDK and ART deduplicate. Only accepted matches keep a defensive set, created from the
-     * second match on, so the scope's one-slot-per-Member commit never sees duplicates.
+     * getFields table, which the JDK and ART deduplicate. Only accepted ALL matches keep a defensive set, created
+     * from the third match on, so the scope's one-slot-per-Member commit never sees duplicates.
      */
-    private Outcome structural(QuerySpec query, Class<?> owner, int[] inspectedCount) {
-        List<Entry> matches = new ArrayList<>();
-        Set<Member> accepted = null;
-        int inspected = 0, depth = 0;
-        boolean complete = true;
-        String reason = "complete_visible_universe";
-        Throwable cause = null;
-        Class<?>[] parameters = query.parameterClasses(), arguments = query.argumentClasses();
-        for (Class<?> current = owner; current != null; current = current.getSuperclass()) {
-            if (++depth > query.depthLimit()) { complete = false; reason = "hierarchy_budget"; break; }
-            Member[] members;
-            try { members = table(current, query); }
-            catch (LinkageError e) { complete = false; reason = "signature_linkage_failure"; cause = e; break; }
-            catch (SecurityException e) { complete = false; reason = "query_access_denied"; cause = e; break; }
-            for (Member member : members) {
-                if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, matches, false, inspected, "interrupted", null);
-                if (inspected >= query.candidateBudget()) return select(query, matches, false, inspected, "candidate_budget", cause);
-                inspectedCount[0] = ++inspected;
-                try {
-                    if (!cheapMatches(member, query)) continue;
-                    MethodSchema schema = schema(member);
-                    if (!matches(schema, query, parameters, arguments)) continue;
-                    if (!matches.isEmpty()) {
-                        if (accepted == null) { accepted = new HashSet<>(); for (Entry match : matches) accepted.add(match.member); }
-                        if (!accepted.add(member)) continue;
+    private Outcome structural(QuerySpec query, Class<?> owner) {
+        int inspected = 0;
+        try {
+            List<Entry> matches = null;
+            Set<Member> accepted = null;
+            int depth = 0;
+            boolean complete = true;
+            String reason = "complete_visible_universe";
+            Throwable cause = null;
+            Class<?>[] parameters = query.parameterClasses(), arguments = query.argumentClasses();
+            for (Class<?> current = owner; current != null; current = current.getSuperclass()) {
+                if (++depth > query.depthLimit()) { complete = false; reason = "hierarchy_budget"; break; }
+                Member[] members;
+                try { members = table(current, query); }
+                catch (LinkageError e) { complete = false; reason = "signature_linkage_failure"; cause = e; break; }
+                catch (SecurityException e) { complete = false; reason = "query_access_denied"; cause = e; break; }
+                for (Member member : members) {
+                    if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, matches == null ? Collections.emptyList() : matches, false, inspected, "interrupted", null);
+                    if (inspected >= query.candidateBudget()) return select(query, matches == null ? Collections.emptyList() : matches, false, inspected, "candidate_budget", cause);
+                    inspected++;
+                    try {
+                        if (!cheapMatches(member, query)) continue;
+                        MethodSchema schema = schema(member);
+                        if (!matches(schema, query, parameters, arguments)) continue;
+                        if (query.selection() == Selection.FIRST) {
+                            return select(query, Collections.singletonList(new Entry(member, schema.descriptor())), false, inspected, complete ? "first_in_reflection_order" : reason, cause);
+                        }
+                        if (matches == null) {
+                            matches = new ArrayList<>(query.selection() == Selection.UNIQUE ? 2 : 10);
+                        } else if (matches.size() == 1) {
+                            if (matches.get(0).member.equals(member)) continue;
+                        } else {
+                            if (accepted == null) {
+                                accepted = new HashSet<>();
+                                for (Entry match : matches) accepted.add(match.member);
+                            }
+                            if (!accepted.add(member)) continue;
+                        }
+                        matches.add(new Entry(member, schema.descriptor()));
+                    } catch (LinkageError e) { complete = false; reason = "candidate_signature_unknown"; cause = e; continue; }
+                    if (query.selection() == Selection.UNIQUE && matches.size() == 2) return select(query, matches, false, inspected, "multiple_matches", cause);
+                    if (query.selection() == Selection.ALL && matches.size() == query.resultLimit()) {
+                        // Reaching a limit is conservatively partial, even if it happened to be the last match.
+                        return select(query, matches, false, inspected, "result_limit", cause);
                     }
-                    matches.add(new Entry(member, schema.descriptor()));
-                } catch (LinkageError e) { complete = false; reason = "candidate_signature_unknown"; cause = e; continue; }
-                if (query.selection() == Selection.FIRST) return select(query, matches, false, inspected, complete ? "first_in_reflection_order" : reason, cause);
-                if (query.selection() == Selection.UNIQUE && matches.size() == 2) return select(query, matches, false, inspected, "multiple_matches", cause);
-                if (query.selection() == Selection.ALL && matches.size() == query.resultLimit()) {
-                    // Reaching a limit is conservatively partial, even if it happened to be the last match.
-                    return select(query, matches, false, inspected, "result_limit", cause);
                 }
+                if (query.hierarchy() != Hierarchy.SUPERCLASSES) break;
             }
-            if (query.hierarchy() != Hierarchy.SUPERCLASSES) break;
+            List<Entry> found = matches == null ? Collections.emptyList() : matches;
+            if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, found, false, inspected, "interrupted", null);
+            return select(query, found, complete, inspected, reason, cause);
+        } finally {
+            if (inspected != 0) candidateChecks.addAndGet(inspected);
         }
-        if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, matches, false, inspected, "interrupted", null);
-        return select(query, matches, complete, inspected, reason, cause);
     }
     /** Cached structural enumeration; the arrays are never mutated or handed to callers. */
     private Member[] table(Class<?> owner, QuerySpec query) {
-        int shape = TableKey.shape(query.kind(), query.kind() != MemberKind.CONSTRUCTOR && query.hierarchy() == Hierarchy.JAVA_PUBLIC);
+        int shape = TableKey.shape(query.kind(), query.hierarchy() == Hierarchy.JAVA_PUBLIC);
         LastTable last = lastTable;
         if (last != null && last.owner == owner && last.shape == shape) return last.members;
         TableKey key = new TableKey(owner, shape);
@@ -225,7 +254,7 @@ public final class ReflectionResolver {
         }
     }
     /** Direct enumeration: a fresh copy on every call (provider domains and the verifier keep using it). */
-    private Member[] members(Class<?> owner, QuerySpec query) {
+    static Member[] members(Class<?> owner, QuerySpec query) {
         boolean publicLookup = query.hierarchy() == Hierarchy.JAVA_PUBLIC;
         switch (query.kind()) {
             case METHOD: return publicLookup ? owner.getMethods() : owner.getDeclaredMethods();
@@ -234,9 +263,11 @@ public final class ReflectionResolver {
             default: throw new AssertionError(query.kind());
         }
     }
-    private boolean cheapMatches(Member member, QuerySpec query) {
-        String name = member instanceof Constructor<?> ? "<init>" : member.getName();
-        if (query.name() != null && !query.name().equals(name)) return false;
+    static boolean cheapMatches(Member member, QuerySpec query) {
+        if (query.name() != null) {
+            String name = member instanceof Constructor<?> ? "<init>" : member.getName();
+            if (!query.name().equals(name)) return false;
+        }
         if (query.staticOnly() != null && query.staticOnly() != Modifier.isStatic(member.getModifiers())) return false;
         if (query.parameterCount() >= 0) {
             int count = member instanceof Method ? ((Method) member).getParameterCount() : member instanceof Constructor<?> ? ((Constructor<?>) member).getParameterCount() : 0;
@@ -251,11 +282,6 @@ public final class ReflectionResolver {
         return query.returnClass() == null || query.returnClass() == schema.type();
     }
     private Outcome provider(QuerySpec query, Class<?> owner, ClassLoader loader, ProviderRegistry registry, String fingerprint) {
-        int[] inspectedCount = new int[1];
-        try { return provider(query, owner, loader, registry, fingerprint, inspectedCount); }
-        finally { candidateChecks.addAndGet(inspectedCount[0]); }
-    }
-    private Outcome provider(QuerySpec query, Class<?> owner, ClassLoader loader, ProviderRegistry registry, String fingerprint, int[] inspectedCount) {
         if (registry == null || fingerprint == null) return failure(ResolutionStatus.UNAVAILABLE, query, "provider_or_code_identity_missing", null);
         CandidateProvider provider = registry.provider(query.providerId());
         if (provider == null) return failure(ResolutionStatus.UNAVAILABLE, query, "provider_not_installed", null);
@@ -266,54 +292,68 @@ public final class ReflectionResolver {
         catch (Exception e) { return failure(ResolutionStatus.PARTIAL, query, "provider_failed", e); }
         if (Thread.currentThread().isInterrupted()) return failure(ResolutionStatus.CANCELLED, query, "interrupted", null);
         if (!fingerprint.equals(batch.codeFingerprint())) return failure(ResolutionStatus.STALE, query, "provider_code_identity_mismatch", null);
-        List<Entry> matches = new ArrayList<>(); Set<Member> seen = new HashSet<>();
+        List<Entry> matches = null; Set<Member> seen = new HashSet<>();
         Set<Member> publicDomain = query.hierarchy() == Hierarchy.JAVA_PUBLIC && !batch.candidates().isEmpty()
                 ? new HashSet<>(Arrays.asList(members(owner, query))) : null;
         Map<String, Map<MemberDescriptor, Member>> publicIndexes = publicDomain == null ? null : new HashMap<>();
-        int inspected = 0; boolean complete = batch.complete(); String reason = complete ? "provider_claim_runtime_verified" : "provider_partial"; Throwable cause = null;
+        int inspected = 0; boolean complete = batch.complete(); String reason = complete ? "provider_claim_runtime_verified" : "provider_partial";
+        Throwable cause = null;
         Class<?>[] parameters = query.parameterClasses(), arguments = query.argumentClasses();
-        for (MemberDescriptor descriptor : batch.candidates()) {
-            if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, matches, false, inspected, "interrupted", null);
-            if (inspected >= query.candidateBudget()) { complete = false; reason = "candidate_budget"; break; }
-            inspectedCount[0] = ++inspected;
-            Outcome verified = resolve(QuerySpec.exact(descriptor), loader, null, null);
-            Entry entry = verified.status == ResolutionStatus.RESOLVED ? verified.entries.get(0) : null;
-            boolean inDomain = entry != null && inDomain(owner, entry.member.getDeclaringClass(), query)
-                    && (publicDomain == null || Modifier.isPublic(entry.member.getModifiers()));
-            if (!inDomain || (descriptor.kind() == query.kind() && publicDomain != null && !publicDomain.contains(entry.member))) {
-                Entry actual = domainEntry(query, owner, loader, descriptor, publicDomain, publicIndexes);
-                if (actual == null) { complete = false; reason = entry == null ? "provider_candidate_unavailable" : "provider_candidate_outside_domain"; continue; }
-                entry = actual;
+        try {
+            for (MemberDescriptor descriptor : batch.candidates()) {
+                if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, matches == null ? Collections.emptyList() : matches, false, inspected, "interrupted", null);
+                if (inspected >= query.candidateBudget()) { complete = false; reason = "candidate_budget"; cause = null; break; }
+                ++inspected;
+                Outcome verified = resolve(QuerySpec.exact(descriptor), loader, null, null);
+                Entry entry = verified.status == ResolutionStatus.RESOLVED ? verified.entries.get(0) : null;
+                boolean inDomain = entry != null && inDomain(owner, entry.member.getDeclaringClass(), query)
+                        && (publicDomain == null || Modifier.isPublic(entry.member.getModifiers()));
+                if (!inDomain || (descriptor.kind() == query.kind() && publicDomain != null && !publicDomain.contains(entry.member))) {
+                    Entry actual = domainEntry(query, owner, loader, descriptor, publicDomain, publicIndexes);
+                    if (actual == null) { complete = false; reason = entry == null ? "provider_candidate_unavailable" : "provider_candidate_outside_domain"; cause = null; continue; }
+                    entry = actual;
+                }
+                if (descriptor.kind() != query.kind() || !seen.add(entry.member)) continue;
+                if (query.exactDescriptor() != null && !query.exactDescriptor().equals(descriptor)) continue;
+                if (!cheapMatches(entry.member, query)) continue;
+                try {
+                    MethodSchema schema = schema(entry.member);
+                    if (!matches(schema, query, parameters, arguments)) continue;
+                } catch (LinkageError e) { complete = false; reason = "candidate_signature_unknown"; cause = e; continue; }
+                if (matches == null) matches = new ArrayList<>();
+                matches.add(entry);
+                if (query.selection() == Selection.UNIQUE && matches.size() >= 2) {
+                    if (complete) { reason = "multiple_matches"; cause = null; }
+                    complete = false;
+                    break;
+                }
+                if (query.selection() == Selection.ALL && matches.size() >= query.resultLimit()) { complete = false; reason = "result_limit"; cause = null; break; }
+                if (!complete && query.selection() == Selection.FIRST && matches.size() >= query.resultLimit()) break;
             }
-            if (descriptor.kind() != query.kind() || !seen.add(entry.member)) continue;
-            if (query.exactDescriptor() != null && !query.exactDescriptor().equals(descriptor)) continue;
-            if (!cheapMatches(entry.member, query)) continue;
-            MethodSchema schema = schema(entry.member);
-            if (matches(schema, query, parameters, arguments)) matches.add(entry);
-            if (query.selection() == Selection.UNIQUE && matches.size() >= 2) {
-                if (complete) reason = "multiple_matches";
-                complete = false;
-                break;
-            }
-            if (matches.size() >= query.resultLimit()) { complete = false; reason = "result_limit"; break; }
-        }
-        if (complete && !(query.selection() == Selection.UNIQUE && matches.size() > 1)) {
-            Set<Member> provided = new HashSet<>();
-            for (Entry match : matches) provided.add(match.member);
-            ProviderCoverageVerifier.Verification verification = ProviderCoverageVerifier.verify(query, owner, provided);
-            complete = verification != null;
-            reason = complete ? "provider_claim_independently_verified_java_query" : "provider_coverage_not_proven";
-            if (complete && query.selection() == Selection.FIRST && verification.first != null) {
-                for (int i = 0; i < matches.size(); i++) {
-                    if (matches.get(i).member.equals(verification.first)) { Collections.swap(matches, 0, i); break; }
+            List<Entry> found = matches == null ? Collections.emptyList() : matches;
+            if (complete) {
+                Set<Member> provided = new HashSet<>();
+                for (Entry match : found) provided.add(match.member);
+                ProviderCoverageVerifier.Verification verification = ProviderCoverageVerifier.verify(query, owner, provided);
+                complete = verification != null;
+                reason = complete ? "provider_claim_independently_verified_java_query" : "provider_coverage_not_proven";
+                cause = null;
+                if (complete && query.selection() == Selection.FIRST && verification.first != null) {
+                    for (int i = 0; i < found.size(); i++) {
+                        if (found.get(i).member.equals(verification.first)) { Collections.swap(found, 0, i); break; }
+                    }
                 }
             }
+            if (!complete && query.selection() == Selection.FIRST && found.size() > query.resultLimit()) {
+                found = query.resultLimit() == 1 ? Collections.singletonList(found.get(0)) : new ArrayList<>(found.subList(0, query.resultLimit()));
+            }
+            if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, found, false, inspected, "interrupted", null);
+            ProviderDescriptor providerDescriptor = provider.descriptor();
+            if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, found, false, inspected, "interrupted", null);
+            return select("provider:" + providerDescriptor.id() + ":" + batch.universe(), query, found, complete, inspected, reason, cause);
+        } finally {
+            if (inspected != 0) candidateChecks.addAndGet(inspected);
         }
-        if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, matches, false, inspected, "interrupted", null);
-        ProviderDescriptor providerDescriptor = provider.descriptor();
-        if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, matches, false, inspected, "interrupted", null);
-        Outcome result = select(query, matches, complete, inspected, reason, cause);
-        return Outcome.trusted(result.status, result.entries, new Coverage("provider:" + providerDescriptor.id() + ":" + batch.universe(), result.coverage.complete(), inspected, reason), reason, result.cause);
     }
     /** Resolve a shadowed declaring owner only within the actual requested domain. */
     private Entry domainEntry(QuerySpec query, Class<?> owner, ClassLoader loader, MemberDescriptor descriptor,
@@ -327,7 +367,9 @@ public final class ReflectionResolver {
                 for (Member member : publicDomain) {
                     if (Thread.currentThread().isInterrupted()) return null;
                     if (!member.getDeclaringClass().getName().equals(descriptor.owner())) continue;
-                    MemberDescriptor key = MemberDescriptor.from(member);
+                    MemberDescriptor key;
+                    try { key = MemberDescriptor.from(member); }
+                    catch (LinkageError e) { return null; }
                     if (!index.containsKey(key)) index.put(key, member);
                     else if (!member.equals(index.get(key))) index.put(key, null);
                 }
@@ -346,9 +388,9 @@ public final class ReflectionResolver {
         }
         if (declaring == null) return null;
         QuerySpec exactQuery = QuerySpec.exact(descriptor);
-        lookups.incrementAndGet();
+        boolean reuse = lookups.incrementAndGet() > 1;
         try {
-            Outcome verified = exact(exactQuery, declaring, loader);
+            Outcome verified = exact(exactQuery, declaring, loader, reuse);
             return verified.status == ResolutionStatus.RESOLVED ? verified.entries.get(0) : null;
         } catch (ClassNotFoundException | LinkageError | SecurityException failure) { return null; }
     }
@@ -362,6 +404,9 @@ public final class ReflectionResolver {
         return false;
     }
     private Outcome select(QuerySpec query, List<Entry> matches, boolean complete, int inspected, String reason, Throwable cause) {
+        return select(universe(query), query, matches, complete, inspected, reason, cause);
+    }
+    private Outcome select(String universe, QuerySpec query, List<Entry> matches, boolean complete, int inspected, String reason, Throwable cause) {
         ResolutionStatus status;
         if (query.selection() == Selection.UNIQUE && matches.size() > 1) status = ResolutionStatus.AMBIGUOUS;
         else if (query.selection() == Selection.FIRST && !matches.isEmpty() && reason.equals("first_in_reflection_order")) status = ResolutionStatus.RESOLVED;
@@ -369,14 +414,17 @@ public final class ReflectionResolver {
         else if (matches.isEmpty()) status = ResolutionStatus.NOT_FOUND_IN_VISIBLE_UNIVERSE;
         else status = query.selection() == Selection.ALL ? ResolutionStatus.ALL_MATCHES : ResolutionStatus.RESOLVED;
         if (status == ResolutionStatus.RESOLVED && query.selection() == Selection.FIRST && matches.size() > 1) matches = Collections.singletonList(matches.get(0));
-        return outcome(status, query, matches, complete, inspected, reason, cause);
+        return Outcome.trusted(status, matches, new Coverage(universe, complete, inspected, reason), reason, cause == null ? null : cause.getClass().getName());
     }
-    private static Outcome failure(ResolutionStatus status, QuerySpec query, String reason, Throwable cause) { return outcome(status, query, Collections.emptyList(), false, 0, reason, cause); }
-    private static Outcome outcome(ResolutionStatus status, QuerySpec query, List<Entry> matches, boolean complete, int inspected, String reason, Throwable cause) {
+    private Outcome single(Member member, MemberDescriptor descriptor, QuerySpec query, int inspected) {
+        return outcome(ResolutionStatus.RESOLVED, query, Collections.singletonList(new Entry(member, descriptor)), true, inspected, "exact_runtime_verified", null);
+    }
+    private Outcome failure(ResolutionStatus status, QuerySpec query, String reason, Throwable cause) { return outcome(status, query, Collections.emptyList(), false, 0, reason, cause); }
+    private Outcome outcome(ResolutionStatus status, QuerySpec query, List<Entry> matches, boolean complete, int inspected, String reason, Throwable cause) {
         return Outcome.trusted(status, matches, new Coverage(universe(query), complete, inspected, reason), reason, cause == null ? null : cause.getClass().getName());
     }
     /** {@code "java-visible:" + owner + ":" + hierarchy}, reused while consecutive outcomes share owner and hierarchy. */
-    private static String universe(QuerySpec query) {
+    private String universe(QuerySpec query) {
         String owner = query.owner();
         Hierarchy hierarchy = query.hierarchy();
         Universe last = lastUniverse;
@@ -423,9 +471,6 @@ public final class ReflectionResolver {
         /** Internal lists are never mutated after an outcome is built, so they are wrapped instead of copied. */
         private static Outcome trusted(ResolutionStatus status, List<Entry> entries, Coverage coverage, String reason, String cause) {
             return new Outcome(status, Collections.unmodifiableList(entries), coverage, reason, cause, true);
-        }
-        static Outcome single(Member member, MemberDescriptor descriptor, QuerySpec query, int inspected) {
-            return outcome(ResolutionStatus.RESOLVED, query, Collections.singletonList(new Entry(member, descriptor)), true, inspected, "exact_runtime_verified", null);
         }
     }
 }

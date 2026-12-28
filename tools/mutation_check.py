@@ -24,6 +24,7 @@ import argparse
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -72,9 +73,9 @@ MUTATIONS = [
     ("memo-survives-put", "a cache put keeps the most-recent memo (no longer the LRU tail)",
      "cache.put(query, result); if (recent != null) recent = null;", "cache.put(query, result);", SCOPE, "MemoStress"),
     ("memo-survives-close", "close keeps the most-recent memo",
-     "bindings = Bindings.CLOSED; cache.clear(); if (recent != null) recent = null;", "bindings = Bindings.CLOSED; cache.clear();", SCOPE, "MemoStress"),
+     "bindings = Bindings.CLOSED; cache = null; if (recent != null) recent = null;", "bindings = Bindings.CLOSED; cache = null;", SCOPE, "MemoStress"),
     ("memo-survives-epoch", "advanceCodeEpoch keeps the most-recent memo",
-     "cache.clear(); if (recent != null) recent = null; memberSlots.clear(); bindings = new Bindings", "cache.clear(); memberSlots.clear(); bindings = new Bindings", SCOPE, "MemoStress"),
+     "if (cache != null) cache.clear(); if (recent != null) recent = null; if (memberSlots != null) memberSlots.clear(); bindings = new Bindings", "if (cache != null) cache.clear(); if (memberSlots != null) memberSlots.clear(); bindings = new Bindings", SCOPE, "MemoStress"),
     ("table-memo-stale-after-hit", "a member-table map hit does not move the table memo",
      "if (cached != null) { lastTable = new LastTable(owner, shape, cached); return cached; }", "if (cached != null) return cached;", RESOLVER),
     ("type-cache-ignores-loader", "the exact-descriptor type cache is keyed by name only",
@@ -102,13 +103,24 @@ GROUPS = {"pending-after-closing": ["pending-after-closing", "pending-after-clos
 HIDDEN = {"pending-after-closing-placed", "type-cache-ignores-loader-put", "inflate-without-lock-unlocked"}
 
 
+def _decode(value):
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
 def run(command, cwd, timeout):
     started = time.monotonic()
     try:
-        done = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        done = subprocess.run(
+            command, cwd=cwd, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout,
+        )
         return done.returncode, done.stdout + done.stderr, time.monotonic() - started
     except subprocess.TimeoutExpired as expired:
-        output = (expired.stdout or b"").decode() if isinstance(expired.stdout, bytes) else (expired.stdout or "")
+        output = _decode(expired.stdout) + _decode(expired.stderr)
         return None, output, time.monotonic() - started
 
 
@@ -135,10 +147,12 @@ def check_jcstress(name, edits, timeout, extra, tests):
     if code != 0: return "compile-error", log, 0.0
     classpath = os.pathsep.join([str(out / "main"), classpath_file.read_text(encoding="utf-8").strip()])
     work = root / "jcstress"; work.mkdir()
-    code, log, seconds = run(["java", "-cp", classpath, "org.openjdk.jcstress.Main", "-r", str(work / "report"), *extra.split(), "-t", tests], work, timeout)
+    code, log, seconds = run(["java", "-cp", classpath, "org.openjdk.jcstress.Main", "-r", str(work / "report"), *shlex.split(extra), "-t", tests], work, timeout)
     if code is None: return "timeout", log, seconds
     totals = re.findall(r"Results: (\d+) planned; (\d+) passed, (\d+) failed", log)
-    failed = int(totals[-1][2]) if totals else 0
+    if not totals or int(totals[-1][0]) <= 0:
+        return "no-results", log, seconds
+    failed = int(totals[-1][2])
     return ("failed" if code != 0 or failed else "passed"), log, seconds
 
 
@@ -157,9 +171,14 @@ def check(name, edits, timeout):
     return ("passed" if code == 0 else "failed"), log, seconds
 
 
+def has_jcstress_target(entry):
+    file = entry[4] if len(entry) > 4 else SCOPE
+    return file != RESOLVER or len(entry) > 5
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--only", default="")
+    parser.add_argument("--only", default=None)
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--jcstress", action="store_true")
     parser.add_argument("--jcstress-args", default="-m quick -jvmArgs -Xmx1g -sc false")
@@ -167,8 +186,27 @@ def main():
     def runner(name, edits, timeout, tests="AdmissionStress|MemoStress"):
         return check_jcstress(name, edits, timeout, args.jcstress_args, tests) if args.jcstress else check(name, edits, timeout)
     by_id = {m[0]: m for m in MUTATIONS}
-    selected = [m[0] for m in MUTATIONS if m[0] not in HIDDEN]
-    if args.only: selected = args.only.split(",")
+    if args.only is not None:
+        selected = [item.strip() for item in args.only.split(",") if item.strip()]
+        if not selected:
+            print("--only must specify at least one mutation id", file=sys.stderr)
+            return 1
+        invalid = [item for item in selected if item not in by_id or item in HIDDEN]
+        if invalid:
+            print(f"invalid or companion-only mutation id(s): {', '.join(invalid)}", file=sys.stderr)
+            return 1
+        if args.jcstress:
+            no_target = [item for item in selected if not has_jcstress_target(by_id[item])]
+            if no_target:
+                print(f"mutation id(s) have no jcstress target: {', '.join(no_target)}", file=sys.stderr)
+                return 1
+    else:
+        selected = [m[0] for m in MUTATIONS if m[0] not in HIDDEN]
+        if args.jcstress:
+            skipped = [item for item in selected if not has_jcstress_target(by_id[item])]
+            for item in skipped:
+                print(f"{item}: skipped (no jcstress target)")
+            selected = [item for item in selected if item not in skipped]
     status, log, seconds = runner("control", [], args.timeout)
     print(f"control: {status} ({seconds:.0f}s)")
     if status != "passed":
@@ -186,7 +224,7 @@ def main():
         for test in failed: print(f"    FAIL {test}")
         caught &= status in ("failed", "timeout")
     print("all mutations caught" if caught else "some mutations survived")
-    return 0
+    return 0 if caught else 1
 
 
 if __name__ == "__main__":

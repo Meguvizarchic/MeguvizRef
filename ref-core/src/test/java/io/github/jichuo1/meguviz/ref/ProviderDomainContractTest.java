@@ -44,6 +44,13 @@ public final class ProviderDomainContractTest {
         public int pick(long value) { return 2; }
         public int pick(String value) { return 3; }
     }
+    public static final class DomainMembers {
+        public int alpha;
+        public String beta;
+        public DomainMembers() { }
+        public DomainMembers(int alpha) { this.alpha = alpha; }
+        public DomainMembers(String beta) { this.beta = beta; }
+    }
 
     private static final class Provider implements CandidateProvider {
         private final List<MemberDescriptor> descriptors;
@@ -233,8 +240,102 @@ public final class ProviderDomainContractTest {
             test("provider-public-shadow-index-candidate-budget", () -> indexedShadowCandidates(shadowed, derived, base, true, 2, false));
             test("provider-unique-ambiguity-claimed-complete-without-proof", () -> ambiguousWithoutCoverageProof(true));
             test("provider-unique-ambiguity-provider-partial", () -> ambiguousWithoutCoverageProof(false));
+            test("provider-domain-field-coverage-replay", ProviderDomainContractTest::fieldCoverageReplay);
+            test("provider-domain-constructor-coverage-replay", ProviderDomainContractTest::constructorCoverageReplay);
+            test("provider-unique-result-limit-one-and-null-name-replay", ProviderDomainContractTest::uniqueLimitOneAndNullNameReplay);
         }
         System.out.println("PROVIDER_DOMAIN_TESTS=" + tests + " FAILURES=" + failures);
         if (failures != 0) throw new AssertionError("provider domain failures=" + failures);
+    }
+    private static void fieldCoverageReplay() throws Exception {
+        String owner = DomainMembers.class.getName();
+        MemberDescriptor alpha = MemberDescriptor.field(owner, "alpha", "I");
+        MemberDescriptor beta = MemberDescriptor.field(owner, "beta", "Ljava/lang/String;");
+        for (Hierarchy hierarchy : new Hierarchy[]{Hierarchy.DECLARED, Hierarchy.JAVA_PUBLIC}) {
+            try (CodeScope scope = scope(ProviderDomainContractTest.class.getClassLoader(), alpha, beta)) {
+                QuerySpec directAll = QuerySpec.builder(DomainMembers.class, MemberKind.FIELD).hierarchy(hierarchy).synthetic(false).selection(Selection.ALL).build();
+                QuerySpec providerAll = QuerySpec.builder(DomainMembers.class, MemberKind.FIELD).hierarchy(hierarchy).synthetic(false).selection(Selection.ALL).provider("p").build();
+                check(directAll.name() == null && providerAll.name() == null, "null field name");
+                ResolutionResult direct = scope.resolve(directAll), provided = scope.resolve(providerAll);
+                check(direct.status() == ResolutionStatus.ALL_MATCHES && direct.receipt().coverage().complete(), "direct field complete");
+                check(provided.status() == ResolutionStatus.ALL_MATCHES && provided.receipt().coverage().complete(), "provider field complete");
+                check(provided.receipt().descriptors().size() == direct.receipt().descriptors().size()
+                        && new HashSet<>(provided.receipt().descriptors()).equals(new HashSet<>(direct.receipt().descriptors())), "field descriptor replay");
+                ResolutionResult unique = scope.resolve(QuerySpec.builder(DomainMembers.class, MemberKind.FIELD).name("alpha").hierarchy(hierarchy).selection(Selection.UNIQUE).provider("p").build());
+                check(unique.status() == ResolutionStatus.RESOLVED && unique.receipt().coverage().complete(), "unique field replay");
+                check(scope.exportRaw(unique.requireSingle()).equals(DomainMembers.class.getDeclaredField("alpha")), "alpha field identity");
+            }
+            try (CodeScope scope = scope(ProviderDomainContractTest.class.getClassLoader(), alpha)) {
+                ResolutionResult partial = scope.resolve(QuerySpec.builder(DomainMembers.class, MemberKind.FIELD).hierarchy(hierarchy).synthetic(false).selection(Selection.ALL).provider("p").build());
+                check(partial.status() == ResolutionStatus.PARTIAL && !partial.receipt().coverage().complete(), "missing field stays partial");
+            }
+        }
+    }
+    private static void constructorCoverageReplay() throws Exception {
+        String owner = DomainMembers.class.getName();
+        MemberDescriptor zero = MemberDescriptor.constructor(owner);
+        MemberDescriptor byInt = MemberDescriptor.constructor(owner, "I");
+        MemberDescriptor byString = MemberDescriptor.constructor(owner, "Ljava/lang/String;");
+        try (CodeScope scope = scope(ProviderDomainContractTest.class.getClassLoader(), zero, byInt, byString)) {
+            QuerySpec directAll = QuerySpec.builder(DomainMembers.class, MemberKind.CONSTRUCTOR).synthetic(false).selection(Selection.ALL).build();
+            QuerySpec providerAll = QuerySpec.builder(DomainMembers.class, MemberKind.CONSTRUCTOR).synthetic(false).selection(Selection.ALL).provider("p").build();
+            check(directAll.name() == null && providerAll.name() == null, "null constructor name");
+            ResolutionResult direct = scope.resolve(directAll), provided = scope.resolve(providerAll);
+            check(direct.status() == ResolutionStatus.ALL_MATCHES && direct.receipt().coverage().complete(), "direct constructor complete");
+            check(provided.status() == ResolutionStatus.ALL_MATCHES && provided.receipt().coverage().complete(), "provider constructor complete");
+            check(provided.receipt().descriptors().size() == direct.receipt().descriptors().size()
+                    && new HashSet<>(provided.receipt().descriptors()).equals(new HashSet<>(direct.receipt().descriptors())), "constructor descriptor replay");
+            ResolutionResult unique = scope.resolve(QuerySpec.builder(DomainMembers.class, MemberKind.CONSTRUCTOR).parameters(int.class).selection(Selection.UNIQUE).provider("p").build());
+            check(unique.status() == ResolutionStatus.RESOLVED && unique.receipt().coverage().complete(), "unique constructor replay");
+            check(scope.exportRaw(unique.requireSingle()).equals(DomainMembers.class.getDeclaredConstructor(int.class)), "int constructor identity");
+        }
+        try (CodeScope scope = scope(ProviderDomainContractTest.class.getClassLoader(), zero, byInt)) {
+            ResolutionResult partial = scope.resolve(QuerySpec.builder(DomainMembers.class, MemberKind.CONSTRUCTOR).synthetic(false).selection(Selection.ALL).provider("p").build());
+            check(partial.status() == ResolutionStatus.PARTIAL && !partial.receipt().coverage().complete(), "missing constructor stays partial");
+        }
+    }
+    private static void uniqueLimitOneAndNullNameReplay() throws Exception {
+        Method pickInt = PublicOverloads.class.getDeclaredMethod("pick", int.class);
+        Method pickLong = PublicOverloads.class.getDeclaredMethod("pick", long.class);
+        Method pickString = PublicOverloads.class.getDeclaredMethod("pick", String.class);
+        try (CodeScope scope = scope(ProviderDomainContractTest.class.getClassLoader(),
+                MemberDescriptor.from(pickString), MemberDescriptor.from(pickLong), MemberDescriptor.from(pickInt))) {
+            ResolutionResult unique = scope.resolve(QuerySpec.builder(PublicOverloads.class, MemberKind.METHOD).name("pick")
+                    .parameters(int.class).hierarchy(Hierarchy.JAVA_PUBLIC).selection(Selection.UNIQUE).resultLimit(1).provider("p").build());
+            check(unique.status() == ResolutionStatus.RESOLVED && unique.receipt().coverage().complete(),
+                    "unique with resultLimit(1) must resolve: " + unique.status() + "/" + unique.receipt().reason());
+            check(scope.exportRaw(unique.requireSingle()).equals(pickInt), "pick(int) identity");
+
+            ResolutionResult ambiguous = scope.resolve(QuerySpec.builder(PublicOverloads.class, MemberKind.METHOD).name("pick")
+                    .hierarchy(Hierarchy.JAVA_PUBLIC).selection(Selection.UNIQUE).resultLimit(1).provider("p").build());
+            check(ambiguous.status() == ResolutionStatus.AMBIGUOUS && "multiple_matches".equals(ambiguous.receipt().reason()),
+                    "unique ambiguity with resultLimit(1): " + ambiguous.status() + "/" + ambiguous.receipt().reason());
+
+            ResolutionResult directFirst = scope.resolve(QuerySpec.builder(PublicOverloads.class, MemberKind.METHOD).name("pick")
+                    .hierarchy(Hierarchy.JAVA_PUBLIC).selection(Selection.FIRST).build());
+            ResolutionResult providedFirst = scope.resolve(QuerySpec.builder(PublicOverloads.class, MemberKind.METHOD).name("pick")
+                    .hierarchy(Hierarchy.JAVA_PUBLIC).selection(Selection.FIRST).resultLimit(1).provider("p").build());
+            check(providedFirst.status() == ResolutionStatus.RESOLVED && providedFirst.receipt().coverage().complete(),
+                    "first with resultLimit(1): " + providedFirst.status() + "/" + providedFirst.receipt().reason());
+            check(scope.exportRaw(providedFirst.requireSingle()).equals(scope.exportRaw(directFirst.requireSingle())), "first matches direct order");
+        }
+        Method[] declared = PublicOverloads.class.getDeclaredMethods();
+        MemberDescriptor[] allDescriptors = new MemberDescriptor[declared.length];
+        for (int i = 0; i < declared.length; i++) allDescriptors[i] = MemberDescriptor.from(declared[i]);
+        try (CodeScope scope = scope(ProviderDomainContractTest.class.getClassLoader(), allDescriptors)) {
+            QuerySpec directQuery = QuerySpec.builder(PublicOverloads.class, MemberKind.METHOD).hierarchy(Hierarchy.DECLARED).selection(Selection.ALL).build();
+            QuerySpec providerQuery = QuerySpec.builder(PublicOverloads.class, MemberKind.METHOD).hierarchy(Hierarchy.DECLARED).selection(Selection.ALL).provider("p").build();
+            check(directQuery.name() == null && providerQuery.name() == null, "null method name");
+            ResolutionResult direct = scope.resolve(directQuery), provided = scope.resolve(providerQuery);
+            check(direct.status() == ResolutionStatus.ALL_MATCHES && direct.receipt().coverage().complete(), "direct null-name complete");
+            check(provided.status() == ResolutionStatus.ALL_MATCHES && provided.receipt().coverage().complete(), "provider null-name complete");
+            check(provided.receipt().descriptors().size() == direct.receipt().descriptors().size()
+                    && new HashSet<>(provided.receipt().descriptors()).equals(new HashSet<>(direct.receipt().descriptors())), "null-name descriptor replay");
+        }
+        try (CodeScope scope = scope(ProviderDomainContractTest.class.getClassLoader(), MemberDescriptor.from(pickInt))) {
+            ResolutionResult partial = scope.resolve(QuerySpec.builder(PublicOverloads.class, MemberKind.METHOD).hierarchy(Hierarchy.DECLARED).selection(Selection.ALL).provider("p").build());
+            check(partial.status() == ResolutionStatus.PARTIAL && !partial.receipt().coverage().complete()
+                    && "provider_coverage_not_proven".equals(partial.receipt().reason()), "incomplete null-name replay stays partial");
+        }
     }
 }

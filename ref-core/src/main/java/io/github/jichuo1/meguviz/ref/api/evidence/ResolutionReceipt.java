@@ -8,6 +8,7 @@ import java.util.*;
 /** Diagnostic values only. Runtime identities and Throwable objects are deliberately excluded. */
 public final class ResolutionReceipt {
     public static final int SCHEMA_MAJOR = 1;
+    private static final List<MemberDescriptor> EMPTY_DESCRIPTORS = Collections.unmodifiableList(Collections.emptyList());
     /** Per-call runtime evidence; UNKNOWN includes owner work and reconstructed receipts. */
     public enum InterruptionOrigin { UNKNOWN, SINGLE_FLIGHT_WAITER }
     private final String querySummary, reason, causeType;
@@ -22,7 +23,11 @@ public final class ResolutionReceipt {
     public ResolutionReceipt(String querySummary, Selection selection, ResolutionStatus status, Coverage coverage, List<MemberDescriptor> descriptors, String reason, String causeType, InterruptionOrigin interruptionOrigin) {
         this.querySummary = Objects.requireNonNull(querySummary); this.selection = Objects.requireNonNull(selection);
         this.status = Objects.requireNonNull(status); this.coverage = Objects.requireNonNull(coverage);
-        this.descriptors = Collections.unmodifiableList(new ArrayList<>(descriptors)); this.reason = Objects.requireNonNull(reason); this.causeType = causeType;
+        ArrayList<MemberDescriptor> copy = new ArrayList<>(descriptors);
+        for (MemberDescriptor descriptor : copy) Objects.requireNonNull(descriptor);
+        this.descriptors = copy.isEmpty() ? EMPTY_DESCRIPTORS
+                : copy.size() == 1 ? Collections.singletonList(copy.get(0))
+                : Collections.unmodifiableList(copy); this.reason = Objects.requireNonNull(reason); this.causeType = causeType;
         this.interruptionOrigin = Objects.requireNonNull(interruptionOrigin);
     }
     public String querySummary() { return querySummary; }

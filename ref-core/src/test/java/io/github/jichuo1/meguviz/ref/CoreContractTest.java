@@ -50,6 +50,7 @@ public final class CoreContractTest {
         recentHitContracts();
         descriptorFastPathContracts();
         apiAdditionContracts();
+        hardeningContracts();
         if (args.length > 0) {
             Path output = Path.of(args[0]); Files.createDirectories(output.toAbsolutePath().getParent());
             Files.writeString(output, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><testsuite name=\"MeguvizRef.CoreContracts\" tests=\"" + count + "\" failures=\"" + failures + "\">" + String.join("", xml) + "</testsuite>");
@@ -1587,6 +1588,524 @@ public final class CoreContractTest {
                 eq(1, blocking.closes.get()); eq(CodeScope.State.CLOSED, closing.state());
             } finally { blocking.exit.countDown(); closing.close(); single.shutdownNow(); }
         });
+    }
+    private static void hardeningContracts() {
+        List<String> diagnosticKeys = Arrays.asList("cacheHits", "cachedQueries", "bindings", "schemas", "parameterReads", "candidateChecks", "lookups", "inFlight");
+        test("scope-lazy-allocation-and-close-release", () -> {
+            Field cache = field(CodeScope.class, "cache"), slots = field(CodeScope.class, "memberSlots"), coordinator = field(CodeScope.class, "coordinator");
+            try (CodeScope unused = CodeScope.open(LOADER)) {
+                eq(null, cache.get(unused)); eq(null, slots.get(unused)); eq(null, coordinator.get(unused));
+                unused.close();
+                eq(null, cache.get(unused)); eq(null, slots.get(unused)); eq(null, coordinator.get(unused));
+                Map<String, Long> unusedDiag = unused.diagnostics();
+                eq(diagnosticKeys, new ArrayList<>(unusedDiag.keySet()));
+                for (long value : unusedDiag.values()) eq(0L, value);
+            }
+            try (CodeScope used = CodeScope.open(LOADER)) {
+                used.resolve(QuerySpec.exact(descriptor("zero", "I"))).requireSingle();
+                check(cache.get(used) != null && slots.get(used) != null && coordinator.get(used) != null, "allocated after resolve");
+                used.close();
+                eq(null, cache.get(used)); eq(null, slots.get(used)); eq(null, coordinator.get(used));
+                Map<String, Long> usedDiag = used.diagnostics();
+                eq(diagnosticKeys, new ArrayList<>(usedDiag.keySet()));
+                eq(0L, usedDiag.get("cachedQueries")); eq(0L, usedDiag.get("cacheHits"));
+                eq(0L, usedDiag.get("bindings")); eq(0L, usedDiag.get("schemas")); eq(0L, usedDiag.get("inFlight"));
+            }
+        });
+        test("resolve-raw-cache-hit-and-immutability", () -> {
+            try (CodeScope scope = CodeScope.open(LOADER, AccessPolicy.PRESERVE_JAVA_ACCESS, 16)) {
+                QuerySpec single = QuerySpec.exact(descriptor("zero", "I"));
+                QuerySpec multi = QuerySpec.builder(Target.class, MemberKind.METHOD).name("pick").selection(Selection.ALL).build();
+                ResolutionResult singleTokens = scope.resolve(single);
+                ResolutionResult multiTokens = scope.resolve(multi);
+                long bindingsAfterResolve = scope.diagnostics().get("bindings");
+                Member rawZero = scope.exportRaw(singleTokens.requireSingle());
+
+                RawResolution singleHit = scope.resolveRaw(single);
+                eq(1L, scope.diagnostics().get("cacheHits")); eq(0L, scope.diagnostics().get("inFlight"));
+                eq(bindingsAfterResolve, scope.diagnostics().get("bindings"));
+                eq(1, singleHit.members().size()); check(singleHit.members().get(0) == rawZero, "cached single member");
+                expect(UnsupportedOperationException.class, () -> singleHit.members().clear());
+                expect(UnsupportedOperationException.class, () -> singleHit.members().add(rawZero));
+
+                RawResolution singleHitAgain = scope.resolveRaw(single);
+                eq(2L, scope.diagnostics().get("cacheHits")); eq(0L, scope.diagnostics().get("inFlight"));
+                eq(1, singleHitAgain.members().size());
+
+                RawResolution multiHit = scope.resolveRaw(multi);
+                eq(3L, scope.diagnostics().get("cacheHits")); eq(0L, scope.diagnostics().get("inFlight"));
+                eq(multiTokens.members().size(), multiHit.members().size());
+                expect(UnsupportedOperationException.class, () -> multiHit.members().clear());
+                expect(UnsupportedOperationException.class, () -> multiHit.members().add(rawZero));
+
+                RawResolution emptyRaw = scope.resolveRaw(QuerySpec.builder(Target.class, MemberKind.METHOD).name("noSuchMethod").build());
+                eq(0, emptyRaw.members().size()); eq(0L, scope.diagnostics().get("inFlight"));
+                expect(UnsupportedOperationException.class, () -> emptyRaw.members().clear());
+                expect(UnsupportedOperationException.class, () -> emptyRaw.members().add(rawZero));
+
+                RawResolution uncachedSingle = scope.resolveRaw(QuerySpec.exact(descriptor("one", "I", "I")));
+                eq(1, uncachedSingle.members().size()); eq(0L, scope.diagnostics().get("inFlight"));
+                Member rawOne = uncachedSingle.members().get(0);
+                expect(UnsupportedOperationException.class, () -> uncachedSingle.members().clear());
+                expect(UnsupportedOperationException.class, () -> uncachedSingle.members().add(rawOne));
+            }
+        });
+        test("plan-constructors-null-and-kind-checks", () -> {
+            try (CodeScope scope = CodeScope.open(LOADER)) {
+                ResolvedMember method = scope.resolve(QuerySpec.exact(descriptor("zero", "I"))).requireSingle();
+                ResolvedMember fld = scope.resolve(QuerySpec.exact(MemberDescriptor.field(Target.class.getName(), "number", "I"))).requireSingle();
+                ResolvedMember ctor = scope.resolve(QuerySpec.exact(MemberDescriptor.constructor(Target.class.getName(), "I"))).requireSingle();
+                expect(NullPointerException.class, () -> new MethodPlan(null, method));
+                expect(NullPointerException.class, () -> new MethodPlan(scope, null));
+                expect(IllegalArgumentException.class, () -> new MethodPlan(scope, fld));
+                expect(IllegalArgumentException.class, () -> new MethodPlan(scope, ctor));
+                expect(NullPointerException.class, () -> new FieldPlan(null, fld));
+                expect(NullPointerException.class, () -> new FieldPlan(scope, null));
+                expect(IllegalArgumentException.class, () -> new FieldPlan(scope, method));
+                expect(IllegalArgumentException.class, () -> new FieldPlan(scope, ctor));
+                expect(NullPointerException.class, () -> new ConstructorPlan(null, ctor));
+                expect(NullPointerException.class, () -> new ConstructorPlan(scope, null));
+                expect(IllegalArgumentException.class, () -> new ConstructorPlan(scope, method));
+                expect(IllegalArgumentException.class, () -> new ConstructorPlan(scope, fld));
+            }
+        });
+        test("scope-entry-points-null-kind-and-closed-contracts", () -> {
+            try (CodeScope scope = CodeScope.open(LOADER)) {
+                ResolvedMember method = scope.resolve(QuerySpec.exact(descriptor("zero", "I"))).requireSingle();
+                ResolvedMember fld = scope.resolve(QuerySpec.exact(MemberDescriptor.field(Target.class.getName(), "number", "I"))).requireSingle();
+                Target target = new Target();
+                for (boolean closed : new boolean[]{false, true}) {
+                    if (closed) scope.close();
+                    expect(NullPointerException.class, () -> scope.invokeMethod(null, target, new Object[0]));
+                    expect(NullPointerException.class, () -> scope.getField(null, target));
+                    expect(NullPointerException.class, () -> scope.setField(null, target, 1));
+                    expect(NullPointerException.class, () -> scope.construct(null, new Object[0]));
+                    expect(NullPointerException.class, () -> scope.exportRaw(null));
+                    expect(NullPointerException.class, () -> scope.bindMethod((ResolvedMember) null));
+                    expect(NullPointerException.class, () -> scope.bindField((ResolvedMember) null));
+                    expect(NullPointerException.class, () -> scope.bindConstructor((ResolvedMember) null));
+                    if (!closed) {
+                        expect(IllegalArgumentException.class, () -> scope.invokeMethod(fld, target, new Object[0]));
+                        expect(IllegalArgumentException.class, () -> scope.getField(method, target));
+                        expect(IllegalArgumentException.class, () -> scope.setField(method, target, 1));
+                        expect(IllegalArgumentException.class, () -> scope.construct(method, new Object[0]));
+                        eq(0L, scope.diagnostics().get("inFlight"));
+                    } else {
+                        expect(StalePlanException.class, () -> scope.invokeMethod(fld, target, new Object[0]));
+                        expect(StalePlanException.class, () -> scope.getField(method, target));
+                        expect(StalePlanException.class, () -> scope.setField(method, target, 1));
+                        expect(StalePlanException.class, () -> scope.construct(method, new Object[0]));
+                    }
+                }
+            }
+        });
+        test("descriptor-and-query-unicode-character-boundaries", () -> {
+            for (String bad : new String[]{"\0", "\uD800", "\uDC00", "\uD800a"}) {
+                expect(IllegalArgumentException.class, () -> TypeDescriptor.of("La/" + bad + ";"));
+                expect(IllegalArgumentException.class, () -> TypeDescriptor.of("L" + bad + ";"));
+                expect(IllegalArgumentException.class, () -> MemberDescriptor.field("a." + bad, "f", "I"));
+                expect(IllegalArgumentException.class, () -> MemberDescriptor.field(bad, "f", "I"));
+                expect(IllegalArgumentException.class, () -> MemberDescriptor.field("X", "f" + bad, "I"));
+                expect(IllegalArgumentException.class, () -> MemberDescriptor.field("X", bad, "I"));
+                expect(IllegalArgumentException.class, () -> QuerySpec.builder("a." + bad, MemberKind.FIELD));
+                expect(IllegalArgumentException.class, () -> QuerySpec.builder(bad, MemberKind.FIELD));
+            }
+            String emoji = "\uD83D\uDE00";
+            eq("La/" + emoji + ";", TypeDescriptor.of("La/" + emoji + ";").value());
+            eq("L" + emoji + ";", TypeDescriptor.of("L" + emoji + ";").value());
+            MemberDescriptor validField = MemberDescriptor.field("a." + emoji, "f" + emoji, "I");
+            eq("a." + emoji, validField.owner()); eq("f" + emoji, validField.name());
+            MemberDescriptor slashOwner = MemberDescriptor.field("a/" + emoji, emoji, "I");
+            eq("a." + emoji, slashOwner.owner()); eq(emoji, slashOwner.name());
+            MemberDescriptor validMethod = MemberDescriptor.method(emoji + ".b", "m" + emoji, "V");
+            eq(emoji + ".b", validMethod.owner()); eq("m" + emoji, validMethod.name());
+            eq("a." + emoji, QuerySpec.builder("a." + emoji, MemberKind.FIELD).build().owner());
+            eq("a." + emoji, QuerySpec.builder("a/" + emoji, MemberKind.FIELD).build().owner());
+            expect(IllegalArgumentException.class, () -> MemberDescriptor.field(emoji + ".", "f", "I"));
+            expect(IllegalArgumentException.class, () -> QuerySpec.builder(emoji + ".", MemberKind.FIELD));
+        });
+        test("member-descriptor-from-and-method-schema-boundaries", () -> {
+            expect(NullPointerException.class, () -> MemberDescriptor.from(null));
+            expect(NullPointerException.class, () -> new MethodSchema(null));
+            Member custom = new Member() {
+                @Override public Class<?> getDeclaringClass() { return Target.class; }
+                @Override public String getName() { return "custom"; }
+                @Override public int getModifiers() { return Modifier.PUBLIC; }
+                @Override public boolean isSynthetic() { return false; }
+            };
+            expect(IllegalArgumentException.class, () -> MemberDescriptor.from(custom));
+            expect(IllegalArgumentException.class, () -> new MethodSchema(custom));
+
+            Field numberField = Target.class.getDeclaredField("number");
+            MethodSchema fieldSchema = new MethodSchema(numberField);
+            eq(0, fieldSchema.parameterTypes().length); eq(int.class, fieldSchema.type());
+            eq(MemberDescriptor.field(Target.class.getName(), "number", "I"), fieldSchema.descriptor());
+            check(fieldSchema.rawMember() == numberField, "raw field retained");
+
+            String owner = Target.class.getName();
+            MemberDescriptor[] samples = {
+                MemberDescriptor.from(Target.class.getDeclaredMethod("zero")),
+                MemberDescriptor.from(Target.class.getDeclaredMethod("one", int.class)),
+                MemberDescriptor.from(Target.class.getDeclaredMethod("four", int.class, int.class, int.class, int.class)),
+                MemberDescriptor.from(Target.class.getDeclaredConstructor(int.class)),
+                MemberDescriptor.from(numberField),
+                MemberDescriptor.method(owner, "zero", "I"),
+                MemberDescriptor.method(owner, "one", "I", "I"),
+                MemberDescriptor.method(owner, "four", "I", "I", "I", "I", "I"),
+                MemberDescriptor.constructor(owner, "I"),
+                MemberDescriptor.field(owner, "number", "I")
+            };
+            String[] signatures = {
+                owner + "#zero()I", owner + "#one(I)I", owner + "#four(IIII)I", owner + "#<init>(I)V", owner + "#number:I",
+                owner + "#zero()I", owner + "#one(I)I", owner + "#four(IIII)I", owner + "#<init>(I)V", owner + "#number:I"
+            };
+            for (int i = 0; i < samples.length; i++) {
+                MemberDescriptor d = samples[i];
+                expect(UnsupportedOperationException.class, () -> d.parameters().clear());
+                eq(Objects.hash(d.kind(), d.owner(), d.name(), d.parameters(), d.type()), d.hashCode());
+                eq(signatures[i], d.signature());
+            }
+        });
+        test("immutable-containers-reject-nulls-and-mutation", () -> {
+            MemberDescriptor d = descriptor("zero", "I");
+            Coverage coverage = new Coverage("fixture", true, 1, "ok");
+            ResolutionReceipt receipt = new ResolutionReceipt("q", Selection.UNIQUE, ResolutionStatus.RESOLVED, coverage, Collections.singletonList(d), "ok", null);
+            eq(null, receipt.causeType());
+            expect(UnsupportedOperationException.class, () -> receipt.descriptors().clear());
+            ResolutionReceipt emptyReceipt = new ResolutionReceipt("q", Selection.UNIQUE, ResolutionStatus.UNAVAILABLE, coverage, Collections.emptyList(), "missing", null);
+            expect(UnsupportedOperationException.class, () -> emptyReceipt.descriptors().clear());
+            expect(NullPointerException.class, () -> new ResolutionReceipt("q", Selection.UNIQUE, ResolutionStatus.RESOLVED, coverage, Collections.singletonList(null), "ok", null));
+            expect(NullPointerException.class, () -> new ResolutionReceipt("q", Selection.UNIQUE, ResolutionStatus.RESOLVED, coverage, Arrays.asList(d, null), "ok", null));
+
+            ResolvedMember token = new ResolvedMember("scope", 0, 1, d);
+            ResolutionResult emptyResult = new ResolutionResult(ResolutionStatus.UNAVAILABLE, Collections.emptyList(), emptyReceipt);
+            expect(UnsupportedOperationException.class, () -> emptyResult.members().clear());
+            ResolutionResult singleResult = new ResolutionResult(ResolutionStatus.RESOLVED, Collections.singletonList(token), receipt);
+            expect(UnsupportedOperationException.class, () -> singleResult.members().clear());
+            expect(NullPointerException.class, () -> new ResolutionResult(ResolutionStatus.RESOLVED, Collections.singletonList(null), receipt));
+            expect(NullPointerException.class, () -> new ResolutionResult(ResolutionStatus.RESOLVED, Arrays.asList(token, null), receipt));
+
+            CandidateBatch emptyBatch = new CandidateBatch(Collections.emptyList(), "fp", "u", true);
+            expect(UnsupportedOperationException.class, () -> emptyBatch.candidates().clear());
+            CandidateBatch singleBatch = new CandidateBatch(Collections.singletonList(d), "fp", "u", true);
+            expect(UnsupportedOperationException.class, () -> singleBatch.candidates().clear());
+            expect(NullPointerException.class, () -> new CandidateBatch(Collections.singletonList(null), "fp", "u", true));
+            expect(NullPointerException.class, () -> new CandidateBatch(Arrays.asList(d, null), "fp", "u", true));
+
+            ProviderDescriptor emptyDeps = new ProviderDescriptor("p", "1", 1, 0, "", Collections.emptyList());
+            expect(UnsupportedOperationException.class, () -> emptyDeps.dependencies().clear());
+            ProviderDescriptor singleDep = new ProviderDescriptor("p", "1", 1, 0, "", Collections.singletonList("a"));
+            expect(UnsupportedOperationException.class, () -> singleDep.dependencies().clear());
+            expect(NullPointerException.class, () -> new ProviderDescriptor("p", "1", 1, 0, "", Collections.singletonList(null)));
+            expect(NullPointerException.class, () -> new ProviderDescriptor("p", "1", 1, 0, "", Arrays.asList("a", null)));
+        });
+        test("query-spec-exact-null-builder-reuse-and-hash", () -> {
+            expect(NullPointerException.class, () -> QuerySpec.exact(null));
+            Class<?>[] params = {int.class};
+            QuerySpec.Builder builder = QuerySpec.builder(Target.class, MemberKind.METHOD).name("one").parameters(params);
+            QuerySpec first = builder.build();
+            params[0] = long.class;
+            builder.name("four").parameters(int.class, int.class, int.class, int.class).returns(int.class).selection(Selection.ALL).candidateBudget(99);
+            QuerySpec second = builder.build();
+            eq("one", first.name()); eq(1, first.parameterClasses().length); eq(int.class, first.parameterClasses()[0]);
+            eq(null, first.returnClass()); eq(Selection.UNIQUE, first.selection()); eq(16384, first.candidateBudget());
+            eq("four", second.name()); eq(4, second.parameterClasses().length); eq(int.class, second.returnClass());
+            eq(Selection.ALL, second.selection()); eq(99, second.candidateBudget()); check(!first.equals(second), "builder builds are isolated");
+
+            MemberDescriptor d = descriptor("four", "I", "I", "I", "I", "I");
+            QuerySpec exact = QuerySpec.exact(d);
+            eq(d.owner(), exact.owner()); eq(null, exact.runtimeOwner()); eq(d.kind(), exact.kind()); eq(d.name(), exact.name());
+            eq(d, exact.exactDescriptor()); eq(Hierarchy.DECLARED, exact.hierarchy()); eq(Selection.EXACT, exact.selection());
+            eq(null, exact.compatibility()); eq(null, exact.staticOnly()); eq(null, exact.bridge()); eq(null, exact.synthetic());
+            eq(-1, exact.parameterCount()); eq(16384, exact.candidateBudget()); eq(4096, exact.resultLimit()); eq(256, exact.depthLimit());
+            eq(null, exact.providerId()); eq(null, exact.parameterClasses()); eq(null, exact.argumentClasses()); eq(null, exact.returnClass());
+            check(exact.portable(), "exact descriptor query is portable");
+            int expectedHash = Objects.hash(exact.owner(), exact.name(), exact.kind(), exact.exactDescriptor(),
+                    exact.hierarchy(), exact.selection(), exact.compatibility(), exact.staticOnly(), exact.bridge(), exact.synthetic(),
+                    exact.parameterCount(), exact.candidateBudget(), exact.resultLimit(), exact.depthLimit(),
+                    exact.providerId(), exact.runtimeOwner(), exact.returnClass(), 0, 0);
+            eq(expectedHash, exact.hashCode());
+            QuerySpec exactCopy = QuerySpec.exact(d);
+            eq(exact, exactCopy); eq(exact.hashCode(), exactCopy.hashCode());
+        });
+        test("code-identity-strong-validation", () -> {
+            for (String invalid : new String[]{"a".repeat(63), "a".repeat(65), "A".repeat(64), "a".repeat(63) + "\n", "a".repeat(64) + "\n"}) {
+                expect(IllegalArgumentException.class, () -> CodeIdentity.strong(Collections.singletonMap("a", invalid), "cfg", QuerySpec.RULE_VERSION));
+            }
+            String digest = "0123456789abcdef".repeat(4);
+            CodeIdentity first = CodeIdentity.strong(Collections.singletonMap("a", digest), "cfg", QuerySpec.RULE_VERSION);
+            CodeIdentity second = CodeIdentity.strong(Collections.singletonMap("a", digest), "cfg", QuerySpec.RULE_VERSION);
+            eq(CodeIdentity.Strength.STRONG, first.strength());
+            eq(64, first.fingerprint().length()); eq(first.fingerprint().toLowerCase(Locale.ROOT), first.fingerprint());
+            eq(first.fingerprint(), second.fingerprint()); check(first.matchesStrong(second), "deterministic strong identity");
+        });
+        test("provider-registry-null-guards-and-deep-dag", () -> {
+            try (ProviderRegistry registry = ProviderRegistry.create(Collections.singletonList(new Provider("a", "")))) {
+                eq(null, registry.provider(null));
+                registry.close();
+                eq(null, registry.provider(null));
+            }
+            expect(NullPointerException.class, () -> ProviderRegistry.create(Collections.singletonList(new Provider("a", "")), null));
+            expect(NullPointerException.class, () -> ProviderRegistry.create(Collections.singletonList(null)));
+            Map<String, String> nullOwner = new HashMap<>(); nullOwner.put("cap", null);
+            expect(IllegalArgumentException.class, () -> ProviderRegistry.create(Arrays.asList(new Provider("a", "cap"), new Provider("b", "cap")), nullOwner));
+
+            int nodes = 2000;
+            List<Provider> chain = new ArrayList<>(nodes);
+            for (int i = 0; i < nodes; i++) {
+                Provider p = new Provider(String.format(Locale.ROOT, "p%04d", i), "");
+                if (i + 1 < nodes) p.dependencies = Collections.singletonList(String.format(Locale.ROOT, "p%04d", i + 1));
+                chain.add(p);
+            }
+            try (ProviderRegistry deep = ProviderRegistry.create(chain)) {
+                List<String> order = deep.installationOrder();
+                eq(nodes, order.size());
+                for (int i = 0; i < nodes; i++) eq(String.format(Locale.ROOT, "p%04d", nodes - 1 - i), order.get(i));
+            }
+        });
+        test("provider-registry-close-error-continues-reverse-and-suppresses", () -> {
+            List<String> order = new ArrayList<>();
+            IOException firstFailure = new IOException("c failed");
+            SyntheticFatal fatal = new SyntheticFatal();
+            IllegalStateException laterFailure = new IllegalStateException("a failed");
+            Provider a = new Provider("a", ""), b = new Provider("b", ""), c = new Provider("c", "");
+            b.dependencies = Collections.singletonList("a"); c.dependencies = Collections.singletonList("b");
+            a.closeOrder = order; b.closeOrder = order; c.closeOrder = order;
+            c.closeFailure = firstFailure; b.closeFailure = fatal; a.closeFailure = laterFailure;
+            ProviderRegistry registry = ProviderRegistry.create(Arrays.asList(a, b, c));
+            SyntheticFatal caught = expect(SyntheticFatal.class, registry::close);
+            check(caught == fatal, "fatal Error propagated");
+            eq(Arrays.asList("c", "b", "a"), order);
+            Throwable[] suppressed = caught.getSuppressed();
+            eq(2, suppressed.length);
+            check(suppressed[0] == firstFailure && suppressed[1] == laterFailure, "prior and subsequent failures suppressed");
+        });
+        test("provider-unique-and-first-with-result-limit-one", () -> {
+            Provider uniqueProvider = new Provider("p", "");
+            uniqueProvider.candidates = Collections.singletonList(descriptor("zero", "I"));
+            try (CodeScope scope = providerScope(uniqueProvider)) {
+                ResolutionResult unique = scope.resolve(QuerySpec.builder(Target.class, MemberKind.METHOD).name("zero").selection(Selection.UNIQUE).resultLimit(1).provider("p").build());
+                eq(ResolutionStatus.RESOLVED, unique.status()); check(unique.receipt().coverage().complete(), "unique with limit 1 complete");
+                eq(Target.class.getDeclaredMethod("zero"), scope.exportRaw(unique.requireSingle()));
+            }
+            List<MemberDescriptor> picks = new ArrayList<>();
+            for (Method method : Target.class.getDeclaredMethods()) if (method.getName().equals("pick")) picks.add(MemberDescriptor.from(method));
+            eq(2, picks.size());
+            Provider ambiguousProvider = new Provider("p", ""); ambiguousProvider.candidates = picks;
+            try (CodeScope scope = providerScope(ambiguousProvider)) {
+                ResolutionResult ambiguous = scope.resolve(QuerySpec.builder(Target.class, MemberKind.METHOD).name("pick").selection(Selection.UNIQUE).resultLimit(1).provider("p").build());
+                eq(ResolutionStatus.AMBIGUOUS, ambiguous.status()); eq("multiple_matches", ambiguous.receipt().reason());
+            }
+            List<MemberDescriptor> reversed = new ArrayList<>(picks); Collections.reverse(reversed);
+            Provider firstProvider = new Provider("p", ""); firstProvider.candidates = reversed;
+            try (CodeScope scope = providerScope(firstProvider)) {
+                ResolutionResult direct = scope.resolve(QuerySpec.builder(Target.class, MemberKind.METHOD).name("pick").selection(Selection.FIRST).build());
+                ResolutionResult first = scope.resolve(QuerySpec.builder(Target.class, MemberKind.METHOD).name("pick").selection(Selection.FIRST).resultLimit(1).provider("p").build());
+                eq(ResolutionStatus.RESOLVED, first.status()); check(first.receipt().coverage().complete(), "first with limit 1 complete");
+                eq(scope.exportRaw(direct.requireSingle()), scope.exportRaw(first.requireSingle()));
+            }
+            Provider partialFirstProvider = new Provider("p", ""); partialFirstProvider.candidates = picks; partialFirstProvider.complete = false;
+            try (CodeScope scope = providerScope(partialFirstProvider)) {
+                ResolutionResult partial = scope.resolve(QuerySpec.builder(Target.class, MemberKind.METHOD).name("pick").selection(Selection.FIRST).resultLimit(1).provider("p").build());
+                eq(ResolutionStatus.PARTIAL, partial.status()); eq("provider_partial", partial.receipt().reason());
+                check(partial.members().size() <= 1, "incomplete FIRST honors resultLimit(1)");
+            }
+            Provider verifyFailFirstProvider = new Provider("p", ""); verifyFailFirstProvider.candidates = picks;
+            try (CodeScope scope = providerScope(verifyFailFirstProvider)) {
+                ResolutionResult partial = scope.resolve(QuerySpec.builder(Target.class, MemberKind.METHOD).parameterCount(0).selection(Selection.FIRST).resultLimit(1).provider("p").build());
+                eq(ResolutionStatus.PARTIAL, partial.status()); eq("provider_coverage_not_proven", partial.receipt().reason());
+                check(partial.members().size() <= 1, "unverified FIRST honors resultLimit(1)");
+            }
+            List<MemberDescriptor> threeMethods = new ArrayList<>();
+            for (Method method : Target.class.getDeclaredMethods()) if (method.getParameterCount() <= 1 && threeMethods.size() < 2) threeMethods.add(MemberDescriptor.from(method));
+            Provider verifyFailWithTwo = new Provider("p", ""); verifyFailWithTwo.candidates = threeMethods;
+            try (CodeScope scope = providerScope(verifyFailWithTwo)) {
+                ResolutionResult partial = scope.resolve(QuerySpec.builder(Target.class, MemberKind.METHOD).selection(Selection.FIRST).resultLimit(1).provider("p").build());
+                eq(ResolutionStatus.PARTIAL, partial.status()); eq("provider_coverage_not_proven", partial.receipt().reason());
+                eq(1, partial.members().size());
+            }
+        });
+        test("provider-missing-signature-degrades-safely", () -> {
+            MemberDescriptor unavailable = MemberDescriptor.method("fixture.MissingSignatureFixture", "unavailable", "Lfixture/MissingType;", "Lfixture/MissingType;");
+            MemberDescriptor missingMember = MemberDescriptor.method("fixture.MissingSignatureFixture", "missing", "Ljava/lang/String;");
+            try (URLClassLoader loader = isolated(missing)) {
+                for (Hierarchy hierarchy : new Hierarchy[]{Hierarchy.DECLARED, Hierarchy.JAVA_PUBLIC}) {
+                    for (MemberDescriptor candidate : hierarchy == Hierarchy.DECLARED ? new MemberDescriptor[]{unavailable} : new MemberDescriptor[]{unavailable, missingMember}) {
+                        Provider provider = new Provider("p", ""); provider.candidates = Collections.singletonList(candidate);
+                        try (CodeScope scope = CodeScope.open(loader)) {
+                            scope.installProviders(ProviderRegistry.create(Collections.singletonList(provider)), IDENTITY);
+                            QuerySpec query = QuerySpec.builder("fixture.MissingSignatureFixture", MemberKind.METHOD).hierarchy(hierarchy).provider("p").build();
+                            ResolutionResult result = scope.resolve(query);
+                            eq(ResolutionStatus.PARTIAL, result.status()); check(!result.receipt().coverage().complete(), "missing signature degrades to PARTIAL");
+                            eq(0L, scope.diagnostics().get("cachedQueries")); eq(0, memberTables(scope));
+                        }
+                    }
+                }
+            }
+        });
+        test("exact-mismatch-budget-and-interrupt-contracts", () -> {
+            ReflectionResolver fieldResolver = new ReflectionResolver(16);
+            ReflectionResolver.Outcome fieldMismatch = fieldResolver.resolve(QuerySpec.exact(MemberDescriptor.field(Target.class.getName(), "number", "J")), LOADER, null, null);
+            eq(ResolutionStatus.UNAVAILABLE, fieldMismatch.status); eq("field_type_mismatch", fieldMismatch.reason);
+            check(fieldMismatch.coverage.inspected() > 0, "field mismatch inspected"); check(fieldResolver.candidateChecks() > 0, "field mismatch checks counted");
+
+            QuerySpec impossibleBridge = exactWithBudget(Child.class, MemberDescriptor.method(Child.class.getName(), "covariant", "Ljava/lang/Integer;"), 1);
+            ReflectionResolver budgetResolver = new ReflectionResolver(16);
+            ReflectionResolver.Outcome budgeted = budgetResolver.resolve(impossibleBridge, LOADER, null, null);
+            eq(ResolutionStatus.PARTIAL, budgeted.status); eq("candidate_budget", budgeted.reason);
+            eq(1, budgeted.coverage.inspected()); check(budgetResolver.candidateChecks() > 0, "bridge budget checks counted");
+
+            ReflectionResolver mismatchResolver = new ReflectionResolver(16);
+            ReflectionResolver.Outcome methodMismatch = mismatchResolver.resolve(QuerySpec.exact(MemberDescriptor.method(Child.class.getName(), "covariant", "Ljava/lang/Integer;")), LOADER, null, null);
+            eq(ResolutionStatus.UNAVAILABLE, methodMismatch.status); eq("method_return_mismatch", methodMismatch.reason);
+            check(methodMismatch.coverage.inspected() > 0, "method mismatch inspected"); check(mismatchResolver.candidateChecks() > 0, "method mismatch checks counted");
+
+            Method exactMethod = ReflectionResolver.class.getDeclaredMethod("exact", QuerySpec.class, Class.class, ClassLoader.class, boolean.class);
+            exactMethod.setAccessible(true);
+            ReflectionResolver interruptResolver = new ReflectionResolver(16);
+            try {
+                Thread.currentThread().interrupt();
+                ReflectionResolver.Outcome outer = interruptResolver.resolve(QuerySpec.exact(descriptor("zero", "I")), LOADER, null, null);
+                eq(ResolutionStatus.CANCELLED, outer.status); eq("interrupted", outer.reason);
+                check(Thread.currentThread().isInterrupted(), "outer exact interrupt preserved");
+                ReflectionResolver.Outcome inner = (ReflectionResolver.Outcome) exactMethod.invoke(interruptResolver, impossibleBridge, Child.class, LOADER, false);
+                eq(ResolutionStatus.CANCELLED, inner.status); eq("interrupted", inner.reason);
+                check(Thread.currentThread().isInterrupted(), "inner exact interrupt preserved");
+            } finally { Thread.interrupted(); }
+        });
+        test("structural-and-provider-null-name-queries", () -> {
+            List<MemberDescriptor> expected = new ArrayList<>();
+            for (Method method : Target.class.getDeclaredMethods()) if (method.getParameterCount() == 0) expected.add(MemberDescriptor.from(method));
+            Provider provider = new Provider("p", ""); provider.candidates = expected;
+            try (CodeScope scope = providerScope(provider)) {
+                QuerySpec directQuery = QuerySpec.builder(Target.class, MemberKind.METHOD).parameterCount(0).selection(Selection.ALL).build();
+                QuerySpec providerQuery = QuerySpec.builder(Target.class, MemberKind.METHOD).parameterCount(0).selection(Selection.ALL).provider("p").build();
+                eq(null, directQuery.name()); eq(null, providerQuery.name());
+                ResolutionResult direct = scope.resolve(directQuery);
+                ResolutionResult provided = scope.resolve(providerQuery);
+                eq(ResolutionStatus.ALL_MATCHES, direct.status()); check(direct.receipt().coverage().complete(), "direct null-name complete");
+                eq(ResolutionStatus.ALL_MATCHES, provided.status()); check(provided.receipt().coverage().complete(), "provider null-name complete");
+                eq(direct.receipt().descriptors().size(), provided.receipt().descriptors().size());
+                eq(new HashSet<>(direct.receipt().descriptors()), new HashSet<>(provided.receipt().descriptors()));
+                eq(direct.members().size(), provided.members().size());
+                Set<Member> directMembers = new HashSet<>(), providedMembers = new HashSet<>();
+                for (ResolvedMember member : direct.members()) directMembers.add(scope.exportRaw(member));
+                for (ResolvedMember member : provided.members()) providedMembers.add(scope.exportRaw(member));
+                eq(directMembers, providedMembers);
+            }
+        });
+        test("query-coordinator-cycle-depth-1-3-and-acyclic", () -> {
+            QueryCoordinator<String, Integer> depth1 = new QueryCoordinator<>(4);
+            try {
+                IllegalStateException caught = expect(IllegalStateException.class, () -> depth1.execute("k1", () -> {
+                    try { return depth1.execute("k1", () -> 2, 1000); }
+                    catch (InterruptedException | TimeoutException e) { throw new AssertionError(e); }
+                }, 1000));
+                eq("recursive or cyclic query", caught.getMessage());
+            } finally { depth1.close(); }
+
+            QueryCoordinator<String, Integer> depth3 = new QueryCoordinator<>(8);
+            CountDownLatch k1Owned = new CountDownLatch(1), k2Owned = new CountDownLatch(1), k3Owned = new CountDownLatch(1);
+            AtomicReference<Throwable> t1Fail = new AtomicReference<>(), t2Fail = new AtomicReference<>(), t3Fail = new AtomicReference<>();
+            AtomicInteger r1 = new AtomicInteger(), r2 = new AtomicInteger(), r3 = new AtomicInteger();
+            Thread[] threads = new Thread[3];
+            threads[0] = new Thread(() -> {
+                try {
+                    r1.set(depth3.execute("k1", () -> {
+                        k1Owned.countDown();
+                        blockingAwait(k2Owned); blockingAwait(k3Owned);
+                        awaitCoordinatorWait(depth3, threads[1], threads[2]);
+                        awaitCoordinatorWait(depth3, threads[2], threads[0]);
+                        try {
+                            depth3.execute("k2", () -> 99, 1000);
+                            throw new AssertionError("expected depth-3 cycle");
+                        } catch (IllegalStateException expected) {
+                            eq("recursive or cyclic query", expected.getMessage());
+                        } catch (InterruptedException | TimeoutException e) { throw new AssertionError(e); }
+                        return 100;
+                    }, 5000));
+                } catch (Throwable failure) { t1Fail.set(failure); }
+            });
+            threads[1] = new Thread(() -> {
+                try {
+                    await(k1Owned);
+                    r2.set(depth3.execute("k2", () -> {
+                        k2Owned.countDown(); blockingAwait(k3Owned);
+                        try { return depth3.execute("k3", () -> 98, 5000); }
+                        catch (InterruptedException | TimeoutException e) { throw new AssertionError(e); }
+                    }, 5000));
+                } catch (Throwable failure) { t2Fail.set(failure); }
+            });
+            threads[2] = new Thread(() -> {
+                try {
+                    await(k2Owned);
+                    r3.set(depth3.execute("k3", () -> {
+                        k3Owned.countDown();
+                        try { return depth3.execute("k1", () -> 97, 5000); }
+                        catch (InterruptedException | TimeoutException e) { throw new AssertionError(e); }
+                    }, 5000));
+                } catch (Throwable failure) { t3Fail.set(failure); }
+            });
+            try {
+                for (Thread t : threads) { t.setDaemon(true); t.start(); }
+                for (Thread t : threads) { t.join(5000); check(!t.isAlive(), "cycle thread finished"); }
+                eq(null, t1Fail.get()); eq(null, t2Fail.get()); eq(null, t3Fail.get());
+                eq(100, r1.get()); eq(100, r2.get()); eq(100, r3.get());
+            } finally { depth3.close(); for (Thread t : threads) { t.interrupt(); t.join(2000); } }
+
+            QueryCoordinator<String, Integer> acyclic = new QueryCoordinator<>(8);
+            CountDownLatch aOwned = new CountDownLatch(1), bOwned = new CountDownLatch(1), release = new CountDownLatch(1);
+            AtomicReference<Throwable> af1 = new AtomicReference<>(), af2 = new AtomicReference<>(), af3 = new AtomicReference<>();
+            AtomicInteger ar1 = new AtomicInteger(), ar2 = new AtomicInteger(), ar3 = new AtomicInteger();
+            Thread w1 = new Thread(() -> {
+                try { ar1.set(acyclic.execute("a", () -> { aOwned.countDown(); blockingAwait(release); return 42; }, 5000)); }
+                catch (Throwable failure) { af1.set(failure); }
+            });
+            Thread w2 = new Thread(() -> {
+                try {
+                    await(aOwned);
+                    ar2.set(acyclic.execute("b", () -> {
+                        bOwned.countDown();
+                        try { return acyclic.execute("a", () -> 0, 5000); }
+                        catch (InterruptedException | TimeoutException e) { throw new AssertionError(e); }
+                    }, 5000));
+                } catch (Throwable failure) { af2.set(failure); }
+            });
+            Thread w3 = new Thread(() -> {
+                try { await(bOwned); ar3.set(acyclic.execute("b", () -> 0, 5000)); }
+                catch (Throwable failure) { af3.set(failure); }
+            });
+            try {
+                for (Thread t : new Thread[]{w1, w2, w3}) { t.setDaemon(true); t.start(); }
+                awaitCoordinatorWait(acyclic, w2, w1);
+                awaitCoordinatorWait(acyclic, w3, w2);
+                release.countDown();
+                for (Thread t : new Thread[]{w1, w2, w3}) { t.join(5000); check(!t.isAlive(), "acyclic waiter finished"); }
+                eq(null, af1.get()); eq(null, af2.get()); eq(null, af3.get());
+                eq(42, ar1.get()); eq(42, ar2.get()); eq(42, ar3.get());
+            } finally { release.countDown(); acyclic.close(); for (Thread t : new Thread[]{w1, w2, w3}) { t.interrupt(); t.join(2000); } }
+        });
+    }
+    private static QuerySpec exactWithBudget(Class<?> owner, MemberDescriptor descriptor, int budget) throws ReflectiveOperationException {
+        QuerySpec.Builder builder = QuerySpec.builder(owner, descriptor.kind()).candidateBudget(budget);
+        Method exact = QuerySpec.Builder.class.getDeclaredMethod("exact", MemberDescriptor.class);
+        exact.setAccessible(true);
+        exact.invoke(builder, descriptor);
+        return builder.build();
+    }
+    private static void awaitCoordinatorWait(QueryCoordinator<?, ?> coordinator, Thread waiter, Thread target) {
+        try {
+            Field waitsField = field(QueryCoordinator.class, "waits");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (System.nanoTime() < deadline) {
+                synchronized (coordinator) {
+                    Map<?, ?> waits = (Map<?, ?>) waitsField.get(coordinator);
+                    if (waits != null && waits.get(waiter) == target) return;
+                }
+                Thread.yield();
+            }
+            throw new AssertionError("waiter did not register dependency");
+        } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
     }
     @SuppressWarnings("deprecation") private static boolean accessibleFlag(Member member) { return ((AccessibleObject) member).isAccessible(); }
     private static String failureType(Checked action) {

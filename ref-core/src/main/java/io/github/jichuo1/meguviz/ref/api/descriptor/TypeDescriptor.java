@@ -37,7 +37,12 @@ public final class TypeDescriptor {
             if (value.charAt(start) == '/' || value.charAt(end - 1) == '/' || value.indexOf("//", start) >= 0) throw new IllegalArgumentException("reference name");
             for (int i = start; i < end; i++) {
                 char c = value.charAt(i);
-                if (c == '.' || c == ';' || c == '[' || c == '(' || c == ')' || Character.isWhitespace(c)) throw new IllegalArgumentException("reference name");
+                if (Character.isHighSurrogate(c)) {
+                    if (i + 1 >= end || !Character.isLowSurrogate(value.charAt(i + 1))) throw new IllegalArgumentException("reference name");
+                    i++;
+                    continue;
+                }
+                if (c == '\0' || Character.isLowSurrogate(c) || c == '.' || c == ';' || c == '[' || c == '(' || c == ')' || Character.isWhitespace(c)) throw new IllegalArgumentException("reference name");
             }
         } else throw new IllegalArgumentException("invalid descriptor: " + value);
         return new TypeDescriptor(value);
@@ -45,7 +50,7 @@ public final class TypeDescriptor {
     /**
      * Same checks and messages as {@code of("L" + owner.replace('.', '/') + ";")} without building that string: the
      * name is non-empty, at most 4094 characters, has no leading, trailing or doubled separator ('.' or '/'), and no
-     * ';', '[', '(', ')' or whitespace. Every failure of that call carries one of the three messages used here.
+     * NUL, unpaired UTF-16 surrogate, ';', '[', '(', ')' or whitespace.
      */
     static void validateOwner(String owner) {
         int length = owner.length();
@@ -54,8 +59,14 @@ public final class TypeDescriptor {
         boolean previousSeparator = true; // a leading separator is rejected like a doubled one
         for (int i = 0; i < length; i++) {
             char c = owner.charAt(i);
+            if (Character.isHighSurrogate(c)) {
+                if (i + 1 >= length || !Character.isLowSurrogate(owner.charAt(i + 1))) throw new IllegalArgumentException("reference name");
+                i++;
+                previousSeparator = false;
+                continue;
+            }
             boolean separator = c == '.' || c == '/';
-            if ((separator && previousSeparator) || c == ';' || c == '[' || c == '(' || c == ')' || Character.isWhitespace(c)) throw new IllegalArgumentException("reference name");
+            if ((separator && previousSeparator) || c == '\0' || Character.isLowSurrogate(c) || c == ';' || c == '[' || c == '(' || c == ')' || Character.isWhitespace(c)) throw new IllegalArgumentException("reference name");
             previousSeparator = separator;
         }
         if (previousSeparator) throw new IllegalArgumentException("reference name");
@@ -74,7 +85,7 @@ public final class TypeDescriptor {
         return PRIMITIVE[8];
     }
     public String value() { return value; }
-    public boolean isVoid() { return value.equals("V"); }
+    public boolean isVoid() { return this == PRIMITIVE[0]; }
     public Class<?> resolve(ClassLoader loader) throws ClassNotFoundException {
         switch (value) {
             case "V": return void.class;

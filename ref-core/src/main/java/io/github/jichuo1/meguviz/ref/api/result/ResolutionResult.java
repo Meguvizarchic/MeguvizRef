@@ -12,11 +12,18 @@ import io.github.jichuo1.meguviz.ref.api.evidence.ResolutionReceipt;
 import java.util.*;
 
 public final class ResolutionResult {
+    private static final List<ResolvedMember> EMPTY_MEMBERS = Collections.unmodifiableList(Collections.emptyList());
     private final ResolutionStatus status;
     private final List<ResolvedMember> members;
     private final ResolutionReceipt receipt;
     public ResolutionResult(ResolutionStatus status, List<ResolvedMember> members, ResolutionReceipt receipt) {
-        this.status = Objects.requireNonNull(status); this.members = Collections.unmodifiableList(new ArrayList<>(members)); this.receipt = Objects.requireNonNull(receipt);
+        this.status = Objects.requireNonNull(status);
+        ArrayList<ResolvedMember> copy = new ArrayList<>(members);
+        for (ResolvedMember member : copy) Objects.requireNonNull(member);
+        this.members = copy.isEmpty() ? EMPTY_MEMBERS
+                : copy.size() == 1 ? Collections.singletonList(copy.get(0))
+                : Collections.unmodifiableList(copy);
+        this.receipt = Objects.requireNonNull(receipt);
     }
     public ResolutionStatus status() { return status; }
     public List<ResolvedMember> members() { return members; }

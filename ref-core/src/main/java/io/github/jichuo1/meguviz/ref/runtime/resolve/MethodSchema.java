@@ -10,24 +10,35 @@ package io.github.jichuo1.meguviz.ref.runtime.resolve;
 
 import io.github.jichuo1.meguviz.ref.api.descriptor.*;
 import java.lang.reflect.*;
+import java.util.Objects;
 
 /** A private signature snapshot; callers cannot mutate the stored parameter array. */
 public final class MethodSchema {
+    static final Class<?>[] EMPTY_CLASSES = new Class<?>[0];
     private final Member member;
     private final Class<?>[] parameters;
     private final Class<?> type;
     private final MemberDescriptor descriptor;
     public MethodSchema(Member member) {
-        this.member = member;
+        this.member = Objects.requireNonNull(member, "member");
         if (member instanceof Method) {
-            parameters = ((Method) member).getParameterTypes(); type = ((Method) member).getReturnType();
+            Method method = (Method) member;
+            parameters = method.getParameterCount() == 0 ? EMPTY_CLASSES : method.getParameterTypes();
+            type = method.getReturnType();
         } else if (member instanceof Constructor<?>) {
-            parameters = ((Constructor<?>) member).getParameterTypes(); type = void.class;
-        } else { parameters = new Class<?>[0]; type = ((Field) member).getType(); }
+            Constructor<?> constructor = (Constructor<?>) member;
+            parameters = constructor.getParameterCount() == 0 ? EMPTY_CLASSES : constructor.getParameterTypes();
+            type = void.class;
+        } else if (member instanceof Field) {
+            parameters = EMPTY_CLASSES;
+            type = ((Field) member).getType();
+        } else {
+            throw new IllegalArgumentException("unsupported member type: " + member.getClass().getName());
+        }
         // Same descriptor and failure order as the former create(...) round trip, with one validation per type.
         descriptor = MemberDescriptor.from(member);
     }
-    public Class<?>[] parameterTypes() { return parameters.clone(); }
+    public Class<?>[] parameterTypes() { return parameters.length == 0 ? EMPTY_CLASSES : parameters.clone(); }
     public Class<?> type() { return type; }
     public MemberDescriptor descriptor() { return descriptor; }
     public Member rawMember() { return member; }

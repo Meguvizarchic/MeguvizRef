@@ -12,6 +12,7 @@ import java.util.*;
 
 /** SPI metadata. Providers execute synchronously on the calling thread and are closed by their owning scope. */
 public final class ProviderDescriptor {
+    private static final List<String> EMPTY_DEPENDENCIES = Collections.unmodifiableList(Collections.emptyList());
     private final String id, implementationVersion, capability;
     private final int major, minor;
     private final List<String> dependencies;
@@ -20,7 +21,12 @@ public final class ProviderDescriptor {
         if (implementationVersion == null || implementationVersion.isEmpty() || implementationVersion.length() > 128) throw new IllegalArgumentException("provider version");
         if (major < 0 || minor < 0) throw new IllegalArgumentException("SPI version");
         this.id = id; this.implementationVersion = implementationVersion; this.major = major; this.minor = minor;
-        this.capability = Objects.requireNonNull(exclusiveCapability); this.dependencies = Collections.unmodifiableList(new ArrayList<>(dependencies));
+        this.capability = Objects.requireNonNull(exclusiveCapability);
+        ArrayList<String> copy = new ArrayList<>(dependencies);
+        for (String dependency : copy) Objects.requireNonNull(dependency, "dependency");
+        this.dependencies = copy.isEmpty() ? EMPTY_DEPENDENCIES
+                : copy.size() == 1 ? Collections.singletonList(copy.get(0))
+                : Collections.unmodifiableList(copy);
     }
     public String id() { return id; }
     public String implementationVersion() { return implementationVersion; }

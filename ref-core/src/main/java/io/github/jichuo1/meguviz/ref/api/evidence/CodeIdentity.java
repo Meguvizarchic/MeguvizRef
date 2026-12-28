@@ -12,6 +12,7 @@ import java.util.TreeMap;
 /** Portable content identity. Callers must cover the entire effective code set and loading configuration. */
 public final class CodeIdentity {
     public enum Strength { STRONG, WEAK, UNVERIFIED }
+    private static final char[] HEX = "0123456789abcdef".toCharArray();
     private final Strength strength;
     private final SortedMap<String, String> artifacts;
     private final String loadingConfiguration;
@@ -29,7 +30,7 @@ public final class CodeIdentity {
         for (Map.Entry<String, String> entry : artifacts.entrySet()) {
             String key = bounded(entry.getKey(), "artifact name");
             String value = bounded(entry.getValue(), "artifact identity");
-            if (strength == Strength.STRONG && !value.matches("[a-f0-9]{64}"))
+            if (strength == Strength.STRONG && !isSha256Hex(value))
                 throw new IllegalArgumentException("Strong artifact identities require lowercase SHA-256");
             copy.put(key, value);
         }
@@ -72,12 +73,24 @@ public final class CodeIdentity {
     private static void append(StringBuilder builder, String value) {
         builder.append(value.length()).append(':').append(value);
     }
+    private static boolean isSha256Hex(String value) {
+        if (value.length() != 64) return false;
+        for (int i = 0; i < 64; i++) {
+            char c = value.charAt(i);
+            if ((c < '0' || c > '9') && (c < 'a' || c > 'f')) return false;
+        }
+        return true;
+    }
     private static String sha256(byte[] bytes) {
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
-            StringBuilder hex = new StringBuilder(64);
-            for (byte value : digest) hex.append(String.format(java.util.Locale.ROOT, "%02x", value & 255));
-            return hex.toString();
+            char[] hex = new char[digest.length * 2];
+            for (int i = 0; i < digest.length; i++) {
+                int value = digest[i] & 0xff;
+                hex[i * 2] = HEX[value >>> 4];
+                hex[i * 2 + 1] = HEX[value & 0x0f];
+            }
+            return new String(hex);
         } catch (NoSuchAlgorithmException impossible) {
             throw new AssertionError(impossible);
         }
