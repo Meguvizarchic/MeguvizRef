@@ -35,11 +35,11 @@ public final class QuerySpec {
         owner = b.owner; runtimeOwner = b.runtimeOwner; kind = b.kind; name = b.name;
         parameterClasses = b.parameterClasses;
         argumentClasses = b.argumentClasses;
-        returnClass = b.returnClass; returnAssignableTo = b.returnAssignableTo; exact = b.exact; hierarchy = b.hierarchy; selection = b.selection;
+        returnClass = b.returnClass; returnAssignableTo = b.returnAssignableTo; exact = null; hierarchy = b.hierarchy; selection = b.selection;
         compatibility = b.compatibility; staticOnly = b.staticOnly; bridge = b.bridge; synthetic = b.synthetic;
         parameterCount = b.parameterCount; candidateBudget = b.candidateBudget; resultLimit = b.resultLimit; depthLimit = b.depthLimit;
         requiredModifiers = b.requiredModifiers; forbiddenModifiers = b.forbiddenModifiers; providerId = b.providerId;
-        if (selection == Selection.EXACT && exact == null) throw new IllegalArgumentException("EXACT requires a complete portable descriptor");
+        if (selection == Selection.EXACT) throw new IllegalArgumentException("EXACT requires a complete portable descriptor");
         if (kind == MemberKind.CONSTRUCTOR && hierarchy != Hierarchy.DECLARED) throw new IllegalArgumentException("constructors are not inherited");
         if ((requiredModifiers & forbiddenModifiers) != 0) throw new IllegalArgumentException("conflicting modifiers");
         if (staticOnly != null) {
@@ -173,7 +173,6 @@ public final class QuerySpec {
         private String name, providerId;
         private Class<?> returnClass, returnAssignableTo;
         private Class<?>[] parameterClasses, argumentClasses;
-        private MemberDescriptor exact;
         private Hierarchy hierarchy = Hierarchy.DECLARED;
         private Selection selection = Selection.UNIQUE;
         private CompatibilityPolicy compatibility;
@@ -184,7 +183,6 @@ public final class QuerySpec {
             this.owner = owner.replace('/', '.'); // same result as the former substring/replace round trip
             this.runtimeOwner = runtimeOwner; this.kind = Objects.requireNonNull(kind);
         }
-        private Builder exact(MemberDescriptor descriptor) { exact = descriptor; name = descriptor.name(); selection = Selection.EXACT; return this; }
         public Builder name(String value) { if (value == null || value.length() > 1024 || value.isEmpty()) throw new IllegalArgumentException("name"); name = value; return this; }
         public Builder parameters(Class<?>... values) {
             Objects.requireNonNull(values, "parameters");

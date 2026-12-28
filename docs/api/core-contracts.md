@@ -29,7 +29,7 @@ MeguvizRef 编译为 Java 17 字节码，零第三方生产依赖；Kotlin 消�
 - 协变返回或 bridge 方法导致返回类型表面不一致，或字节码/DEX 声明同名异型字段时，均在中断与预算限制内回退到声明域验证完整签名。
 - 所有类加载均采用 `Class.forName(name, false, loader)`，查询不会主动触发静态初始化。
 - 同一作用域（同一 epoch）从第二次查找起，owner 与类型的成功加载结果按“发起加载器引用 + 名字”缓存（1.2.0 起）：命中效果与对同一加载器重复调用 `Class.forName` 一致，不同加载器互不串用；加载失败不缓存，条目数不超过作用域容量，随 `advanceCodeEpoch` 与 `close` 清空。缓存命中后不再重复触发 `Class.forName` 内部的安全管理器检查（同一加载器与名称的权限仅首次检查），`getClassLoader()` 检查及回退逻辑不变。
-- 不区分“成员不存在”与“被系统隐藏”，统一返回 `UNAVAILABLE`（`not_found_or_filtered`），不把未覆盖的隐藏域当成成员一定不存在。
+- 精确描述符路径不区分“成员不存在”与“被系统隐藏”，统一返回 `UNAVAILABLE`（`not_found_or_filtered`），不把未覆盖的隐藏域当成成员一定不存在；其他查询在可见域覆盖完整时返回 `NOT_FOUND_IN_VISIBLE_UNIVERSE`。
 
 ### 继承层级与选择模式
 
@@ -44,6 +44,10 @@ MeguvizRef 编译为 Java 17 字节码，零第三方生产依赖；Kotlin 消�
 |  | `EXACT` | 由 `QuerySpec.exact` 使用，按完整描述符精确匹配 |
 | 参数兼容 `CompatibilityPolicy` | `LEGACY_BIL` | 严格装箱匹配，`null` 仅匹配引用类型，不做原始类型拓宽 |
 |  | `JAVA_INVOCATION` | 允许反射支持的原始类型拓宽，禁止窄化与 `boolean` 混用；不模拟编译器重载决议，也不隐式打包变长参数 |
+
+需要“优先真实方法、排除桥接”时，使用 `Selection.FIRST` 加 `bridge(false)`：三种层级都只返回非桥接方法；若目标域内只有编译器生成的可见性桥接方法，则结果为未找到，调用方可再发起一次不带 `bridge(false)` 的查询。`exactMethod` 使用的是带返回类型的 `UNIQUE`，不是 `Selection.EXACT`。
+
+`candidateBudget` 按实际检查的成员计数，直查与结构枚举口径一致：逐级查找时，不含目标成员的类不占预算；直查回退到结构枚举后从零计数，不重复累加。名称或类型超出可移植描述符长度上限的成员会被跳过，并把结果标为 `PARTIAL`（`candidate_signature_unknown`）。类加载或反射期间发生的线程中断返回 `CANCELLED`。
 
 链接失败、预算耗尽、线程取消或 Provider 覆盖不完整，均不会提升为“完整未找到”结论。`ResolutionResult.requireSingle()` 仅接受 `RESOLVED` 且数量为 1，不会吞掉目标返回值 `null` 或目标方法异常。
 

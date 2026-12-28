@@ -68,6 +68,13 @@ public final class CodeIdentity {
     private static String bounded(String text, String name) {
         Objects.requireNonNull(text, name);
         if (text.isEmpty() || text.length() > 4096) throw new IllegalArgumentException(name + " size");
+        // UTF-8 encodes every unpaired surrogate as '?', so distinct texts would share a fingerprint.
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (!Character.isSurrogate(c)) continue;
+            if (Character.isLowSurrogate(c) || i + 1 == text.length() || !Character.isLowSurrogate(text.charAt(++i)))
+                throw new IllegalArgumentException(name + " surrogate");
+        }
         return text;
     }
     private static void append(StringBuilder builder, String value) {

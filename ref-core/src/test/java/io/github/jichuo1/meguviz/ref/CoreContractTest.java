@@ -2463,13 +2463,126 @@ public final class CoreContractTest {
             }
             eq(1, providerCloses.get());
         });
+        test("candidate-budget-counts-members-once-on-direct-and-structural-paths", () -> {
+            QuerySpec inherited = QuerySpec.builder(EmptyChild.class, MemberKind.METHOD).name("covariant").parameters()
+                    .hierarchy(Hierarchy.SUPERCLASSES).selection(Selection.FIRST).candidateBudget(1).build();
+            QuerySpec enumerated = QuerySpec.builder(EmptyChild.class, MemberKind.METHOD).name("covariant").arguments(CompatibilityPolicy.LEGACY_BIL)
+                    .hierarchy(Hierarchy.SUPERCLASSES).selection(Selection.FIRST).candidateBudget(1).build();
+            QuerySpec inheritedField = QuerySpec.builder(EmptyChild.class, MemberKind.FIELD).name("shadow")
+                    .hierarchy(Hierarchy.SUPERCLASSES).selection(Selection.FIRST).candidateBudget(1).build();
+            for (QuerySpec query : Arrays.asList(inherited, enumerated, inheritedField)) {
+                ReflectionResolver resolver = new ReflectionResolver(16);
+                ReflectionResolver.Outcome outcome = resolver.resolve(query, LOADER, null, null);
+                eq(ResolutionStatus.RESOLVED, outcome.status); eq(1, outcome.coverage.inspected()); eq(1L, resolver.candidateChecks());
+            }
+            ReflectionResolver fallback = new ReflectionResolver(16);
+            ReflectionResolver.Outcome budgeted = fallback.resolve(QuerySpec.builder(Child.class, MemberKind.METHOD).name("covariant").parameters()
+                    .returns(Integer.class).candidateBudget(1).build(), LOADER, null, null);
+            eq(ResolutionStatus.PARTIAL, budgeted.status); eq("candidate_budget", budgeted.reason);
+            eq(1, budgeted.coverage.inspected()); eq(1L, fallback.candidateChecks());
+        });
+        test("first-with-bridge-false-prefers-the-real-method", () -> {
+            for (Hierarchy hierarchy : Hierarchy.values()) {
+                ReflectionResolver.Outcome outcome = new ReflectionResolver(16).resolve(QuerySpec.builder(Child.class, MemberKind.METHOD)
+                        .name("covariant").parameters().hierarchy(hierarchy).selection(Selection.FIRST).bridge(false).build(), LOADER, null, null);
+                eq(ResolutionStatus.RESOLVED, outcome.status);
+                Method method = (Method) outcome.entries.get(0).member;
+                check(!method.isBridge(), "not a bridge"); eq(String.class, method.getReturnType()); eq(Child.class, method.getDeclaringClass());
+            }
+        });
+        test("names-beyond-descriptor-limits-degrade-to-partial", () -> {
+            Path root = Files.createDirectories(missing.getParent().resolve("long-names"));
+            Path source = Files.createDirectories(root.resolve("fixture")).resolve("LongNames.java");
+            Files.writeString(source, "package fixture; public class LongNames { public int " + "f".repeat(1025) + "; public int ok() { return 1; } public int " + "m".repeat(1025) + "() { return 2; } }");
+            eq(0, ToolProvider.getSystemJavaCompiler().run(null, System.out, System.err, "--release", "17", "-d", root.toString(), source.toString()));
+            try (URLClassLoader loader = isolated(root); CodeScope scope = CodeScope.open(loader)) {
+                RawResolution methods = scope.resolveRaw(QuerySpec.builder("fixture.LongNames", MemberKind.METHOD).selection(Selection.ALL).build());
+                eq(ResolutionStatus.PARTIAL, methods.status()); eq("candidate_signature_unknown", methods.receipt().reason());
+                eq(1, methods.members().size()); eq("ok", methods.members().get(0).getName());
+                RawResolution fields = scope.resolveRaw(QuerySpec.builder("fixture.LongNames", MemberKind.FIELD).selection(Selection.ALL).build());
+                eq(ResolutionStatus.PARTIAL, fields.status()); eq(0, fields.members().size());
+            }
+        });
+        test("interrupt-during-class-loading-is-cancelled", () -> {
+            AtomicBoolean interrupt = new AtomicBoolean(true);
+            ClassLoader loader = new ClassLoader(LOADER) {
+                @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                    if (name.equals(Target.class.getName()) && interrupt.getAndSet(false)) Thread.currentThread().interrupt();
+                    return super.loadClass(name, resolve);
+                }
+            };
+            QuerySpec query = QuerySpec.exact(descriptor("zero", "I"));
+            try (CodeScope scope = CodeScope.open(loader)) {
+                ResolutionResult cancelled = scope.resolve(query);
+                check(Thread.interrupted(), "interrupt preserved");
+                eq(ResolutionStatus.CANCELLED, cancelled.status()); eq("interrupted", cancelled.receipt().reason());
+                eq(ResolutionStatus.RESOLVED, scope.resolve(query).status());
+            } finally { Thread.interrupted(); }
+        });
+        test("provider-descriptor-failure-after-discovery-is-partial", () -> {
+            for (Throwable failure : new Throwable[]{new IllegalStateException("descriptor"), new NoClassDefFoundError("descriptor"), null}) {
+                AtomicBoolean discovered = new AtomicBoolean();
+                CandidateProvider provider = new CandidateProvider() {
+                    @Override public ProviderDescriptor descriptor() {
+                        if (!discovered.get()) return new ProviderDescriptor("p", "1", 1, 0, "", Collections.emptyList());
+                        if (failure != null) CoreContractTest.<RuntimeException>sneakyThrow(failure);
+                        return null;
+                    }
+                    @Override public CandidateBatch discover(CandidateRequest request) {
+                        discovered.set(true);
+                        return new CandidateBatch(Collections.singletonList(CoreContractTest.descriptor("zero", "I")), request.codeFingerprint(), "fixture", true);
+                    }
+                    @Override public void close() { }
+                };
+                try (CodeScope scope = CodeScope.open(LOADER)) {
+                    scope.installProviders(ProviderRegistry.create(Collections.singletonList(provider)), IDENTITY);
+                    ResolutionResult result = scope.resolve(providerQuery());
+                    eq(ResolutionStatus.PARTIAL, result.status()); eq("provider_failed", result.receipt().reason());
+                    eq((failure == null ? NullPointerException.class : failure.getClass()).getName(), result.receipt().causeType());
+                    check(result.members().isEmpty(), "no members from a failed provider");
+                }
+            }
+        });
+        test("query-coordinator-finished-flight-is-not-a-dependency", () -> {
+            QueryCoordinator<String, Integer> coordinator = new QueryCoordinator<>(4);
+            Field waitsField = field(QueryCoordinator.class, "waits");
+            Thread waiter = new Thread(() -> {
+                try { coordinator.execute("b", () -> { try { return coordinator.execute("a", () -> 0, 3000); } catch (InterruptedException | TimeoutException e) { throw new AssertionError(e); } }, 3000); }
+                catch (InterruptedException | TimeoutException e) { throw new AssertionError(e); }
+            });
+            waiter.setDaemon(true);
+            // Holding the monitor keeps the waiter's edge registered after flight "a" ends; wait() lets it attach first.
+            synchronized (coordinator) {
+                coordinator.execute("a", () -> {
+                    waiter.start();
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                    try {
+                        for (;;) {
+                            Map<?, ?> waits = (Map<?, ?>) waitsField.get(coordinator);
+                            if (waits != null && waits.containsKey(waiter)) return 1;
+                            check(System.nanoTime() < deadline, "waiter attached");
+                            coordinator.wait(10);
+                        }
+                    } catch (InterruptedException | IllegalAccessException e) { throw new AssertionError(e); }
+                }, 3000);
+                expect(TimeoutException.class, () -> coordinator.execute("b", () -> 0, 50));
+            }
+            waiter.join(3000); check(!waiter.isAlive(), "waiter finished");
+        });
+        test("code-identity-rejects-unpaired-surrogates", () -> {
+            for (String text : Arrays.asList("\ud800", "a\udc00", "\ud800x", "\udc00\ud800")) {
+                expect(IllegalArgumentException.class, () -> CodeIdentity.unverified(text, "rule"));
+                expect(IllegalArgumentException.class, () -> CodeIdentity.unverified("config", text));
+                expect(IllegalArgumentException.class, () -> CodeIdentity.weak(Collections.singletonMap(text, "hint"), "config", "rule"));
+            }
+            eq("\ud83d\ude00", CodeIdentity.unverified("\ud83d\ude00", "rule").loadingConfiguration());
+        });
     }
     private static QuerySpec exactWithBudget(Class<?> owner, MemberDescriptor descriptor, int budget) throws ReflectiveOperationException {
-        QuerySpec.Builder builder = QuerySpec.builder(owner, descriptor.kind()).candidateBudget(budget);
-        Method exact = QuerySpec.Builder.class.getDeclaredMethod("exact", MemberDescriptor.class);
-        exact.setAccessible(true);
-        exact.invoke(builder, descriptor);
-        return builder.build();
+        eq(owner.getName(), descriptor.owner());
+        QuerySpec query = QuerySpec.exact(descriptor);
+        field(QuerySpec.class, "candidateBudget").setInt(query, budget);
+        return query;
     }
     private static void awaitCoordinatorWait(QueryCoordinator<?, ?> coordinator, Thread waiter, Thread target) {
         try {
@@ -2478,7 +2591,8 @@ public final class CoreContractTest {
             while (System.nanoTime() < deadline) {
                 synchronized (coordinator) {
                     Map<?, ?> waits = (Map<?, ?>) waitsField.get(coordinator);
-                    if (waits != null && waits.get(waiter) == target) return;
+                    Object flight = waits == null ? null : waits.get(waiter);
+                    if (flight != null && field(flight.getClass(), "owner").get(flight) == target) return;
                 }
                 Thread.yield();
             }
@@ -2677,6 +2791,7 @@ public final class CoreContractTest {
     }
     public static final class EmptyTarget { }
     public static class Parent { public int shadow; public Object covariant() { return "parent"; } }
+    public static final class EmptyChild extends Parent { }
     public static final class Child extends Parent { public String shadow; @Override public String covariant() { return "child"; } }
     /** Counts entered target calls; ADMITTED marks that the current thread's call reached the target. */
     public static final class Counting {

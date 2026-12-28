@@ -33,9 +33,8 @@ public final class CodeScope implements AutoCloseable {
         private final boolean rawCache;
         private Options(AccessPolicy accessPolicy, int capacity, long singleFlightTimeoutMillis, boolean negativeCache, boolean rawCache) {
             this.accessPolicy = Objects.requireNonNull(accessPolicy, "accessPolicy");
-            if (capacity < 1 || capacity > 1000000) throw new IllegalArgumentException("capacity");
+            this.capacity = requireCapacity(capacity);
             if (singleFlightTimeoutMillis < 1L || singleFlightTimeoutMillis > 600000L) throw new IllegalArgumentException("singleFlightTimeoutMillis");
-            this.capacity = capacity;
             this.singleFlightTimeoutMillis = singleFlightTimeoutMillis;
             this.negativeCache = negativeCache;
             this.rawCache = rawCache;
@@ -146,11 +145,15 @@ public final class CodeScope implements AutoCloseable {
     private String codeFingerprint;
     private volatile String closeFailureType;
     private CodeScope(ClassLoader loader, AccessPolicy accessPolicy, int capacity, int singleFlightTimeoutMillis, boolean negativeCache, boolean rawCache) {
-        if (capacity < 1 || capacity > 1000000) throw new IllegalArgumentException("capacity");
-        this.loader = loader; this.accessPolicy = Objects.requireNonNull(accessPolicy); this.capacity = capacity;
+        this.capacity = requireCapacity(capacity);
+        this.loader = loader; this.accessPolicy = Objects.requireNonNull(accessPolicy);
         this.singleFlightTimeoutMillis = singleFlightTimeoutMillis;
         this.negativeCache = negativeCache; this.rawCache = rawCache;
         bindings = new Bindings(identity, 0, nextSlot, capacity);
+    }
+    private static int requireCapacity(int capacity) {
+        if (capacity < 1 || capacity > 1000000) throw new IllegalArgumentException("capacity");
+        return capacity;
     }
     private static String newIdentity() { return new UUID(IDENTITY_PREFIX, IDENTITY_SEQUENCE.incrementAndGet()).toString(); }
     public static CodeScope open(ClassLoader loader) { return new CodeScope(loader, AccessPolicy.PRESERVE_JAVA_ACCESS, 4096, 2000, false, false); }
@@ -365,20 +368,12 @@ public final class CodeScope implements AutoCloseable {
                 if (memberSlots == null) memberSlots = new HashMap<>();
                 if (entryCount == 1) {
                     ReflectionResolver.Entry entry = outcome.entries.get(0);
-                    Slot slot = memberSlots.get(entry.member);
-                    if (slot == null) { slot = new Slot(nextSlot++, entry.member, entry.descriptor); memberSlots.put(entry.member, slot); table.append(slot); }
-                    // Tokens share the slot's (equal) descriptor instance so plan calls usually pass the identity check.
-                    members = Collections.singletonList(new ResolvedMember(identity, codeEpoch, slot.number, slot.descriptor));
+                    members = Collections.singletonList(token(entry));
                     descriptors = Collections.singletonList(entry.descriptor);
                 } else {
                     members = new ArrayList<>(entryCount);
                     descriptors = new ArrayList<>(entryCount);
-                    for (ReflectionResolver.Entry entry : outcome.entries) {
-                        Slot slot = memberSlots.get(entry.member);
-                        if (slot == null) { slot = new Slot(nextSlot++, entry.member, entry.descriptor); memberSlots.put(entry.member, slot); table.append(slot); }
-                        // Tokens share the slot's (equal) descriptor instance so plan calls usually pass the identity check.
-                        members.add(new ResolvedMember(identity, codeEpoch, slot.number, slot.descriptor)); descriptors.add(entry.descriptor);
-                    }
+                    for (ReflectionResolver.Entry entry : outcome.entries) { members.add(token(entry)); descriptors.add(entry.descriptor); }
                 }
             }
             ResolutionReceipt receipt = new ResolutionReceipt(query.summary(), query.selection(), outcome.status, outcome.coverage, descriptors, outcome.reason, outcome.cause);
@@ -391,6 +386,15 @@ public final class CodeScope implements AutoCloseable {
             }
             return result;
         }
+    }
+    /**
+     * Caller holds the lock and has checked the binding capacity. Tokens share the slot's (equal) descriptor instance so
+     * plan calls usually pass the identity check.
+     */
+    private ResolvedMember token(ReflectionResolver.Entry entry) {
+        Slot slot = memberSlots.get(entry.member);
+        if (slot == null) { slot = new Slot(nextSlot++, entry.member, entry.descriptor); memberSlots.put(entry.member, slot); bindings.append(slot); }
+        return new ResolvedMember(identity, codeEpoch, slot.number, slot.descriptor);
     }
     private boolean isCacheable(ResolutionStatus status, Coverage coverage, String reason) {
         if (coverage.complete() && (status == ResolutionStatus.RESOLVED || status == ResolutionStatus.ALL_MATCHES)) return true;
@@ -506,113 +510,100 @@ public final class CodeScope implements AutoCloseable {
         int word = admit();
         try { return ((Method) member).invoke(receiver, arguments); } finally { release(word); }
     }
-    public Object getField(ResolvedMember token, Object receiver) throws IllegalAccessException {
+    private Field field(ResolvedMember token) {
         Member member = bindings.find(token).member;
         if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        return (Field) member;
+    }
+    public Object getField(ResolvedMember token, Object receiver) throws IllegalAccessException {
+        Field field = field(token);
         int word = admit();
-        try { return ((Field) member).get(receiver); } finally { release(word); }
+        try { return field.get(receiver); } finally { release(word); }
     }
     public void setField(ResolvedMember token, Object receiver, Object value) throws IllegalAccessException {
-        Member member = bindings.find(token).member;
-        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        Field field = field(token);
         int word = admit();
-        try { ((Field) member).set(receiver, value); } finally { release(word); }
+        try { field.set(receiver, value); } finally { release(word); }
     }
     public boolean getBooleanField(ResolvedMember token, Object receiver) throws IllegalAccessException {
-        Member member = bindings.find(token).member;
-        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        Field field = field(token);
         int word = admit();
-        try { return ((Field) member).getBoolean(receiver); } finally { release(word); }
+        try { return field.getBoolean(receiver); } finally { release(word); }
     }
     public void setBooleanField(ResolvedMember token, Object receiver, boolean value) throws IllegalAccessException {
-        Member member = bindings.find(token).member;
-        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        Field field = field(token);
         int word = admit();
-        try { ((Field) member).setBoolean(receiver, value); } finally { release(word); }
+        try { field.setBoolean(receiver, value); } finally { release(word); }
     }
     public byte getByteField(ResolvedMember token, Object receiver) throws IllegalAccessException {
-        Member member = bindings.find(token).member;
-        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        Field field = field(token);
         int word = admit();
-        try { return ((Field) member).getByte(receiver); } finally { release(word); }
+        try { return field.getByte(receiver); } finally { release(word); }
     }
     public void setByteField(ResolvedMember token, Object receiver, byte value) throws IllegalAccessException {
-        Member member = bindings.find(token).member;
-        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        Field field = field(token);
         int word = admit();
-        try { ((Field) member).setByte(receiver, value); } finally { release(word); }
+        try { field.setByte(receiver, value); } finally { release(word); }
     }
     public char getCharField(ResolvedMember token, Object receiver) throws IllegalAccessException {
-        Member member = bindings.find(token).member;
-        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        Field field = field(token);
         int word = admit();
-        try { return ((Field) member).getChar(receiver); } finally { release(word); }
+        try { return field.getChar(receiver); } finally { release(word); }
     }
     public void setCharField(ResolvedMember token, Object receiver, char value) throws IllegalAccessException {
-        Member member = bindings.find(token).member;
-        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        Field field = field(token);
         int word = admit();
-        try { ((Field) member).setChar(receiver, value); } finally { release(word); }
+        try { field.setChar(receiver, value); } finally { release(word); }
     }
     public short getShortField(ResolvedMember token, Object receiver) throws IllegalAccessException {
-        Member member = bindings.find(token).member;
-        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        Field field = field(token);
         int word = admit();
-        try { return ((Field) member).getShort(receiver); } finally { release(word); }
+        try { return field.getShort(receiver); } finally { release(word); }
     }
     public void setShortField(ResolvedMember token, Object receiver, short value) throws IllegalAccessException {
-        Member member = bindings.find(token).member;
-        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        Field field = field(token);
         int word = admit();
-        try { ((Field) member).setShort(receiver, value); } finally { release(word); }
+        try { field.setShort(receiver, value); } finally { release(word); }
     }
     public int getIntField(ResolvedMember token, Object receiver) throws IllegalAccessException {
-        Member member = bindings.find(token).member;
-        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        Field field = field(token);
         int word = admit();
-        try { return ((Field) member).getInt(receiver); } finally { release(word); }
+        try { return field.getInt(receiver); } finally { release(word); }
     }
     public void setIntField(ResolvedMember token, Object receiver, int value) throws IllegalAccessException {
-        Member member = bindings.find(token).member;
-        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        Field field = field(token);
         int word = admit();
-        try { ((Field) member).setInt(receiver, value); } finally { release(word); }
+        try { field.setInt(receiver, value); } finally { release(word); }
     }
     public long getLongField(ResolvedMember token, Object receiver) throws IllegalAccessException {
-        Member member = bindings.find(token).member;
-        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        Field field = field(token);
         int word = admit();
-        try { return ((Field) member).getLong(receiver); } finally { release(word); }
+        try { return field.getLong(receiver); } finally { release(word); }
     }
     public void setLongField(ResolvedMember token, Object receiver, long value) throws IllegalAccessException {
-        Member member = bindings.find(token).member;
-        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        Field field = field(token);
         int word = admit();
-        try { ((Field) member).setLong(receiver, value); } finally { release(word); }
+        try { field.setLong(receiver, value); } finally { release(word); }
     }
     public float getFloatField(ResolvedMember token, Object receiver) throws IllegalAccessException {
-        Member member = bindings.find(token).member;
-        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        Field field = field(token);
         int word = admit();
-        try { return ((Field) member).getFloat(receiver); } finally { release(word); }
+        try { return field.getFloat(receiver); } finally { release(word); }
     }
     public void setFloatField(ResolvedMember token, Object receiver, float value) throws IllegalAccessException {
-        Member member = bindings.find(token).member;
-        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        Field field = field(token);
         int word = admit();
-        try { ((Field) member).setFloat(receiver, value); } finally { release(word); }
+        try { field.setFloat(receiver, value); } finally { release(word); }
     }
     public double getDoubleField(ResolvedMember token, Object receiver) throws IllegalAccessException {
-        Member member = bindings.find(token).member;
-        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        Field field = field(token);
         int word = admit();
-        try { return ((Field) member).getDouble(receiver); } finally { release(word); }
+        try { return field.getDouble(receiver); } finally { release(word); }
     }
     public void setDoubleField(ResolvedMember token, Object receiver, double value) throws IllegalAccessException {
-        Member member = bindings.find(token).member;
-        if (!(member instanceof Field)) throw new IllegalArgumentException("wrong member kind");
+        Field field = field(token);
         int word = admit();
-        try { ((Field) member).setDouble(receiver, value); } finally { release(word); }
+        try { field.setDouble(receiver, value); } finally { release(word); }
     }
     public Object construct(ResolvedMember token, Object[] arguments) throws IllegalAccessException, InvocationTargetException, InstantiationException {
         Member member = bindings.find(token).member;

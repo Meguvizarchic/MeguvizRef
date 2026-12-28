@@ -16,7 +16,7 @@ import java.util.function.Function;
 /** Bounded synchronous single-flight. User work runs outside this monitor; waiters never cancel owners. */
 public final class QueryCoordinator<K, V> {
     private final Map<K, Flight<V>> flights = new HashMap<>();
-    private Map<Thread, Thread> waits;
+    private Map<Thread, Flight<V>> waits;
     private final int capacity;
     private boolean closed;
     public QueryCoordinator(int capacity) { if (capacity < 1) throw new IllegalArgumentException("capacity"); this.capacity = capacity; }
@@ -36,19 +36,19 @@ public final class QueryCoordinator<K, V> {
             } else {
                 Thread dependency = flight.owner;
                 if (dependency == current) throw new IllegalStateException("recursive or cyclic query");
-                Thread next = waits == null ? null : waits.get(dependency);
+                Thread next = blocker(dependency);
                 if (next != null) {
                     Set<Thread> seen = new HashSet<>();
                     seen.add(dependency);
                     while (next != null && seen.add(next)) {
                         if (next == current) throw new IllegalStateException("recursive or cyclic query");
-                        next = waits.get(next);
+                        next = blocker(next);
                     }
                 }
                 // The first waiter creates the future; a flight nobody waits for never allocates one.
                 if (flight.future == null) flight.future = new CompletableFuture<>();
                 if (waits == null) waits = new HashMap<>();
-                waits.put(current, flight.owner);
+                waits.put(current, flight);
                 future = flight.future;
             }
         }
@@ -78,9 +78,15 @@ public final class QueryCoordinator<K, V> {
      */
     private CompletableFuture<V> finish(K key, Flight<V> flight) {
         synchronized (this) {
+            flight.done = true;
             if (flights.get(key) == flight) flights.remove(key);
             return flight.future;
         }
+    }
+    /** Caller holds the monitor. A waiter of a finished flight is about to run again, so it no longer depends on the owner. */
+    private Thread blocker(Thread waiter) {
+        Flight<V> flight = waits == null ? null : waits.get(waiter);
+        return flight == null || flight.done ? null : flight.owner;
     }
     public synchronized void close() {
         closed = true;
@@ -91,6 +97,8 @@ public final class QueryCoordinator<K, V> {
         final Thread owner;
         /** Guarded by the coordinator monitor; created by the first waiter. */
         CompletableFuture<V> future;
+        /** Guarded by the coordinator monitor; set when the owner's work has ended. */
+        boolean done;
         Flight(Thread owner) { this.owner = owner; }
     }
 }
