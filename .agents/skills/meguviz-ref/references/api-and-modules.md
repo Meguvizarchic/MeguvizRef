@@ -12,7 +12,7 @@
 | `meguviz-ref-diagnostics` | 强代码身份、收据 JSON、文件存储与复验 | Java 17 字节码，依赖 `ref-core` | 无 |
 | `meguviz-ref-android` | `AndroidEnvironment`（APK 路径与 ABI 快照） | Android `minSdk 27`、`compileSdk 37+`、Java 17 | 无 |
 
-> 备用 Maven 仓库：`https://raw.githubusercontent.com/jichuo1/MeguvizRef/maven/`；JitPack 坐标组为 `com.github.jichuo1.MeguvizRef`，请勿在同一工程混用不同来源的坐标。
+> 备用 Maven 仓库：`https://raw.githubusercontent.com/Meguvizarchic/MeguvizRef/maven/`；JitPack 坐标组为 `com.github.jichuo1.MeguvizRef`，请勿在同一工程混用不同来源的坐标。
 
 ## 2. 核心类型与方法签名
 

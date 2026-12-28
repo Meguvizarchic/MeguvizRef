@@ -4,7 +4,7 @@
 
 - JDK 17；Gradle Wrapper 固定构建工具版本。
 - JVM 模式不要求 Android SDK。
-- Android 模式使用 SDK `platforms;android-37.0` 与 `build-tools;37.0.0`。CI 还固定了 SDK 命令行工具版本。
+- Android 模式使用 SDK `platforms;android-37.2` 与 `build-tools;37.0.0`。CI 还固定了 SDK 命令行工具版本。
 
 ## 常用命令
 
@@ -32,7 +32,7 @@ python3 tools/mutation_check.py
 
 > **适用范围与验证说明**：JMH 基准与 jcstress 并发测试结果仅代表宿主 JDK 17 运行环境，不直接等同于 Android ART 或真机表现。
 
-Windows 下请用 `gradlew.bat` 替换 `bash gradlew`；PowerShell 中含点号的 `-P` 参数需整体加引号，例如 `'-Pmeguviz.profile=android'`。
+Windows 下请用 `gradlew.bat` 替换 `bash gradlew`、用 `python` 替换 `python3`；PowerShell 中含点号的 `-P` 参数需整体加引号，例如 `'-Pmeguviz.profile=android'`。`verifyAndroid` 与 `packageRelease` 强制要求 `-Pmeguviz.profile=android`，`centralBundle` 强制要求 `-Pmeguviz.central=true`。
 
 `build/local-maven/` 保存本次构建的本地 Maven 仓库；`build/release/` 保存打包输出。合同测试结果位于各模块的 `build/test-results/`。独立夹具说明见 [test-fixtures](../test-fixtures/README.md)。
 

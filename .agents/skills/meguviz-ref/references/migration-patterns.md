@@ -87,14 +87,14 @@ if (raw.status() == ResolutionStatus.ALL_MATCHES && raw.receipt().coverage().com
 
 ```java
 CodeIdentity currentId = CodeIdentities.hashFiles(apkFiles, loadingConfig, QuerySpec.RULE_VERSION);
-try (ReceiptStore store = new FileReceiptStore(cacheDir, 256);
-     CodeScope scope = CodeScope.open(appLoader, AccessPolicy.PRESERVE_JAVA_ACCESS)) {
+ReceiptStore store = new FileReceiptStore(cacheDir, 256);
+try (CodeScope scope = CodeScope.open(appLoader, AccessPolicy.PRESERVE_JAVA_ACCESS)) {
     PersistentResolutions.LoadResult loaded = PersistentResolutions.restore(
             store, "feature.parse", currentId, AccessPolicy.PRESERVE_JAVA_ACCESS, appLoader, scope);
     if (loaded.status() == PersistentResolutions.Status.REBOUND) {
         MethodPlan plan = scope.bindMethod(loaded.resolution().get().requireSingle());
     } else {
-        // STALE_IDENTITY / MISS / UNAVAILABLE 等均安全回退为重新结构化解析
+        // STALE_IDENTITY / MISS / UNAVAILABLE / CANCELLED 等均安全回退为重新结构化解析
     }
 }
 ```

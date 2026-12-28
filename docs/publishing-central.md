@@ -24,7 +24,8 @@
 .\gradlew.bat '-Pmeguviz.profile=android' '-Pmeguviz.central=true' '-Psigning.gnupg.executable=<gpg 可执行文件路径>' '-Psigning.gnupg.keyName=<KEY_ID>' centralBundle
 ```
 
-- 需要启用 `android` profile，才会包含 `meguviz-ref-android`。
+- `centralBundle` 本身不直接运行验证任务，打包前请先执行 `verifyHost` 与 `-Pmeguviz.profile=android verifyAndroid`。
+- 构建强制要求 `-Pmeguviz.central=true`；需同时启用 `android` profile，才会包含 `meguviz-ref-android`。
 - 签名时会弹出 Pinentry 窗口，输入 GPG 口令。
 - 产物为 `build/central/meguviz-ref-<版本>-central.zip`，内含三个模块的全部文件、签名和校验文件。
 

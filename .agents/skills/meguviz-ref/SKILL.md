@@ -93,7 +93,7 @@ try (CodeScope scope = CodeScope.open(targetLoader, AccessPolicy.PRESERVE_JAVA_A
 2. **本库源码自检命令**（在仓库根目录执行，Windows 用 `gradlew.bat` 替换 `./gradlew`）：
    - JVM 合同、独立 Java/Kotlin 消费者与旧编译客户端 ABI 检查：
      `./gradlew verifyHost --build-cache --no-daemon`
-   - 含 Android 库 lint 与 R8 消费应用构建（需 Android SDK `37.0`）：
+   - 含 Android 库 lint 与 R8 消费应用构建（需 Android SDK `37.2`）：
      `./gradlew -Pmeguviz.profile=android verifyHost verifyAndroid --build-cache --no-daemon`
 3. **失败与回退核对**：
    - 检查 `scope.closeFailureType()`（仅用于记录排空后 Provider 清理异常，不代表阻塞清理已完成）。

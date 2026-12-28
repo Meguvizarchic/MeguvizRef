@@ -38,7 +38,7 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        maven("https://raw.githubusercontent.com/jichuo1/MeguvizRef/maven/") {
+        maven("https://raw.githubusercontent.com/Meguvizarchic/MeguvizRef/maven/") {
             content { includeGroup("io.github.jichuo1.meguviz") }
         }
     }
@@ -51,7 +51,7 @@ Maven 消费者配置：
 <repositories>
   <repository>
     <id>meguviz</id>
-    <url>https://raw.githubusercontent.com/jichuo1/MeguvizRef/maven/</url>
+    <url>https://raw.githubusercontent.com/Meguvizarchic/MeguvizRef/maven/</url>
   </repository>
 </repositories>
 <dependencies>

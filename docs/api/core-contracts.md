@@ -4,8 +4,8 @@ MeguvizRef 编译为 Java 17 字节码，零第三方生产依赖；Kotlin 消�
 
 ## 1. 描述符与查询构造
 
-- `TypeDescriptor.of` 会校验 JVM 类型语法、`void` 合法位置、最多 255 维数组以及长度预算，且解析类型时不主动初始化类。
-- `MemberDescriptor` 保存真实声明类 `owner`、成员种类、名称、完整参数列表及返回/字段类型。
+- `TypeDescriptor.of` 会校验 JVM 类型语法、`void` 合法位置、最多 255 维数组、禁止 `'\0'` 与孤立 UTF-16 代理项（允许合法代理对）以及长度预算，且解析类型时不主动初始化类。
+- `MemberDescriptor` 保存真实声明类 `owner`、成员种类、名称、完整参数列表及返回/字段类型，名称与 `owner` 同样拒绝 `'\0'` 与孤立代理项。
 - `QuerySpec.exact(MemberDescriptor)` 是可跨进程持久化的精确描述查询；`QuerySpec.builder(Class, MemberKind)` 及各类接受 `Class` 或实参的快捷入口仅用于当前运行时，缓存按 `Class` 对象引用隔离，不会把不同加载器下的同名类合并。实参入口仅记录参数运行时 `Class`（或 `null`），不保留接收者或参数对象值。
 - `QuerySpec.method(owner, name, parameters...)`、`QuerySpec.field(owner, name)` 和 `QuerySpec.constructor(owner, parameters...)`（1.2.0 新增）分别等价于对应 `builder` 加上 `name` / `parameters` 后调用 `build()`：默认采用 `Selection.UNIQUE` 与 `Hierarchy.DECLARED`，按参数 `Class` 身份精确匹配，不附加 `bridge` / `synthetic` 等额外过滤。
 
@@ -24,7 +24,7 @@ MeguvizRef 编译为 Java 17 字节码，零第三方生产依赖；Kotlin 消�
 精确描述符优先走公开精确反射入口。目标类经作用域加载器加载后，参数及返回/字段类型优先使用该声明类的定义加载器解析，保证类型身份与声明处一致，避免子加载器遮蔽同名类型。
 
 - 若读取定义加载器或使用它解析类型被安全管理器拒绝，则自动回退到作用域加载器路径，并继续用反射得到的实际 `Class` 身份校验；权限受限且存在同名遮蔽时仍可能保守失败。
-- 协变返回或 bridge 方法导致返回类型表面不一致时，在预算内回退到声明域验证完整签名。
+- 协变返回或 bridge 方法导致返回类型表面不一致，或字节码/DEX 声明同名异型字段时，均在中断与预算限制内回退到声明域验证完整签名。
 - 所有类加载均采用 `Class.forName(name, false, loader)`，查询不会主动触发静态初始化。
 - 同一作用域（同一 epoch）从第二次查找起，owner 与类型的成功加载结果按“发起加载器引用 + 名字”缓存（1.2.0 起）：命中效果与对同一加载器重复调用 `Class.forName` 一致，不同加载器互不串用；加载失败不缓存，条目数不超过作用域容量，随 `advanceCodeEpoch` 与 `close` 清空。缓存命中后不再重复触发 `Class.forName` 内部的安全管理器检查（同一加载器与名称的权限仅首次检查），`getClassLoader()` 检查及回退逻辑不变。
 - 不区分“成员不存在”与“被系统隐藏”，统一返回 `UNAVAILABLE`（`not_found_or_filtered`），不把未覆盖的隐藏域当成成员一定不存在。
@@ -57,7 +57,7 @@ MeguvizRef 编译为 Java 17 字节码，零第三方生产依赖；Kotlin 消�
 ## 4. 调用计划、访问策略与无锁计数
 
 - **访问策略**：作用域 `AccessPolicy` 在打开时固定，默认为 `PRESERVE_JAVA_ACCESS`；`CodeScope.open(loader, policy)`（1.2.0 起）使用默认容量 4096。选择 `TRY_SUPPRESS_JAVA_CHECKS` 时仅调用公开的 `setAccessible(true)`，被拒时抛出保留原始 cause 的 `IllegalAccessException`，不承诺绕过 Java 模块封装或 Android hidden API。
-- **调用计划分离**：`MethodPlan`、`FieldPlan` 与 `ConstructorPlan` 各自独立且不持有接收者实例，调用时完整保留反射参数转换、虚方法分派、类初始化语义及 `InvocationTargetException`；进入目标方法后不会切换候选或重试。`MethodPlan.call(receiver, args...)` 与 `ConstructorPlan.create(args...)`（1.2.0 起）为可变参数快捷写法，数组约定与 `Method.invoke` 完全一致。`bindMethod/bindField/bindConstructor(QuerySpec)` 等价于对 `resolve(query).requireSingle()` 绑定，非唯一结果抛出 `ResolutionException`。
+- **调用计划分离**：`MethodPlan`、`FieldPlan` 与 `ConstructorPlan` 各自独立且不持有接收者实例，调用时完整保留反射参数转换、虚方法分派、类初始化语义及 `InvocationTargetException`；进入目标方法后不会切换候选或重试。`MethodPlan.call(receiver, args...)` 与 `ConstructorPlan.create(args...)`（1.2.0 起）为可变参数快捷写法，数组约定与 `Method.invoke` 完全一致（Kotlin 调用 `call(receiver, null)` 会按单元素 `Object[]{null}` 传递，传数组需使用 `*args` 展开）。`bindMethod/bindField/bindConstructor(QuerySpec)`（1.2.0 起）等价于对 `resolve(query).requireSingle()` 绑定，非唯一结果抛出 `ResolutionException`。
 - **无锁并发计数与分段**：调用计划执行不进入作用域锁：先对照最新的绑定快照校验令牌的 `identity`、`epoch`、槽位索引与描述符，再原子增加在途计数。平时只更新单个原子计数字；当计划调用检测到 CAS 连续竞争后，作用域会在锁内一次性创建按线程 ID 分配、相隔 128 字节填充的计数单元数组（1.2.0 起），之后调用直接计入本线程所属单元，解析请求仍计入基础计数字。`advanceCodeEpoch` 前取得旧快照的调用仍可正常完成，之后开始的调用抛出 `StalePlanException`。`diagnostics().get("inFlight")` 返回计数字与各单元之和，无并发出入时为精确值。`identity()` 为进程内唯一 UUID 格式字符串，并非不可预测的安全凭证。
 - **导出原始成员**：`exportRaw(token)` 导出原始 `Member` 后由调用方自行管理生命周期，关闭作用域不会撤销已导出的引用，且可能延长类加载器存活时间。`resolveRaw(query)`（1.2.0 起）是批量导出入口：执行相同的查找与状态判定，但不创建 binding、不写入查询缓存（不会触发 `binding_capacity`），并在返回前按访问策略逐一调用 `prepareAccess`，`TRY_SUPPRESS_JAVA_CHECKS` 下首个被拒成员会抛出 `IllegalAccessException`；它与 `resolve` 使用独立的单飞去重键并计入在途排空。
 
@@ -67,7 +67,7 @@ MeguvizRef 编译为 Java 17 字节码，零第三方生产依赖；Kotlin 消�
 
 - `close()` 按 `OPEN → RETIRING → CLOSED` 推进：先在锁内原子置位关闭标志（若有分段单元，则先置位基础字再依次置位每个单元），确保在任一调用被拒绝之后才开始的调用必定也被拒绝；同时清空缓存、槽位和加载器引用。
 - 在关闭标志置位前已进入的解析与计划调用会正常完成并参与排空，之后的新调用直接被拒绝，被拒绝方不参与计数也不执行 Provider 清理。
-- `close()` 不阻塞等待正在执行的目标方法；若没有任何在途工作，由 `close()` 调用线程同步关闭已安装的 `ProviderRegistry`（失败原样抛出）。若存在在途工作（包括分段单元上的工作），则通过排空交接计数把 Provider 关闭交给最后一个结束的在途释放者：排空期间非 `Error` 失败记入 `closeFailureType()`（不掩盖目标异常，并继续关闭其余 Provider），`Error` 正常传播。清理过程会保留已观察到的线程中断标志。重复调用 `close()` 幂等。
+- `close()` 不阻塞等待正在执行的目标方法；若没有任何在途工作，由 `close()` 调用线程同步关闭已安装的 `ProviderRegistry`（失败原样抛出）。若存在在途工作（包括分段单元上的工作），则通过排空交接计数把 Provider 关闭交给最后一个结束的在途释放者：排空期间非 `Error` 失败记入 `closeFailureType()`（不掩盖目标异常）；关闭 `ProviderRegistry` 时即便遇到 `Error` 也会继续按逆序关闭其余 Provider，并将 `Error` 作为主异常传播、以 `addSuppressed` 保留其他关闭失败。清理过程会保留已观察到的线程中断标志。重复调用 `close()` 幂等。
 - 需知：`CLOSED` 状态和空 `closeFailureType()` 本身不能证明锁外 Provider 清理已经结束；需要确认清理完毕的调用方应自行协调在途工作并等待实际执行清理的一方返回。
 
 ### 代次推进与一致性检查
@@ -78,7 +78,7 @@ MeguvizRef 编译为 Java 17 字节码，零第三方生产依赖；Kotlin 消�
 ### 单飞去重与 `interruptionOrigin()` 判定
 
 - 单线程调用不开启任何后台线程。单飞去重（single-flight）对同一未命中键共享解析，等待超时为 `2000 ms`，并发在途查询上限为 `min(capacity, 256)`。同线程重入与跨线程等待环直接返回不完整结果；单个等待者中断不取消执行者。Provider 发现与覆盖复核结束后若观察到线程中断标志，即使结果为空也会返回 `CANCELLED`，不将其升格为完整未找到。
-- `result.receipt().interruptionOrigin()`（1.2.0 起）：仅当本次 `CodeScope.resolve` 作为其他线程单飞请求的等待者，且在 `Future.get` 期间因中断未取得结果时返回 `SINGLE_FLIGHT_WAITER`；其余结果（包括执行者中断、进入前已中断、反序列化或手工构造回执）一律返回 `UNKNOWN`。它仅说明本次调用未亲自执行该查询的执行者工作，不保证共享工作成功或调用方此前无副作用。
+- `result.receipt().interruptionOrigin()`（1.2.0 起）：仅当本次 `CodeScope.resolve` 或 `CodeScope.resolveRaw` 作为其他线程单飞请求的等待者，且在 `Future.get` 期间因中断未取得结果时返回 `SINGLE_FLIGHT_WAITER`；其余结果（包括执行者中断、进入前已中断、反序列化或手工构造回执）一律返回 `UNKNOWN`。它仅说明本次调用未亲自执行该查询的执行者工作，不保证共享工作成功或调用方此前无副作用。
 - 桥接方仍须独立检查作用域和会话状态，遇到 `UNKNOWN` 时保守处理。1.0.0 版本不包含此方法，不能根据 `reason` 字符串或异常类名反推来源；跨版本场景应要求至少 1.2.0 或显式探测能力。
 
 ### Android R8 压缩保留示例

@@ -47,6 +47,8 @@ bash gradlew -Pmeguviz.jcstress=true :stress-jvm:jcstress "-Pjcstress.args=-m qu
 | `AdmissionStress.CloseWhileCallingBase` / `CloseWhileCallingCells` | 两个调用者与 close 竞争，分别在单字和已分段的作用域上 | Provider 未关闭或关闭多次、在目标执行时关闭、由被拒绝的调用者关闭、关闭后仍有目标进入、拒绝消息不同 |
 | `AdmissionStress.ConcurrentClosers` | 两个 close 与一个调用者竞争 | 同上 |
 | `AdmissionStress.NoAdmissionAfterRejection` | 调用者 1 被拒绝后发布标志，调用者 2 先读标志再调用 | 读到拒绝标志之后仍被接受 |
+| `AdmissionStress.ResolveAndCallWhileClosingCells` | 已分段作用域上解析（基础字）、计划调用（单元）与 close 三方竞争 | Provider 关闭次数/时机错误、关闭后仍有进入或拒绝消息异常 |
+| `AdmissionStress.InflateWhileCallingAndClosing` | 基础字触发分段膨胀的同时与计划调用、close 竞争 | 同上 |
 | `MemoStress.HitVersusClose` / `HitVersusEpoch` | 最近项视图命中与 close、`advanceCodeEpoch` 竞争 | close 返回后仍得到缓存结果；epoch 推进返回后仍得到旧 epoch 令牌 |
 | `MemoStress.MemoStaysLruTail` | 容量 2 时一个线程命中、另一个线程写入并淘汰 | 视图非空却不是 LRU 尾部 |
 
@@ -195,7 +197,7 @@ MeguvizHook 桥接计划用一个作用域解析同一 owner 上的多个描述�
 
 ## MethodHandle / LambdaMetafactory 调研（未采用）
 
-- JDK 18 起核心反射本身改用 method handle 实现（[JEP 416](https://openjdk.org/jeps/416)）。JDK 17 的 `Method.invoke` 前若干次走本地实现，之后生成字节码访问器。上表中直接 `Method.invoke` 约 3.8 ns，计划调用剩余开销主要来自在途计数与状态校验，不在反射调用本身。
+- JDK 18 起核心反射本身改用 method handle 实现（[JEP 416](https://openjdk.org/jeps/416)）。JDK 17 的 `Method.invoke` 前若干次走本地实现，之后生成字节码访问器。下表中直接 `Method.invoke` 约 3.8 ns，计划调用剩余开销主要来自在途计数与状态校验，不在反射调用本身。
 - 语义不同。`MethodHandle.invokeWithArguments` 原样抛出目标异常，不包装为 `InvocationTargetException`；类型不符时抛 `ClassCastException` 或 `WrongMethodTypeException`，而不是 `IllegalArgumentException`（[Android MethodHandle 文档](https://developer.android.com/reference/java/lang/invoke/MethodHandle)）。访问检查发生在查找时而不是每次调用，调用者敏感方法看到的调用者也不同。
 - Android 上 `MethodHandle.invoke`/`invokeExact` 需要 minSdk 26；lambda 由 D8/R8 在构建期脱糖（[Java 8 支持说明](https://developer.android.com/studio/write/java8-support)），运行时不能依赖 `LambdaMetafactory`。
 
@@ -248,7 +250,7 @@ MeguvizHook 桥接计划用一个作用域解析同一 owner 上的多个描述�
 
 ### 第 2 轮测量
 
-环境同上。优化前为 main `8340a3c`（第 1 轮合入后）的 ref-core，优化后为本分支 HEAD；两者使用同一套基准类，只替换 ref-core 构件，按 base、head、head、base 交替运行两轮（每侧每轮一个 fork，`-wi 3 -i 5 -w 1s -r 1s -prof gc`），表中为两轮全部测量迭代的中位数。运行期间主机负载约 1.6–2.5（8 vCPU）。
+环境同上。优化前为 main `8340a3c`（第 1 轮合入后）的 ref-core，优化后为第 2 轮合入提交 `6f3d5a7`；两者使用同一套基准类，只替换 ref-core 构件，按 base、head、head、base 交替运行两轮（每侧每轮一个 fork，`-wi 3 -i 5 -w 1s -r 1s -prof gc`），表中为两轮全部测量迭代的中位数。运行期间主机负载约 1.6–2.5（8 vCPU）。
 
 | 基准 | 线程 | 优化前 ns/op | 优化后 ns/op | 优化前 B/op | 优化后 B/op |
 |---|---|---|---|---|---|
@@ -273,6 +275,7 @@ MeguvizHook 桥接计划用一个作用域解析同一 owner 上的多个描述�
 
 - 多线程共享一个作用域的计划调用从随线程数线性上升变为基本持平：8 线程 725 → 28.9 ns/op（8 vCPU 为 4 核 × 2 SMT），与"每线程一个作用域"的参照相当。单线程调用和作用域开关没有变化。
 - 同一作用域解析 20 个目标时，结构查询快约 10%，完整精确描述符快约 30%（类型缓存省去重复的 `Class.forName`）。每个目标一个作用域时成员表无法复用，主要成本仍是每次的 `getDeclaredMethods()` 复制，这正是桥接应在同一次安装中共用一个作用域的原因。
+- 后续收束优化中，`CodeScope` 的 `cache` 与 `memberSlots` 改为按需懒分配（不增加实例字段），主机 JDK 17 JMH 下 `ResolveBenchmark.scopeOpenClose` 单次分配进一步由 376 B/op 降至 272 B/op，纯 `resolveRaw` 会话亦不再预分配这两个 Map。
 
 ## 后续方向
 
