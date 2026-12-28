@@ -8,10 +8,15 @@
 
 package example.meguviz;
 
+import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.Instrumentation;
+import android.app.UiAutomation;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Debug;
+import android.os.ParcelFileDescriptor;
+import android.view.WindowManager;
 import com.highcapable.kavaref.KavaRef;
 import com.highcapable.kavaref.condition.MethodCondition;
 import com.highcapable.kavaref.resolver.MethodResolver;
@@ -44,13 +49,18 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** On-device measurements only. No timing values are manufactured on the host. */
 public final class BenchmarkInstrumentation extends Instrumentation {
     private static final int WARMUP = 2000;
+    /** Cache hits settle only after far more calls than the other scenarios; shorter warm-ups gave unstable medians. */
+    private static final int CACHE_HIT_WARMUP = 1_000_000;
     private static final int SAMPLES = 40;
+    private static final int ENUMERATION_WARMUP = 100;
+    private static final int THREADS = 4;
     private static final Object[] ARGUMENTS = {1, 2, 3, 4};
     private static volatile int sink;
     private int rows;
@@ -60,6 +70,7 @@ public final class BenchmarkInstrumentation extends Instrumentation {
     @Override public void onStart() {
         Bundle result = new Bundle();
         try {
+            enterForeground();
             runMeasurements();
             result.putString("stream", "\nMVX_BENCHMARK_DONE\t" + rows + "\n");
             result.putInt("meguviz_benchmark_rows", rows);
@@ -69,6 +80,27 @@ public final class BenchmarkInstrumentation extends Instrumentation {
             result.putInt("meguviz_benchmark_rows", rows);
             finish(0, result);
         }
+    }
+
+    /** Vendor power managers freeze background processes within seconds and pin them to slower cores. */
+    private void enterForeground() throws Exception {
+        ActivityMonitor monitor = addMonitor("example.meguviz.MainActivity", null, false);
+        // Started as shell: an app-initiated start is a background launch here, which vendors may silently drop.
+        try (ParcelFileDescriptor.AutoCloseInputStream output = new ParcelFileDescriptor.AutoCloseInputStream(
+                getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES).executeShellCommand("am start -n example.meguviz/.MainActivity"))) {
+            while (output.read() >= 0) { }
+        }
+        Activity activity = waitForMonitorWithTimeout(monitor, 10_000);
+        removeMonitor(monitor);
+        require(activity != null, "MainActivity did not reach the foreground within 10 s; unlock the device");
+        runOnMainSync(() -> activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON));
+        ActivityManager.RunningAppProcessInfo state = new ActivityManager.RunningAppProcessInfo();
+        for (int attempt = 0; attempt < 20; attempt++) {
+            ActivityManager.getMyMemoryState(state);
+            if (state.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND) break;
+            Thread.sleep(100);
+        }
+        require(state.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND, "benchmark process is not in the foreground (importance " + state.importance + "); unlock the device");
     }
 
     private void runMeasurements() throws Exception {
@@ -103,85 +135,113 @@ public final class BenchmarkInstrumentation extends Instrumentation {
             require(Integer.valueOf(10).equals(raw.invoke(fixture, ARGUMENTS)), "baseline target behavior");
             require(Integer.valueOf(10).equals(plan.invoke(fixture, ARGUMENTS)), "core target behavior");
             emitHeader(fixtureHash, identity.fingerprint());
+            ClassLoader loader = owner.getClassLoader();
             LinkedHashMap<String, Operation> groups = new LinkedHashMap<>();
-            groups.put("A", () -> match(oldMembers, false).getName().length());
-            groups.put("B", () -> match(oldMembers, true).getName().length());
-            groups.put("C", () -> match(fresh, false).getName().length());
-            groups.put("D", () -> match(fresh, true).getName().length());
-            groups.put("E", () -> match(provided, true).getName().length());
-            measure("warm-compatible-lookup-cached-collection", groups, 1000);
+            groups.put("A", n -> repeatMatch(oldMembers, false, n));
+            groups.put("B", n -> repeatMatch(oldMembers, true, n));
+            groups.put("C", n -> repeatMatch(fresh, false, n));
+            groups.put("D", n -> repeatMatch(fresh, true, n));
+            groups.put("E", n -> repeatMatch(provided, true, n));
+            measure("warm-compatible-lookup-cached-collection", groups, 1000, WARMUP);
             groups.clear();
-            groups.put("B", () -> (Integer) raw.invoke(fixture, ARGUMENTS));
-            groups.put("D", () -> (Integer) plan.invoke(fixture, ARGUMENTS));
-            measure("bound-invoke", groups, 1000);
+            groups.put("B", n -> BenchmarkWorkloads.invokeDirect(raw, fixture, ARGUMENTS, n));
+            groups.put("D", n -> BenchmarkWorkloads.invokePlan(plan, fixture, ARGUMENTS, n));
+            measure("bound-invoke", groups, 1000, WARMUP);
+            measureContended("bound-invoke-4threads-contended", groups);
             groups.clear();
-            groups.put("C", () -> {
-                try (CodeScope cold = CodeScope.open(owner.getClassLoader())) { return cold.resolve(exact).requireSingle().descriptor().name().length(); }
-            });
-            measure("cold-library-exact-query", groups, 50);
+            groups.put("C", n -> BenchmarkWorkloads.resolveInFreshScope(loader, exact, n));
+            measure("cold-library-exact-query", groups, 50, WARMUP);
             groups.clear();
-            groups.put("D", () -> scope.resolve(exact).requireSingle().descriptor().name().length());
-            measure("warm-exact-query", groups, 1000);
+            groups.put("D", n -> BenchmarkWorkloads.resolve(scope, exact, n));
+            measure("warm-exact-query", groups, 1000, CACHE_HIT_WARMUP);
             QuerySpec directExact = QuerySpec.exactMethod(owner, "target", int.class, int.class, int.class, int.class, int.class);
+            require(BenchmarkWorkloads.resolveRawInFreshScope(loader, directExact, 1) == 1, "direct exact lookup did not find its target");
             groups.clear();
-            groups.put("C", () -> {
-                try (CodeScope cold = CodeScope.open(owner.getClassLoader())) { return cold.resolveRaw(directExact).members().size(); }
-            });
-            measure("cold-direct-exact-method-raw", groups, 50);
-            measureContendedInvoke(plan, fixture);
+            groups.put("C", n -> BenchmarkWorkloads.resolveRawInFreshScope(loader, directExact, n));
+            measure("cold-direct-exact-method-raw", groups, 50, WARMUP);
+            measureWideClass(loader);
             coldClassMeasurements();
         }
     }
 
-    private void measureContendedInvoke(MethodPlan plan, Fixture fixture) throws Exception {
-        int threads = 4;
-        int opsPerThread = 500;
-        for (int sample = 0; sample < 20; sample++) {
-            java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
-            java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(threads);
-            Throwable[] errors = new Throwable[threads];
-            long[] elapsed = new long[threads];
-            for (int t = 0; t < threads; t++) {
-                final int idx = t;
-                new Thread(() -> {
-                    try {
-                        start.await();
-                        long begin = System.nanoTime();
-                        int acc = 0;
-                        for (int i = 0; i < opsPerThread; i++) acc += (Integer) plan.invoke(fixture, ARGUMENTS);
-                        elapsed[idx] = System.nanoTime() - begin;
-                        sink = acc;
-                    } catch (Throwable failure) {
-                        errors[idx] = failure;
-                    } finally {
-                        done.countDown();
-                    }
-                }, "bench-contended-" + t).start();
-            }
-            start.countDown();
-            done.await();
-            for (Throwable error : errors) if (error != null) throw new AssertionError(error);
-            long totalNanos = 0;
-            for (long n : elapsed) totalNanos += n;
-            sample("bound-invoke-4threads-contended", "D", "ns", opsPerThread * threads, 0, sample, (double) totalNanos / (opsPerThread * threads));
+    /** B: plain reflection. C: one short scope per operation. D: one scope shared by all operations. */
+    private void measureWideClass(ClassLoader loader) throws Exception {
+        Class<?> wide = android.view.View.class;
+        String name = "setPadding";
+        Class<?>[] parameters = {int.class, int.class, int.class, int.class};
+        try (CodeScope shared = CodeScope.open(loader)) {
+            int visible = BenchmarkWorkloads.enumerateDirect(wide, 1);
+            require(visible > 100 && visible == BenchmarkWorkloads.enumerate(shared, wide, 1)
+                    && visible == BenchmarkWorkloads.enumerateInFreshScope(loader, wide, 1), "wide class member tables differ");
+            LinkedHashMap<String, Operation> groups = new LinkedHashMap<>();
+            groups.put("B", n -> BenchmarkWorkloads.lookupDirect(wide, name, parameters, n));
+            groups.put("C", n -> BenchmarkWorkloads.lookupInFreshScope(loader, wide, name, parameters, n));
+            groups.put("D", n -> BenchmarkWorkloads.lookup(shared, wide, name, parameters, n));
+            measure("wide-class-exact-lookup", groups, 50, WARMUP);
+            groups.clear();
+            groups.put("B", n -> BenchmarkWorkloads.enumerateDirect(wide, n));
+            groups.put("C", n -> BenchmarkWorkloads.enumerateInFreshScope(loader, wide, n));
+            groups.put("D", n -> BenchmarkWorkloads.enumerate(shared, wide, n));
+            measure("wide-class-enumeration", groups, 5, ENUMERATION_WARMUP);
         }
     }
 
-    private void measure(String scenario, LinkedHashMap<String, Operation> groups, int operations) throws Exception {
+    private void measureContended(String scenario, LinkedHashMap<String, Operation> groups) throws Exception {
         List<Map.Entry<String, Operation>> entries = new ArrayList<>(groups.entrySet());
-        for (Map.Entry<String, Operation> entry : entries) for (int i = 0; i < WARMUP; i++) sink = entry.getValue().run();
+        for (Map.Entry<String, Operation> entry : entries) contended(entry.getValue(), WARMUP / THREADS);
+        for (int sample = 0; sample < SAMPLES; sample++) {
+            for (int offset = 0; offset < entries.size(); offset++) {
+                Map.Entry<String, Operation> entry = entries.get((sample + offset) % entries.size());
+                sample(scenario, entry.getKey(), "ns", THREADS * 500, WARMUP, sample, contended(entry.getValue(), 500));
+            }
+        }
+    }
+
+    /** Mean time per operation inside the worker threads; thread start-up is excluded by the ready barrier. */
+    private static double contended(Operation operation, int operationsPerThread) throws Exception {
+        CountDownLatch ready = new CountDownLatch(THREADS), start = new CountDownLatch(1), done = new CountDownLatch(THREADS);
+        Throwable[] errors = new Throwable[THREADS];
+        long[] elapsed = new long[THREADS];
+        for (int t = 0; t < THREADS; t++) {
+            final int index = t;
+            new Thread(() -> {
+                try {
+                    ready.countDown();
+                    start.await();
+                    long begin = System.nanoTime();
+                    sink = operation.run(operationsPerThread);
+                    elapsed[index] = System.nanoTime() - begin;
+                } catch (Throwable failure) {
+                    errors[index] = failure;
+                } finally {
+                    done.countDown();
+                }
+            }, "bench-contended-" + t).start();
+        }
+        ready.await();
+        start.countDown();
+        done.await();
+        for (Throwable error : errors) if (error != null) throw new AssertionError(error);
+        long total = 0;
+        for (long value : elapsed) total += value;
+        return (double) total / (THREADS * operationsPerThread);
+    }
+
+    private void measure(String scenario, LinkedHashMap<String, Operation> groups, int operations, int warmup) throws Exception {
+        List<Map.Entry<String, Operation>> entries = new ArrayList<>(groups.entrySet());
+        for (Map.Entry<String, Operation> entry : entries) for (int i = 0; i < warmup; i += operations) sink = entry.getValue().run(operations);
         for (int sample = 0; sample < SAMPLES; sample++) {
             for (int offset = 0; offset < entries.size(); offset++) {
                 if (Thread.currentThread().isInterrupted()) throw new InterruptedException("benchmark cancelled");
                 Map.Entry<String, Operation> entry = entries.get((sample + offset) % entries.size());
                 long allocationBefore = allocatedBytes();
                 long start = System.nanoTime();
-                for (int i = 0; i < operations; i++) sink = entry.getValue().run();
+                sink = entry.getValue().run(operations);
                 long elapsed = System.nanoTime() - start;
                 long allocationAfter = allocatedBytes();
-                sample(scenario, entry.getKey(), "ns", operations, WARMUP, sample, (double) elapsed / operations);
+                sample(scenario, entry.getKey(), "ns", operations, warmup, sample, (double) elapsed / operations);
                 if (allocationBefore >= 0 && allocationAfter >= allocationBefore) {
-                    sample(scenario, entry.getKey(), "bytes", operations, WARMUP, sample, (double) (allocationAfter - allocationBefore) / operations);
+                    sample(scenario, entry.getKey(), "bytes", operations, warmup, sample, (double) (allocationAfter - allocationBefore) / operations);
                 }
             }
         }
@@ -219,7 +279,7 @@ public final class BenchmarkInstrumentation extends Instrumentation {
         header.put("device_or_host", Build.MANUFACTURER + " " + Build.MODEL);
         header.put("os_version", Build.VERSION.RELEASE);
         header.put("runtime_version", System.getProperty("java.vm.version", "unknown"));
-        header.put("compilation_state", "ART default install/JIT; no forced compilation; target release/R8; benchmark test APK");
+        header.put("compilation_state", "ART default install/JIT; no forced compilation; target release/R8; library loops run in the target APK");
         header.put("thermal_state", "unknown/unmeasured; groups rotated; no CPU pinning or speedup claim");
         header.put("fixture_sha256", fixtureHash);
         header.put("code_fingerprint", codeFingerprint);
@@ -232,9 +292,11 @@ public final class BenchmarkInstrumentation extends Instrumentation {
         scenarios.put("warm-compatible-lookup-cached-collection", scenario(1000, WARMUP, SAMPLES, "A", "B", "C", "D", "E"));
         scenarios.put("bound-invoke", scenario(1000, WARMUP, SAMPLES, "B", "D"));
         scenarios.put("cold-library-exact-query", scenario(50, WARMUP, SAMPLES, "C"));
-        scenarios.put("warm-exact-query", scenario(1000, WARMUP, SAMPLES, "D"));
+        scenarios.put("warm-exact-query", scenario(1000, CACHE_HIT_WARMUP, SAMPLES, "D"));
         scenarios.put("cold-direct-exact-method-raw", scenario(50, WARMUP, SAMPLES, "C"));
-        scenarios.put("bound-invoke-4threads-contended", scenario(2000, 0, 20, "D"));
+        scenarios.put("bound-invoke-4threads-contended", scenario(THREADS * 500, WARMUP, SAMPLES, "B", "D"));
+        scenarios.put("wide-class-exact-lookup", scenario(50, WARMUP, SAMPLES, "B", "C", "D"));
+        scenarios.put("wide-class-enumeration", scenario(5, ENUMERATION_WARMUP, SAMPLES, "B", "C", "D"));
         scenarios.put("cold-class-first-query", scenario(1, 0, 10, "C"));
         header.put("scenarios", scenarios);
         line("MVX_BENCHMARK_HEADER\t" + header);
@@ -265,6 +327,11 @@ public final class BenchmarkInstrumentation extends Instrumentation {
     private static Set<String> signatures(List<Method> methods) {
         Set<String> values = new HashSet<>(); for (Method method : methods) values.add(method.toGenericString()); return values;
     }
+    private static int repeatMatch(List<Method> methods, boolean snapshot, int n) {
+        int sum = 0;
+        for (int i = 0; i < n; i++) sum += match(methods, snapshot).getName().length();
+        return sum;
+    }
     private static Method match(List<Method> methods, boolean snapshot) {
         for (Method method : methods) {
             if (!method.getName().equals("target") || Modifier.isStatic(method.getModifiers())) continue;
@@ -283,7 +350,7 @@ public final class BenchmarkInstrumentation extends Instrumentation {
         throw new AssertionError("matching target missing");
     }
     private static void require(boolean valid, String reason) { if (!valid) throw new AssertionError(reason); }
-    private interface Operation { int run() throws Exception; }
+    private interface Operation { int run(int operations) throws Exception; }
     public static final class Fixture {
         public int target(int a, int b, int c, int d) { return a + b + c + d; }
         public int other(String value) { return value.length(); }

@@ -9,17 +9,27 @@
 package example.meguviz;
 
 import android.app.Instrumentation;
+import android.os.Build;
 import android.os.Bundle;
 import io.github.jichuo1.meguviz.ref.android.AndroidCodeIdentities;
 import io.github.jichuo1.meguviz.ref.android.AndroidEnvironment;
 import io.github.jichuo1.meguviz.ref.api.descriptor.MemberDescriptor;
+import io.github.jichuo1.meguviz.ref.api.descriptor.MemberKind;
 import io.github.jichuo1.meguviz.ref.api.evidence.CodeIdentity;
+import io.github.jichuo1.meguviz.ref.api.query.AccessPolicy;
+import io.github.jichuo1.meguviz.ref.api.query.Hierarchy;
 import io.github.jichuo1.meguviz.ref.api.query.QuerySpec;
+import io.github.jichuo1.meguviz.ref.api.query.Selection;
 import io.github.jichuo1.meguviz.ref.api.result.ResolutionStatus;
 import io.github.jichuo1.meguviz.ref.scope.CodeScope;
 import dalvik.system.InMemoryDexClassLoader;
 import java.io.ByteArrayOutputStream;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 public final class ContractInstrumentation extends Instrumentation {
     @Override public void onCreate(Bundle arguments) { super.onCreate(arguments); start(); }
@@ -60,8 +70,10 @@ public final class ContractInstrumentation extends Instrumentation {
                 var isolatedPlan = isolated.bindMethod(isolatedQuery);
                 Object instance = isolated.bindConstructor(QuerySpec.exactConstructor(firstType)).create0();
                 require(Integer.valueOf(7).equals(isolatedPlan.call0(instance)), "fixture exactMethod + call0 invocation");
-                var raw = isolated.resolveRaw(isolatedQuery);
-                require(raw.status() == ResolutionStatus.RESOLVED && raw.members().size() == 1, "raw cached resolution");
+                // A query never resolved as a token, so only the raw cache can return the same instance.
+                var rawQuery = QuerySpec.exactField(firstType, "value", int.class);
+                var raw = isolated.resolveRaw(rawQuery);
+                require(raw.status() == ResolutionStatus.RESOLVED && raw.members().size() == 1 && isolated.resolveRaw(rawQuery) == raw, "raw cached resolution");
                 var missing = isolated.resolve(QuerySpec.exactMethod(firstType, "absentMethod", void.class));
                 require(missing.status() == ResolutionStatus.NOT_FOUND_IN_VISIBLE_UNIVERSE, "negative cached miss");
                 require(isolated.resolve(QuerySpec.exactMethod(firstType, "absentMethod", void.class)) == missing, "negative cache hit");
@@ -73,8 +85,16 @@ public final class ContractInstrumentation extends Instrumentation {
                 boolean oldEpoch = false;
                 try { isolatedPlan.invoke(firstType.getConstructor().newInstance(), new Object[0]); }
                 catch (IllegalStateException expected) { oldEpoch = true; }
-                require(oldEpoch, "epoch invalidates previous plan"); count++;
+                require(oldEpoch, "epoch invalidates previous plan");
+                var refreshed = isolated.resolveRaw(rawQuery);
+                require(refreshed != raw && refreshed.members().equals(raw.members()), "epoch clears raw cache"); count++;
             }
+            fieldPlans(); count++;
+            accessPolicies(); count++;
+            bridgeMethods(); count++;
+            inheritedMembers(); count++;
+            hiddenApiParity(); count++;
+            concurrentClose(); count++;
             result.putString("stream", "\nOK (" + count + " tests)\n");
             result.putInt("meguviz_tests", count);
             finish(-1, result);
@@ -84,7 +104,121 @@ public final class ContractInstrumentation extends Instrumentation {
             finish(0, result);
         }
     }
+    private static void fieldPlans() throws Exception {
+        try (CodeScope scope = CodeScope.open(Derived.class.getClassLoader())) {
+            Derived target = new Derived();
+            var number = scope.bindField(QuerySpec.exactField(Derived.class, "number", int.class));
+            number.setInt(target, 41);
+            require(number.getInt(target) == 41 && Integer.valueOf(41).equals(number.get(target)), "primitive field plan");
+            var text = scope.bindField(QuerySpec.exactField(Derived.class, "text", String.class));
+            text.set(target, "changed");
+            require("changed".equals(text.get(target)) && "changed".equals(target.text), "reference field plan");
+            boolean rejected = false;
+            try { text.set(target, 1); } catch (IllegalArgumentException expected) { rejected = true; }
+            require(rejected && "changed".equals(target.text), "field type mismatch");
+            var shared = scope.bindField(QuerySpec.exactField(Derived.class, "shared", int.class));
+            shared.setInt(null, 5);
+            require(shared.getInt(null) == 5 && Derived.shared == 5, "static field plan");
+        }
+    }
+    /** Private and final members follow Java access checks unless the scope asks to suppress them. */
+    private static void accessPolicies() throws Exception {
+        var secret = QuerySpec.exactMethod(Derived.class, "secret", int.class, int.class);
+        var fixed = QuerySpec.exactField(Derived.class, "fixed", int.class);
+        Derived target = new Derived();
+        try (CodeScope scope = CodeScope.open(Derived.class.getClassLoader())) {
+            boolean denied = false;
+            try { scope.bindMethod(secret).call1(target, 1); } catch (IllegalAccessException expected) { denied = true; }
+            require(denied, "private method denied");
+            var plan = scope.bindField(fixed);
+            denied = false;
+            try { plan.setInt(target, 9); } catch (IllegalAccessException expected) { denied = true; }
+            require(denied && plan.getInt(target) == 3, "final field is read-only");
+        }
+        try (CodeScope scope = CodeScope.open(Derived.class.getClassLoader(), AccessPolicy.TRY_SUPPRESS_JAVA_CHECKS)) {
+            require(Integer.valueOf(11).equals(scope.bindMethod(secret).call1(target, 1)), "private method with suppressed checks");
+            var plan = scope.bindField(fixed);
+            plan.setInt(target, 9);
+            require(plan.getInt(target) == 9, "final instance field with suppressed checks");
+        }
+    }
+    private static void bridgeMethods() throws Exception {
+        try (CodeScope scope = CodeScope.open(Derived.class.getClassLoader())) {
+            Method real = (Method) scope.resolveRaw(QuerySpec.exactMethod(Derived.class, "value", String.class)).members().get(0);
+            Method bridge = (Method) scope.resolveRaw(QuerySpec.exactMethod(Derived.class, "value", Object.class)).members().get(0);
+            require(!real.isBridge() && real.getReturnType() == String.class, "covariant method");
+            require(bridge.isBridge() && bridge.getReturnType() == Object.class, "covariant bridge");
+            require(scope.resolve(QuerySpec.method(Derived.class, "value")).status() == ResolutionStatus.AMBIGUOUS, "untyped covariant lookup");
+        }
+    }
+    private static void inheritedMembers() throws Exception {
+        try (CodeScope scope = CodeScope.open(Derived.class.getClassLoader())) {
+            require(scope.resolve(QuerySpec.exactMethod(Derived.class, "inherited", int.class, int.class)).status() == ResolutionStatus.NOT_FOUND_IN_VISIBLE_UNIVERSE, "declared domain");
+            var query = QuerySpec.builder(Derived.class, MemberKind.METHOD).name("inherited").returns(int.class).parameters(int.class).hierarchy(Hierarchy.SUPERCLASSES).build();
+            require(Integer.valueOf(8).equals(scope.bindMethod(query).call1(new Derived(), 7)), "superclass invocation");
+        }
+    }
+    /** The library must see exactly what platform reflection shows this app, never more. */
+    private static void hiddenApiParity() throws Exception {
+        Class<?> owner = Class.forName("dalvik.system.VMRuntime");
+        boolean visible = true;
+        try { owner.getDeclaredMethod("setHiddenApiExemptions", String[].class); } catch (NoSuchMethodException filtered) { visible = false; }
+        require(!visible || Build.VERSION.SDK_INT < 28, "platform hidden API filter");
+        try (CodeScope scope = CodeScope.open(Derived.class.getClassLoader())) {
+            var exact = scope.resolve(QuerySpec.exact(MemberDescriptor.method("dalvik.system.VMRuntime", "setHiddenApiExemptions", "V", "[Ljava/lang/String;")));
+            require(exact.status() == (visible ? ResolutionStatus.RESOLVED : ResolutionStatus.UNAVAILABLE), "hidden API descriptor lookup");
+            var typed = scope.resolve(QuerySpec.exactMethod(owner, "setHiddenApiExemptions", void.class, String[].class));
+            require(typed.status() == (visible ? ResolutionStatus.RESOLVED : ResolutionStatus.NOT_FOUND_IN_VISIBLE_UNIVERSE), "hidden API typed lookup");
+            var all = scope.resolve(QuerySpec.builder(owner, MemberKind.METHOD).selection(Selection.ALL).build());
+            require(all.members().size() == owner.getDeclaredMethods().length, "hidden API enumeration");
+        }
+    }
+    /** Four callers share one plan while the scope closes: calls either complete or are rejected, and all of them drain. */
+    private static void concurrentClose() throws Exception {
+        for (int round = 0; round < 50; round++) {
+            CodeScope scope = CodeScope.open(Base.class.getClassLoader());
+            var plan = scope.bindMethod(QuerySpec.exactMethod(Base.class, "inherited", int.class, int.class));
+            Base target = new Base();
+            CountDownLatch running = new CountDownLatch(4);
+            AtomicReference<Throwable> unexpected = new AtomicReference<>();
+            AtomicBoolean closing = new AtomicBoolean();
+            Thread[] callers = new Thread[4];
+            for (int i = 0; i < callers.length; i++) {
+                callers[i] = new Thread(() -> {
+                    try {
+                        for (int call = 0; ; call++) {
+                            if (!Integer.valueOf(2).equals(plan.call1(target, 1))) throw new AssertionError("wrong result");
+                            if (call == 100) running.countDown();
+                        }
+                    } catch (IllegalStateException closed) {
+                        if (!closing.get()) unexpected.compareAndSet(null, closed); // expected only once close has started
+                    } catch (Throwable failure) { unexpected.compareAndSet(null, failure); }
+                }, "contract-close-" + i);
+                callers[i].setDaemon(true);
+                callers[i].start();
+            }
+            require(running.await(10, TimeUnit.SECONDS), "callers running before close");
+            closing.set(true);
+            scope.close();
+            for (Thread caller : callers) { caller.join(10000); require(!caller.isAlive(), "caller stopped after close"); }
+            if (unexpected.get() != null) throw new AssertionError("concurrent close", unexpected.get());
+            require(Long.valueOf(0).equals(scope.diagnostics().get("inFlight")), "calls drained after close");
+        }
+    }
     private static void require(boolean condition, String name) {
         if (!condition) throw new AssertionError(name);
+    }
+    public static class Base {
+        public Object value() { return "base"; }
+        public int inherited(int value) { return value + 1; }
+    }
+    public static final class Derived extends Base {
+        public int number;
+        public String text = "initial";
+        public static int shared;
+        public final int fixed;
+        public Derived() { fixed = 3; }
+        private int secret(int value) { return value + 10; }
+        @Override public String value() { return "derived"; }
     }
 }

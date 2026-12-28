@@ -81,12 +81,10 @@ public class InvokeBenchmark {
             threads[t].start();
         }
         for (Thread thread : threads) thread.join();
-        // Since 1.2.0 round 2 contention inflates per-thread admission cells; check that the setup reached that state.
-        try {
-            java.lang.reflect.Field cells = CodeScope.class.getDeclaredField("cells");
-            cells.setAccessible(true);
-            if (cells.get(contendedScope) == null) throw new IllegalStateException("contention did not inflate admission cells");
-        } catch (NoSuchFieldException before) { /* single admission word (round 1) */ }
+        // Contention inflates per-thread admission cells; check that the setup reached that state.
+        java.lang.reflect.Field cells = CodeScope.class.getDeclaredField("cells");
+        cells.setAccessible(true);
+        if (cells.get(contendedScope) == null) throw new IllegalStateException("contention did not inflate admission cells");
     }
 
     @TearDown
