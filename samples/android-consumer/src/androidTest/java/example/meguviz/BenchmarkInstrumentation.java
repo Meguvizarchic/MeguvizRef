@@ -9,7 +9,6 @@
 package example.meguviz;
 
 import android.app.Instrumentation;
-import android.content.pm.ApplicationInfo;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Debug;
@@ -17,6 +16,7 @@ import com.highcapable.kavaref.KavaRef;
 import com.highcapable.kavaref.condition.MethodCondition;
 import com.highcapable.kavaref.resolver.MethodResolver;
 import dalvik.system.InMemoryDexClassLoader;
+import io.github.jichuo1.meguviz.ref.android.AndroidCodeIdentities;
 import io.github.jichuo1.meguviz.ref.api.descriptor.MemberDescriptor;
 import io.github.jichuo1.meguviz.ref.api.descriptor.MemberKind;
 import io.github.jichuo1.meguviz.ref.api.evidence.CodeIdentity;
@@ -32,12 +32,10 @@ import io.github.jichuo1.meguviz.ref.spi.CandidateRequest;
 import io.github.jichuo1.meguviz.ref.spi.ProviderDescriptor;
 import io.github.jichuo1.meguviz.ref.spi.ProviderRegistry;
 import java.io.ByteArrayOutputStream;
-import java.io.FileInputStream;
 import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
-import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -76,8 +74,12 @@ public final class BenchmarkInstrumentation extends Instrumentation {
     private void runMeasurements() throws Exception {
         Class<Fixture> owner = Fixture.class;
         Fixture fixture = new Fixture();
-        Map<String, String> content = codeContent();
-        String fixtureHash = hashFile(getContext().getApplicationInfo().sourceDir);
+        CodeIdentity targetId = AndroidCodeIdentities.fromContext(getTargetContext(), "instrumentation-loader:target");
+        CodeIdentity testId = AndroidCodeIdentities.fromContext(getContext(), "instrumentation-loader:test");
+        Map<String, String> content = new LinkedHashMap<>();
+        for (Map.Entry<String, String> entry : targetId.artifacts().entrySet()) content.put("target:" + entry.getKey(), entry.getValue());
+        for (Map.Entry<String, String> entry : testId.artifacts().entrySet()) content.put("test:" + entry.getKey(), entry.getValue());
+        String fixtureHash = testId.artifacts().get("base");
         CodeIdentity identity = CodeIdentity.strong(content, "instrumentation-loader:target-and-test-apks", QuerySpec.RULE_VERSION);
         List<Method> oldMembers = new ArrayList<>();
         for (MethodResolver<Fixture> method : KavaRef.resolveClass(owner).method(new MethodCondition<Fixture>())) oldMembers.add(method.getSelf());
@@ -120,7 +122,48 @@ public final class BenchmarkInstrumentation extends Instrumentation {
             groups.clear();
             groups.put("D", () -> scope.resolve(exact).requireSingle().descriptor().name().length());
             measure("warm-exact-query", groups, 1000);
+            QuerySpec directExact = QuerySpec.exactMethod(owner, "target", int.class, int.class, int.class, int.class, int.class);
+            groups.clear();
+            groups.put("C", () -> {
+                try (CodeScope cold = CodeScope.open(owner.getClassLoader())) { return cold.resolveRaw(directExact).members().size(); }
+            });
+            measure("cold-direct-exact-method-raw", groups, 50);
+            measureContendedInvoke(plan, fixture);
             coldClassMeasurements();
+        }
+    }
+
+    private void measureContendedInvoke(MethodPlan plan, Fixture fixture) throws Exception {
+        int threads = 4;
+        int opsPerThread = 500;
+        for (int sample = 0; sample < 20; sample++) {
+            java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(threads);
+            Throwable[] errors = new Throwable[threads];
+            long[] elapsed = new long[threads];
+            for (int t = 0; t < threads; t++) {
+                final int idx = t;
+                new Thread(() -> {
+                    try {
+                        start.await();
+                        long begin = System.nanoTime();
+                        int acc = 0;
+                        for (int i = 0; i < opsPerThread; i++) acc += (Integer) plan.invoke(fixture, ARGUMENTS);
+                        elapsed[idx] = System.nanoTime() - begin;
+                        sink = acc;
+                    } catch (Throwable failure) {
+                        errors[idx] = failure;
+                    } finally {
+                        done.countDown();
+                    }
+                }, "bench-contended-" + t).start();
+            }
+            start.countDown();
+            done.await();
+            for (Throwable error : errors) if (error != null) throw new AssertionError(error);
+            long totalNanos = 0;
+            for (long n : elapsed) totalNanos += n;
+            sample("bound-invoke-4threads-contended", "D", "ns", opsPerThread * threads, 0, sample, (double) totalNanos / (opsPerThread * threads));
         }
     }
 
@@ -190,6 +233,8 @@ public final class BenchmarkInstrumentation extends Instrumentation {
         scenarios.put("bound-invoke", scenario(1000, WARMUP, SAMPLES, "B", "D"));
         scenarios.put("cold-library-exact-query", scenario(50, WARMUP, SAMPLES, "C"));
         scenarios.put("warm-exact-query", scenario(1000, WARMUP, SAMPLES, "D"));
+        scenarios.put("cold-direct-exact-method-raw", scenario(50, WARMUP, SAMPLES, "C"));
+        scenarios.put("bound-invoke-4threads-contended", scenario(2000, 0, 20, "D"));
         scenarios.put("cold-class-first-query", scenario(1, 0, 10, "C"));
         header.put("scenarios", scenarios);
         line("MVX_BENCHMARK_HEADER\t" + header);
@@ -236,21 +281,6 @@ public final class BenchmarkInstrumentation extends Instrumentation {
             }
         }
         throw new AssertionError("matching target missing");
-    }
-    private Map<String, String> codeContent() throws Exception {
-        Map<String, String> identities = new LinkedHashMap<>();
-        addPaths(identities, "target", getTargetContext().getApplicationInfo());
-        addPaths(identities, "test", getContext().getApplicationInfo());
-        return identities;
-    }
-    private static void addPaths(Map<String, String> target, String role, ApplicationInfo info) throws Exception {
-        target.put(role + ":base", hashFile(info.sourceDir));
-        if (info.splitSourceDirs != null) for (int i = 0; i < info.splitSourceDirs.length; i++) target.put(role + ":split:" + i, hashFile(info.splitSourceDirs[i]));
-    }
-    private static String hashFile(String path) throws Exception {
-        MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        try (InputStream input = new FileInputStream(path)) { byte[] bytes = new byte[32768]; int n; while ((n = input.read(bytes)) != -1) digest.update(bytes, 0, n); }
-        StringBuilder value = new StringBuilder(); for (byte b : digest.digest()) { int unsigned = b & 255; if (unsigned < 16) value.append('0'); value.append(Integer.toHexString(unsigned)); } return value.toString();
     }
     private static void require(boolean valid, String reason) { if (!valid) throw new AssertionError(reason); }
     private interface Operation { int run() throws Exception; }

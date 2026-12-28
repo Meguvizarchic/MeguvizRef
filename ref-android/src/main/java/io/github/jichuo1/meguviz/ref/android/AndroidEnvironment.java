@@ -32,17 +32,17 @@ public final class AndroidEnvironment {
         Objects.requireNonNull(context, "context");
         ApplicationInfo info = Objects.requireNonNull(context.getApplicationInfo(), "applicationInfo");
         List<String> paths = new ArrayList<>();
-        if (info.sourceDir != null) paths.add(info.sourceDir);
+        if (info.sourceDir != null && !info.sourceDir.isEmpty()) paths.add(info.sourceDir);
         if (info.splitSourceDirs != null) {
             for (String split : info.splitSourceDirs) {
-                if (split != null) paths.add(split);
+                if (split != null && !split.isEmpty()) paths.add(split);
             }
         }
         List<String> abis = new ArrayList<>();
         String[] supportedAbis = Build.SUPPORTED_ABIS;
         if (supportedAbis != null) {
             for (String abi : supportedAbis) {
-                if (abi != null) abis.add(abi);
+                if (abi != null && !abi.isEmpty()) abis.add(abi);
             }
         }
         return new AndroidEnvironment(Build.VERSION.SDK_INT, info.targetSdkVersion, paths, abis);
@@ -53,4 +53,6 @@ public final class AndroidEnvironment {
     public List<String> abis() { return abis; }
     public String artImplementation() { return "unknown"; }
     public String codeIdentityStrength() { return "unverified-path-hints"; }
+    /** Reports the runtime's {@code java.vm.version} property without inferring OEM ART fork internals. */
+    public String vmVersion() { return System.getProperty("java.vm.version", "unknown"); }
 }
