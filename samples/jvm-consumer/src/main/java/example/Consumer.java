@@ -42,7 +42,17 @@ public final class Consumer {
         Path out = Path.of(args[0]);
         Files.createDirectories(out.getParent());
         String origin = CodeScope.class.getProtectionDomain().getCodeSource().getLocation().toString();
-        Files.writeString(out, "{\"tests\":6,\"java\":17,\"status\":\"passed\",\"origin\":\"" + origin + "\"}");
+        Files.writeString(out, "{\"tests\":6,\"java\":17,\"status\":\"passed\",\"origin\":\"" + escapeJson(origin) + "\"}");
         System.out.println("Independent Maven consumer TESTS=6; origin=" + origin);
+    }
+    private static String escapeJson(String text) {
+        StringBuilder out = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '\\' || c == '"') out.append('\\').append(c);
+            else if (c < 0x20) out.append(String.format(java.util.Locale.ROOT, "\\u%04x", (int) c));
+            else out.append(c);
+        }
+        return out.toString();
     }
 }

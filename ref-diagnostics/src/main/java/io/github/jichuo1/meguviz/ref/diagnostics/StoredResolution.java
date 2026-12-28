@@ -14,6 +14,7 @@ public final class StoredResolution {
     private final MemberDescriptor descriptor;
     private final AccessPolicy accessPolicy;
     private final int requiredModifiers, forbiddenModifiers;
+    private String queryFingerprint;
     public StoredResolution(CodeIdentity identity, MemberDescriptor descriptor, AccessPolicy accessPolicy,
                             int requiredModifiers, int forbiddenModifiers) {
         this.identity = Objects.requireNonNull(identity);
@@ -31,11 +32,16 @@ public final class StoredResolution {
     public int requiredModifiers() { return requiredModifiers; }
     public int forbiddenModifiers() { return forbiddenModifiers; }
     public String queryFingerprint() {
-        java.util.List<String> parameters = new java.util.ArrayList<>();
-        for (io.github.jichuo1.meguviz.ref.api.descriptor.TypeDescriptor type : descriptor.parameters())
-            parameters.add(type.value());
-        return CodeIdentities.sha256(BoundedJson.encode(java.util.Arrays.asList(
-                QuerySpec.RULE_VERSION, descriptor.kind().name(), descriptor.owner(), descriptor.name(),
-                parameters, descriptor.type().value(), accessPolicy.name(), requiredModifiers, forbiddenModifiers)));
+        String cached = queryFingerprint;
+        if (cached == null) {
+            java.util.List<String> parameters = new java.util.ArrayList<>();
+            for (io.github.jichuo1.meguviz.ref.api.descriptor.TypeDescriptor type : descriptor.parameters())
+                parameters.add(type.value());
+            cached = CodeIdentities.sha256(BoundedJson.encode(java.util.Arrays.asList(
+                    QuerySpec.RULE_VERSION, descriptor.kind().name(), descriptor.owner(), descriptor.name(),
+                    parameters, descriptor.type().value(), accessPolicy.name(), requiredModifiers, forbiddenModifiers)));
+            queryFingerprint = cached;
+        }
+        return cached;
     }
 }

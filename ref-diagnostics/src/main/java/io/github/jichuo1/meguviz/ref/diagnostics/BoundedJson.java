@@ -32,8 +32,9 @@ final class BoundedJson {
     }
 
     static byte[] encode(Object value) {
-        StringBuilder text = new StringBuilder();
-        append(text, value, 0);
+        StringBuilder text = new StringBuilder(256);
+        append(text, value, 0, new int[1]);
+        if (text.length() > MAX_BYTES) throw invalid("record too large");
         byte[] bytes = text.toString().getBytes(StandardCharsets.UTF_8);
         if (bytes.length > MAX_BYTES) throw invalid("record too large");
         return bytes;
@@ -92,12 +93,22 @@ final class BoundedJson {
 
     private String string() {
         require('"');
-        StringBuilder result = new StringBuilder();
+        int start = position;
+        StringBuilder result = null;
         while (position < input.length()) {
-            char c = input.charAt(position++);
-            if (c == '"') return result.toString();
+            char c = input.charAt(position);
+            if (c == '"') {
+                String value = result == null ? input.substring(start, position) : result.toString();
+                position++;
+                return value;
+            }
             if (c < 32) throw invalid("unescaped control character");
             if (c == '\\') {
+                if (result == null) {
+                    result = new StringBuilder();
+                    result.append(input, start, position);
+                }
+                position++;
                 if (position == input.length()) throw invalid("truncated escape");
                 c = input.charAt(position++);
                 switch (c) {
@@ -108,50 +119,74 @@ final class BoundedJson {
                     case 'r': result.append('\r'); break;
                     case 't': result.append('\t'); break;
                     case 'u':
-                        if (input.length() - position < 4) throw invalid("truncated unicode escape");
-                        int code = 0;
-                        for (int i = 0; i < 4; i++) {
-                            int digit = Character.digit(input.charAt(position++), 16);
-                            if (digit < 0) throw invalid("invalid unicode escape");
-                            code = code * 16 + digit;
+                        int code = unicodeEscape();
+                        if (Character.isHighSurrogate((char) code)) {
+                            if (input.length() - position < 6 || input.charAt(position) != '\\' || input.charAt(position + 1) != 'u') {
+                                throw invalid("unpaired high surrogate");
+                            }
+                            position += 2;
+                            int low = unicodeEscape();
+                            if (!Character.isLowSurrogate((char) low)) {
+                                throw invalid("unpaired high surrogate");
+                            }
+                            if (result.length() + 2 > 8192) throw invalid("string too large");
+                            result.append((char) code).append((char) low);
+                            continue;
                         }
-                        result.append((char) code); break;
+                        if (Character.isLowSurrogate((char) code)) {
+                            throw invalid("unpaired low surrogate");
+                        }
+                        result.append((char) code);
+                        break;
                     default: throw invalid("invalid escape");
                 }
-            } else result.append(c);
-            if (result.length() > 8192) throw invalid("string too large");
+                if (result.length() > 8192) throw invalid("string too large");
+            } else {
+                position++;
+                if (result == null) {
+                    if (position - start > 8192) throw invalid("string too large");
+                } else {
+                    result.append(c);
+                    if (result.length() > 8192) throw invalid("string too large");
+                }
+            }
         }
         throw invalid("unterminated string");
     }
 
-    private static void append(StringBuilder out, Object value, int depth) {
-        if (depth > 16 || out.length() > MAX_BYTES) throw invalid("output limit");
+    private int unicodeEscape() {
+        if (input.length() - position < 4) throw invalid("truncated unicode escape");
+        int code = 0;
+        for (int i = 0; i < 4; i++) {
+            int digit = hexDigit(input.charAt(position++));
+            if (digit < 0) throw invalid("invalid unicode escape");
+            code = (code << 4) | digit;
+        }
+        return code;
+    }
+
+    private static int hexDigit(char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return -1;
+    }
+
+    private static void append(StringBuilder out, Object value, int depth, int[] nodes) {
+        if (depth > 16 || ++nodes[0] > 4096 || out.length() > MAX_BYTES) throw invalid("output limit");
         if (value == null || value instanceof Boolean || value instanceof Integer || value instanceof Long) {
             out.append(value);
         } else if (value instanceof String) {
-            String text = (String) value;
-            if (text.length() > 8192) throw invalid("string too large");
-            out.append('"');
-            for (int i = 0; i < text.length(); i++) {
-                char c = text.charAt(i);
-                if (c == '"' || c == '\\') out.append('\\').append(c);
-                else if (c < 32 || Character.isSurrogate(c)) {
-                    out.append("\\u");
-                    String hex = Integer.toHexString(c);
-                    for (int pad = hex.length(); pad < 4; pad++) out.append('0');
-                    out.append(hex);
-                } else out.append(c);
-            }
-            out.append('"');
+            appendString(out, (String) value);
         } else if (value instanceof Map) {
             out.append('{');
             boolean separator = false;
             for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
                 if (!(entry.getKey() instanceof String)) throw invalid("key must be string");
                 if (separator) out.append(',');
-                append(out, entry.getKey(), depth + 1);
+                appendString(out, (String) entry.getKey());
                 out.append(':');
-                append(out, entry.getValue(), depth + 1);
+                append(out, entry.getValue(), depth + 1, nodes);
                 separator = true;
             }
             out.append('}');
@@ -160,11 +195,28 @@ final class BoundedJson {
             boolean separator = false;
             for (Object item : (Iterable<?>) value) {
                 if (separator) out.append(',');
-                append(out, item, depth + 1);
+                append(out, item, depth + 1, nodes);
                 separator = true;
             }
             out.append(']');
         } else throw invalid("unsupported value type");
+    }
+
+    private static void appendString(StringBuilder out, String text) {
+        if (text.length() > 8192) throw invalid("string too large");
+        out.append('"');
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '"' || c == '\\') out.append('\\').append(c);
+            else if (c < 32 || Character.isSurrogate(c)) {
+                out.append("\\u");
+                String hex = Integer.toHexString(c);
+                for (int pad = hex.length(); pad < 4; pad++) out.append('0');
+                out.append(hex);
+            } else out.append(c);
+        }
+        out.append('"');
+        if (out.length() > MAX_BYTES) throw invalid("output limit");
     }
     private void whitespace() {
         while (position < input.length()) {

@@ -14,6 +14,7 @@ import android.os.Build;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 
 /** A copied value snapshot. It never owns a Context, ClassLoader, or APK handle. */
 public final class AndroidEnvironment {
@@ -24,16 +25,26 @@ public final class AndroidEnvironment {
     private AndroidEnvironment(int api, int targetSdk, List<String> paths, List<String> abis) {
         this.api = api;
         this.targetSdk = targetSdk;
-        this.codePaths = Collections.unmodifiableList(new ArrayList<>(paths));
-        this.abis = Collections.unmodifiableList(new ArrayList<>(abis));
+        this.codePaths = Collections.unmodifiableList(paths);
+        this.abis = Collections.unmodifiableList(abis);
     }
     public static AndroidEnvironment capture(Context context) {
-        ApplicationInfo info = context.getApplicationInfo();
+        Objects.requireNonNull(context, "context");
+        ApplicationInfo info = Objects.requireNonNull(context.getApplicationInfo(), "applicationInfo");
         List<String> paths = new ArrayList<>();
         if (info.sourceDir != null) paths.add(info.sourceDir);
-        if (info.splitSourceDirs != null) Collections.addAll(paths, info.splitSourceDirs);
+        if (info.splitSourceDirs != null) {
+            for (String split : info.splitSourceDirs) {
+                if (split != null) paths.add(split);
+            }
+        }
         List<String> abis = new ArrayList<>();
-        Collections.addAll(abis, Build.SUPPORTED_ABIS);
+        String[] supportedAbis = Build.SUPPORTED_ABIS;
+        if (supportedAbis != null) {
+            for (String abi : supportedAbis) {
+                if (abi != null) abis.add(abi);
+            }
+        }
         return new AndroidEnvironment(Build.VERSION.SDK_INT, info.targetSdkVersion, paths, abis);
     }
     public int api() { return api; }

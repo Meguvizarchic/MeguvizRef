@@ -4,10 +4,10 @@ import io.github.jichuo1.meguviz.ref.api.evidence.CodeIdentity;
 import io.github.jichuo1.meguviz.ref.api.query.AccessPolicy;
 import io.github.jichuo1.meguviz.ref.api.query.QuerySpec;
 import io.github.jichuo1.meguviz.ref.api.result.ResolutionResult;
-import io.github.jichuo1.meguviz.ref.api.result.ResolutionStatus;
 import io.github.jichuo1.meguviz.ref.scope.CodeScope;
 import io.github.jichuo1.meguviz.ref.spi.ReceiptStore;
 import java.io.IOException;
+import java.util.Objects;
 import java.util.Optional;
 
 public final class PersistentResolutions {
@@ -27,6 +27,8 @@ public final class PersistentResolutions {
     /** Current identity and loader must describe the same, owner-synchronized code domain as scope. */
     public static LoadResult restore(ReceiptStore store, String key, CodeIdentity current, AccessPolicy policy,
                                      ClassLoader loader, CodeScope scope) {
+        Objects.requireNonNull(store, "store");
+        Objects.requireNonNull(scope, "scope");
         if (Thread.currentThread().isInterrupted()) return result(Status.CANCELLED, "interrupted");
         final StoredResolution record;
         try {
@@ -43,8 +45,14 @@ public final class PersistentResolutions {
         IndependentVerifier.Status verified = IndependentVerifier.verify(loader, record.descriptor(), record.requiredModifiers(), record.forbiddenModifiers());
         if (verified != IndependentVerifier.Status.VERIFIED) return result(Status.UNAVAILABLE, "independent_validation_" + verified.name());
         ResolutionResult resolution = scope.resolve(QuerySpec.exact(record.descriptor()));
-        return new LoadResult(resolution.status() == ResolutionStatus.RESOLVED ? Status.REBOUND : Status.UNAVAILABLE,
-                resolution.receipt().reason(), resolution);
+        final Status status;
+        switch (resolution.status()) {
+            case RESOLVED: status = Status.REBOUND; break;
+            case CANCELLED: status = Status.CANCELLED; break;
+            case STALE: status = Status.STALE_IDENTITY; break;
+            default: status = Status.UNAVAILABLE; break;
+        }
+        return new LoadResult(status, resolution.receipt().reason(), resolution);
     }
     private static LoadResult result(Status status, String reason) { return new LoadResult(status, reason, null); }
 }

@@ -7,7 +7,6 @@ import io.github.jichuo1.meguviz.ref.api.evidence.CodeIdentity;
 import io.github.jichuo1.meguviz.ref.api.evidence.ResolutionReceipt;
 import io.github.jichuo1.meguviz.ref.api.query.AccessPolicy;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -113,6 +112,9 @@ public final class ReceiptJson {
         return ((Long) value).intValue();
     }
     private static void keys(Map<String, Object> json, String... expected) {
-        if (!json.keySet().equals(new java.util.HashSet<>(Arrays.asList(expected)))) throw new IllegalArgumentException("unknown or missing schema fields");
+        if (json.size() != expected.length) throw new IllegalArgumentException("unknown or missing schema fields");
+        for (String key : expected) {
+            if (!json.containsKey(key)) throw new IllegalArgumentException("unknown or missing schema fields");
+        }
     }
 }

@@ -3,23 +3,44 @@ package io.github.jichuo1.meguviz.ref.diagnostics;
 import io.github.jichuo1.meguviz.ref.api.descriptor.MemberDescriptor;
 import io.github.jichuo1.meguviz.ref.api.descriptor.MemberKind;
 import io.github.jichuo1.meguviz.ref.api.evidence.CodeIdentity;
+import io.github.jichuo1.meguviz.ref.api.evidence.ResolutionReceipt;
 import io.github.jichuo1.meguviz.ref.api.query.AccessPolicy;
 import io.github.jichuo1.meguviz.ref.api.query.QuerySpec;
+import io.github.jichuo1.meguviz.ref.api.query.Selection;
+import io.github.jichuo1.meguviz.ref.api.result.Coverage;
+import io.github.jichuo1.meguviz.ref.api.result.ResolutionStatus;
 import io.github.jichuo1.meguviz.ref.scope.CodeScope;
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 public final class DiagnosticsContractTest {
     public static final class Target {
         public String echo(String value) { return value; }
         public int number = 7;
+    }
+    public static final class EmptyFixture { }
+    public static final class SingleFieldFixture { public int only; }
+    public static final class MultiFixture {
+        public MultiFixture() { }
+        public MultiFixture(int value) { }
+        public int first;
+        public String second;
+        public int alpha() { return 1; }
+        public String beta(int x, String[] y) { return ""; }
     }
     private static final MemberDescriptor ECHO = MemberDescriptor.method(Target.class.getName(), "echo", "Ljava/lang/String;", "Ljava/lang/String;");
     private static final String DIGEST = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -105,18 +126,22 @@ public final class DiagnosticsContractTest {
             });
             run("file_store_atomic_replace_capacity_and_interruption", () -> {
                 Path directory = Files.createTempDirectory(output.toAbsolutePath().getParent(), "file-store-");
-                FileReceiptStore store = new FileReceiptStore(directory, 1);
-                store.write("../../outside", ReceiptJson.encode(record()));
-                store.write("../../outside", ReceiptJson.encode(record()));
-                check(store.read("../../outside").isPresent(), "hashed path");
-                try { store.write("second", new byte[]{1}); throw new AssertionError("capacity accepted"); } catch (IOException expected) { }
-                Thread.currentThread().interrupt();
                 try {
-                    try { store.write("../../outside", new byte[]{1}); throw new AssertionError("interruption ignored"); }
-                    catch (java.io.InterruptedIOException expected) { check(Thread.currentThread().isInterrupted(), "interrupt retained"); }
-                } finally { Thread.interrupted(); }
-                ReceiptJson.decode(store.read("../../outside").get());
-                try (java.util.stream.Stream<Path> files = Files.list(directory)) { check(files.noneMatch(p -> p.toString().endsWith(".tmp")), "temporary leak"); }
+                    FileReceiptStore store = new FileReceiptStore(directory, 1);
+                    store.write("../../outside", ReceiptJson.encode(record()));
+                    store.write("../../outside", ReceiptJson.encode(record()));
+                    check(store.read("../../outside").isPresent(), "hashed path");
+                    try { store.write("second", new byte[]{1}); throw new AssertionError("capacity accepted"); } catch (IOException expected) { }
+                    Thread.currentThread().interrupt();
+                    try {
+                        try { store.write("../../outside", new byte[]{1}); throw new AssertionError("interruption ignored"); }
+                        catch (java.io.InterruptedIOException expected) { check(Thread.currentThread().isInterrupted(), "interrupt retained"); }
+                    } finally { Thread.interrupted(); }
+                    ReceiptJson.decode(store.read("../../outside").get());
+                    try (java.util.stream.Stream<Path> files = Files.list(directory)) { check(files.noneMatch(p -> p.toString().endsWith(".tmp")), "temporary leak"); }
+                } finally {
+                    deleteRecursively(directory);
+                }
             });
             run("restore_binds_actual_scope_policy_and_loader", () -> {
                 MemoryReceiptStore store = new MemoryReceiptStore(1); store.write("echo", ReceiptJson.encode(record()));
@@ -133,16 +158,419 @@ public final class DiagnosticsContractTest {
             });
             run("hash_content_and_restore_in_separate_process", () -> {
                 Path directory = Files.createTempDirectory(output.toAbsolutePath().getParent(), "process-store-");
-                Path artifact = directory.resolve("code.bin"); Files.write(artifact, new byte[]{1, 2, 3});
-                CodeIdentity original = CodeIdentities.hashFiles(Collections.singletonMap("code", artifact), "config", QuerySpec.RULE_VERSION);
-                Files.write(artifact, new byte[]{1, 2, 4});
-                check(!original.matchesStrong(CodeIdentities.hashFiles(Collections.singletonMap("code", artifact), "config", QuerySpec.RULE_VERSION)), "content changes");
-                new FileReceiptStore(directory, 2).write("echo", ReceiptJson.encode(record()));
-                String javaCommand = Paths.get(System.getProperty("java.home"), "bin", System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java").toString();
-                Process child = new ProcessBuilder(javaCommand, "-cp", System.getProperty("java.class.path"), DiagnosticsContractTest.class.getName(),
-                        "--child", directory.toString(), "echo").redirectErrorStream(true).redirectOutput(directory.resolve("child.log").toFile()).start();
-                if (!child.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) { child.destroyForcibly(); throw new AssertionError("child timeout"); }
-                check(child.exitValue() == 0, "child exit " + child.exitValue());
+                try {
+                    Path artifact = directory.resolve("code.bin"); Files.write(artifact, new byte[]{1, 2, 3});
+                    CodeIdentity original = CodeIdentities.hashFiles(Collections.singletonMap("code", artifact), "config", QuerySpec.RULE_VERSION);
+                    Files.write(artifact, new byte[]{1, 2, 4});
+                    check(!original.matchesStrong(CodeIdentities.hashFiles(Collections.singletonMap("code", artifact), "config", QuerySpec.RULE_VERSION)), "content changes");
+                    new FileReceiptStore(directory, 2).write("echo", ReceiptJson.encode(record()));
+                    String javaCommand = Paths.get(System.getProperty("java.home"), "bin", System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java").toString();
+                    Process child = new ProcessBuilder(javaCommand, "-cp", System.getProperty("java.class.path"), DiagnosticsContractTest.class.getName(),
+                            "--child", directory.toString(), "echo").redirectErrorStream(true).redirectOutput(directory.resolve("child.log").toFile()).start();
+                    if (!child.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                        child.destroyForcibly();
+                        child.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
+                        throw new AssertionError("child timeout");
+                    }
+                    check(child.exitValue() == 0, "child exit " + child.exitValue());
+                } finally {
+                    deleteRecursively(directory);
+                }
+            });
+            run("receipt_json_explain_normal_and_lone_surrogate", () -> {
+                Coverage coverage = new Coverage("java-visible:fixture", true, 3, "complete");
+                ResolutionReceipt receipt = new ResolutionReceipt(
+                        "exact:Target#echo", Selection.EXACT, ResolutionStatus.UNAVAILABLE, coverage,
+                        Collections.singletonList(ECHO), "missing_member", "java.lang.NoSuchMethodException");
+                byte[] encoded = ReceiptJson.explain(receipt);
+                reject(() -> ReceiptJson.decode(encoded));
+                @SuppressWarnings("unchecked")
+                Map<String, Object> parsed = (Map<String, Object>) BoundedJson.decode(encoded);
+                check(Long.valueOf(ResolutionReceipt.SCHEMA_MAJOR).equals(parsed.get("schema_major")), "explain schema major");
+                check("diagnostic_only".equals(parsed.get("record_kind")), "explain record kind");
+                check("exact:Target#echo".equals(parsed.get("query")), "explain query");
+                check("EXACT".equals(parsed.get("selection")), "explain selection");
+                check("UNAVAILABLE".equals(parsed.get("status")), "explain status");
+                check("missing_member".equals(parsed.get("reason")), "explain reason");
+                check("java.lang.NoSuchMethodException".equals(parsed.get("cause_type")), "explain cause type");
+                @SuppressWarnings("unchecked")
+                Map<String, Object> decodedCoverage = (Map<String, Object>) parsed.get("coverage");
+                check("java-visible:fixture".equals(decodedCoverage.get("universe")), "coverage universe");
+                check(Boolean.TRUE.equals(decodedCoverage.get("complete")), "coverage complete");
+                check(Long.valueOf(3L).equals(decodedCoverage.get("inspected")), "coverage inspected");
+                check("complete".equals(decodedCoverage.get("reason")), "coverage reason");
+                List<?> members = (List<?>) parsed.get("members");
+                check(members.size() == 1, "members size");
+                @SuppressWarnings("unchecked")
+                Map<String, Object> member = (Map<String, Object>) members.get(0);
+                check("METHOD".equals(member.get("kind")), "member kind");
+                check(Target.class.getName().equals(member.get("owner")), "member owner");
+                check("echo".equals(member.get("name")), "member name");
+                check("Ljava/lang/String;".equals(member.get("type")), "member type");
+                check(Collections.singletonList("Ljava/lang/String;").equals(member.get("parameters")), "member params");
+
+                ResolutionReceipt nullCause = new ResolutionReceipt(
+                        "q", Selection.UNIQUE, ResolutionStatus.NOT_FOUND_IN_VISIBLE_UNIVERSE,
+                        new Coverage("u", false, 0, "r"), Collections.emptyList(), "absent", null);
+                @SuppressWarnings("unchecked")
+                Map<String, Object> parsedNull = (Map<String, Object>) BoundedJson.decode(ReceiptJson.explain(nullCause));
+                check(parsedNull.containsKey("cause_type") && parsedNull.get("cause_type") == null, "null cause type");
+                check(((List<?>) parsedNull.get("members")).isEmpty(), "empty members");
+
+                ResolutionReceipt highSurrogate = new ResolutionReceipt(
+                        "q", Selection.UNIQUE, ResolutionStatus.UNAVAILABLE,
+                        new Coverage("u", false, 0, "r"), Collections.emptyList(), "bad\uD800reason", null);
+                byte[] highBytes = ReceiptJson.explain(highSurrogate);
+                check(new String(highBytes, StandardCharsets.UTF_8).contains("\"reason\":\"bad\\ud800reason\""), "lone high surrogate escaped");
+                reject(() -> BoundedJson.decode(highBytes));
+
+                ResolutionReceipt lowSurrogate = new ResolutionReceipt(
+                        "q", Selection.UNIQUE, ResolutionStatus.UNAVAILABLE,
+                        new Coverage("u", false, 0, "r"), Collections.emptyList(), "bad\uDC00reason", null);
+                byte[] lowBytes = ReceiptJson.explain(lowSurrogate);
+                check(new String(lowBytes, StandardCharsets.UTF_8).contains("\"reason\":\"bad\\udc00reason\""), "lone low surrogate escaped");
+                reject(() -> BoundedJson.decode(lowBytes));
+            });
+            run("persistent_resolutions_restore_statuses_and_argument_guards", () -> {
+                MemoryReceiptStore store = new MemoryReceiptStore(4);
+                store.write("echo", ReceiptJson.encode(record()));
+                store.write("bad-required", ReceiptJson.encode(new StoredResolution(IDENTITY, ECHO, POLICY, Modifier.STATIC, 0)));
+                store.write("bad-forbidden", ReceiptJson.encode(new StoredResolution(IDENTITY, ECHO, POLICY, 0, Modifier.PUBLIC)));
+
+                try (CodeScope scope = CodeScope.open(Target.class.getClassLoader())) {
+                    reject(NullPointerException.class, () -> PersistentResolutions.restore(null, "echo", IDENTITY, POLICY, Target.class.getClassLoader(), scope));
+                    reject(NullPointerException.class, () -> PersistentResolutions.restore(store, "echo", IDENTITY, POLICY, Target.class.getClassLoader(), null));
+
+                    Thread.currentThread().interrupt();
+                    try {
+                        PersistentResolutions.LoadResult cancelled = PersistentResolutions.restore(
+                                store, "echo", IDENTITY, POLICY, Target.class.getClassLoader(), scope);
+                        check(cancelled.status() == PersistentResolutions.Status.CANCELLED, "interrupted cancelled");
+                        check(Thread.currentThread().isInterrupted(), "interrupted retained");
+                    } finally {
+                        Thread.interrupted();
+                    }
+
+                    PersistentResolutions.LoadResult badRequired = PersistentResolutions.restore(
+                            store, "bad-required", IDENTITY, POLICY, Target.class.getClassLoader(), scope);
+                    check(badRequired.status() == PersistentResolutions.Status.UNAVAILABLE, "required modifier unavailable");
+                    check("independent_validation_MISMATCH".equals(badRequired.reason()), "required modifier reason");
+
+                    PersistentResolutions.LoadResult badForbidden = PersistentResolutions.restore(
+                            store, "bad-forbidden", IDENTITY, POLICY, Target.class.getClassLoader(), scope);
+                    check(badForbidden.status() == PersistentResolutions.Status.UNAVAILABLE, "forbidden modifier unavailable");
+                    check("independent_validation_MISMATCH".equals(badForbidden.reason()), "forbidden modifier reason");
+                }
+
+                final CodeScope[] holder = new CodeScope[1];
+                final boolean[] triggered = new boolean[1];
+                ClassLoader closingLoader = new ClassLoader(Target.class.getClassLoader()) {
+                    @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                        Class<?> loaded = super.loadClass(name, resolve);
+                        if (name.equals(Target.class.getName()) && holder[0] != null && !triggered[0]) {
+                            triggered[0] = true;
+                            holder[0].close();
+                        }
+                        return loaded;
+                    }
+                };
+                try (CodeScope scope = CodeScope.open(closingLoader)) {
+                    holder[0] = scope;
+                    PersistentResolutions.LoadResult stale = PersistentResolutions.restore(
+                            store, "echo", IDENTITY, POLICY, closingLoader, scope);
+                    check(triggered[0], "closing loader triggered");
+                    check(stale.status() == PersistentResolutions.Status.STALE_IDENTITY, "resolve stale mapped");
+                    check(stale.resolution().isPresent(), "stale resolution present");
+                    check(stale.resolution().get().status() == ResolutionStatus.STALE, "core resolution stale");
+                    check("scope_closed".equals(stale.reason()), "stale scope_closed reason");
+                }
+            });
+            run("bounded_json_strings_surrogates_and_node_limits", () -> {
+                String plain = "plain-ascii-12345";
+                check(plain.equals(BoundedJson.decode(BoundedJson.encode(plain))), "plain roundtrip");
+                check("plain".equals(BoundedJson.decode("\"plain\"".getBytes(StandardCharsets.UTF_8))), "plain literal decode");
+
+                String escaped = "quote\"slash\\ctrl\b\f\n\r\t\u0001\u001fcjk\u4e2d";
+                check(escaped.equals(BoundedJson.decode(BoundedJson.encode(escaped))), "escaped roundtrip");
+                check("\"\\/\b\f\n\r\tA".equals(BoundedJson.decode("\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\"".getBytes(StandardCharsets.UTF_8))), "escape decode");
+
+                String plain8192 = repeat('a', 8192);
+                check(plain8192.equals(BoundedJson.decode(BoundedJson.encode(plain8192))), "plain 8192");
+                reject(() -> BoundedJson.encode(repeat('a', 8193)));
+                reject(() -> BoundedJson.decode(("\"" + repeat('a', 8193) + "\"").getBytes(StandardCharsets.UTF_8)));
+
+                String escaped8192 = "\n" + repeat('a', 8191);
+                check(escaped8192.equals(BoundedJson.decode(BoundedJson.encode(escaped8192))), "escaped 8192");
+                reject(() -> BoundedJson.encode("\n" + repeat('a', 8192)));
+                reject(() -> BoundedJson.decode(("\"\\n" + repeat('a', 8192) + "\"").getBytes(StandardCharsets.UTF_8)));
+
+                for (String badUnicode : Arrays.asList(
+                        "\"\\u\uff10\uff10\uff14\uff11\"",
+                        "\"\\uD83D\"",
+                        "\"\\uDE00\"",
+                        "\"\\uD83D\\u0041\"",
+                        "\"\\uD83Da\"",
+                        "\"\\uD83Dabcdef\"")) {
+                    reject(() -> BoundedJson.decode(badUnicode.getBytes(StandardCharsets.UTF_8)));
+                }
+
+                String emoji = "\uD83D\uDE00";
+                byte[] emojiBytes = BoundedJson.encode(emoji);
+                check(emoji.equals(BoundedJson.decode(emojiBytes)), "surrogate pair roundtrip");
+
+                String pairAtLimit = repeat('a', 8190) + emoji;
+                check(pairAtLimit.equals(BoundedJson.decode(BoundedJson.encode(pairAtLimit))), "surrogate pair 8192");
+                reject(() -> BoundedJson.encode(repeat('a', 8191) + emoji));
+                reject(() -> BoundedJson.decode(("\"" + repeat('a', 8191) + "\\uD83D\\uDE00\"").getBytes(StandardCharsets.UTF_8)));
+
+                Map<String, Object> atNodeLimit = new LinkedHashMap<>();
+                for (int i = 0; i < 4095; i++) atNodeLimit.put("k" + i, 0);
+                byte[] mapBytes = BoundedJson.encode(atNodeLimit);
+                Map<?, ?> decodedMap = (Map<?, ?>) BoundedJson.decode(mapBytes);
+                check(decodedMap.size() == 4095, "4096 value nodes with 4095 keys");
+
+                String overNodeLimitJson = new String(mapBytes, StandardCharsets.UTF_8);
+                overNodeLimitJson = overNodeLimitJson.substring(0, overNodeLimitJson.length() - 1) + ",\"k4095\":0}";
+                String finalOverNodeLimitJson = overNodeLimitJson;
+                reject(() -> BoundedJson.decode(finalOverNodeLimitJson.getBytes(StandardCharsets.UTF_8)));
+                atNodeLimit.put("k4095", 0);
+                reject(() -> BoundedJson.encode(atNodeLimit));
+            });
+            run("stores_validate_keys_capacity_nulls_and_size_bounds", () -> {
+                reject(() -> new MemoryReceiptStore(0));
+                reject(() -> new MemoryReceiptStore(10001));
+                MemoryReceiptStore memory = new MemoryReceiptStore(2);
+                for (String badKey : Arrays.asList("\uD800", "\uDC00")) {
+                    reject(() -> memory.read(badKey));
+                    reject(() -> memory.write(badKey, new byte[]{1}));
+                }
+                String emoji = "\uD83D\uDE00";
+                memory.write(emoji, new byte[]{1, 2});
+                memory.write("?", new byte[]{3, 4});
+                check(Arrays.equals(new byte[]{1, 2}, memory.read(emoji).get()), "memory emoji value");
+                check(Arrays.equals(new byte[]{3, 4}, memory.read("?").get()), "memory question value");
+                reject(NullPointerException.class, () -> memory.write("ok", null));
+                reject(() -> memory.write("big", new byte[BoundedJson.MAX_BYTES + 1]));
+
+                Path directory = Files.createTempDirectory(output.toAbsolutePath().getParent(), "store-bounds-");
+                try {
+                    reject(() -> new FileReceiptStore(directory, 0));
+                    reject(() -> new FileReceiptStore(directory, 10001));
+                    FileReceiptStore file = new FileReceiptStore(directory, 2);
+                    check(!file.read("missing").isPresent(), "file store miss");
+                    for (String badKey : Arrays.asList("\uD800", "\uDC00")) {
+                        reject(() -> file.read(badKey));
+                        reject(() -> file.write(badKey, new byte[]{1}));
+                    }
+                    file.write(emoji, new byte[]{1, 2});
+                    file.write("?", new byte[]{3, 4});
+                    check(Arrays.equals(new byte[]{1, 2}, file.read(emoji).get()), "file emoji value");
+                    check(Arrays.equals(new byte[]{3, 4}, file.read("?").get()), "file question value");
+                    reject(NullPointerException.class, () -> file.write("ok", null));
+                    reject(IOException.class, () -> file.write("big", new byte[BoundedJson.MAX_BYTES + 1]));
+                } finally {
+                    deleteRecursively(directory);
+                }
+            });
+            run("file_store_exact_limit_corrupt_oversize_rescan_and_symlink", () -> {
+                Path root = Files.createTempDirectory(output.toAbsolutePath().getParent(), "file-store-edge-");
+                try {
+                    Path exactDir = root.resolve("exact");
+                    FileReceiptStore exactStore = new FileReceiptStore(exactDir, 2);
+                    byte[] small = "{}".getBytes(StandardCharsets.UTF_8);
+                    byte[] exact = Arrays.copyOf(small, BoundedJson.MAX_BYTES);
+                    Arrays.fill(exact, small.length, exact.length, (byte) ' ');
+                    exactStore.write("exact", exact);
+                    byte[] loaded = exactStore.read("exact").get();
+                    check(loaded.length == BoundedJson.MAX_BYTES, "exact 65536 length");
+                    check(Arrays.equals(exact, loaded), "exact 65536 bytes");
+                    check(BoundedJson.decode(loaded) instanceof Map, "exact 65536 json decodes");
+
+                    Path corruptFile = exactDir.resolve(CodeIdentities.sha256("corrupt".getBytes(StandardCharsets.UTF_8)) + ".json");
+                    Files.write(corruptFile, new byte[BoundedJson.MAX_BYTES + 1]);
+                    reject(IOException.class, () -> exactStore.read("corrupt"));
+
+                    Path rescanDir = root.resolve("rescan");
+                    FileReceiptStore rescanStore = new FileReceiptStore(rescanDir, 2);
+                    rescanStore.write("k1", new byte[]{'{', '}'});
+                    rescanStore.write("k2", new byte[]{'{', '}'});
+                    rescanStore.write("k1", new byte[]{'[', ']'});
+                    check(Arrays.equals(new byte[]{'[', ']'}, rescanStore.read("k1").get()), "overwrite existing succeeded");
+                    IOException capError = reject(IOException.class, () -> rescanStore.write("k3", new byte[]{'{', '}'}));
+                    check("store capacity reached".equals(capError.getMessage()), "capacity reached message");
+                    Path k2File = rescanDir.resolve(CodeIdentities.sha256("k2".getBytes(StandardCharsets.UTF_8)) + ".json");
+                    check(Files.deleteIfExists(k2File), "deleted k2 json");
+                    rescanStore.write("k3", new byte[]{'{', '}'});
+                    check(rescanStore.read("k3").isPresent(), "rescan admitted k3");
+                    check(!rescanStore.read("k2").isPresent(), "k2 absent after deletion");
+
+                    Path symDir = root.resolve("symlink");
+                    FileReceiptStore symStore = new FileReceiptStore(symDir, 2);
+                    Path outside = root.resolve("outside.json");
+                    Files.write(outside, new byte[]{'{', '}'});
+                    Path symFile = symDir.resolve(CodeIdentities.sha256("sym".getBytes(StandardCharsets.UTF_8)) + ".json");
+                    boolean fileLinked = false;
+                    try {
+                        Files.createSymbolicLink(symFile, outside);
+                        fileLinked = true;
+                    } catch (UnsupportedOperationException | SecurityException | IOException unavailable) {
+                    }
+                    if (fileLinked) {
+                        reject(IOException.class, () -> symStore.write("sym", new byte[]{'{', '}'}));
+                        reject(IOException.class, () -> symStore.read("sym"));
+                    }
+
+                    Path dirLink = root.resolve("dir-link");
+                    boolean dirLinked = false;
+                    try {
+                        Files.createSymbolicLink(dirLink, symDir);
+                        dirLinked = true;
+                    } catch (UnsupportedOperationException | SecurityException | IOException unavailable) {
+                    }
+                    if (dirLinked) {
+                        reject(IOException.class, () -> new FileReceiptStore(dirLink, 1));
+                    }
+                } finally {
+                    deleteRecursively(root);
+                }
+            });
+            run("code_identities_hash_files_interruption_prevalidation_and_reuse", () -> {
+                Path directory = Files.createTempDirectory(output.toAbsolutePath().getParent(), "hash-files-");
+                try {
+                    Path missing = directory.resolve("does-not-exist.bin");
+                    Map<String, Path> singleMissing = Collections.singletonMap("a", missing);
+                    reject(NullPointerException.class, () -> CodeIdentities.hashFiles(null, "cfg", QuerySpec.RULE_VERSION));
+                    reject(() -> CodeIdentities.hashFiles(Collections.emptyMap(), "cfg", QuerySpec.RULE_VERSION));
+                    reject(NullPointerException.class, () -> CodeIdentities.hashFiles(singleMissing, null, QuerySpec.RULE_VERSION));
+                    reject(() -> CodeIdentities.hashFiles(singleMissing, "", QuerySpec.RULE_VERSION));
+                    reject(() -> CodeIdentities.hashFiles(singleMissing, repeat('c', 4097), QuerySpec.RULE_VERSION));
+                    reject(NullPointerException.class, () -> CodeIdentities.hashFiles(singleMissing, "cfg", null));
+                    reject(() -> CodeIdentities.hashFiles(singleMissing, "cfg", ""));
+                    reject(() -> CodeIdentities.hashFiles(singleMissing, "cfg", repeat('r', 4097)));
+                    reject(NullPointerException.class, () -> CodeIdentities.hashFiles(Collections.singletonMap(null, missing), "cfg", QuerySpec.RULE_VERSION));
+                    reject(() -> CodeIdentities.hashFiles(Collections.singletonMap("", missing), "cfg", QuerySpec.RULE_VERSION));
+                    reject(NullPointerException.class, () -> CodeIdentities.hashFiles(Collections.singletonMap("a", null), "cfg", QuerySpec.RULE_VERSION));
+                    reject(IOException.class, () -> CodeIdentities.hashFiles(singleMissing, "cfg", QuerySpec.RULE_VERSION));
+
+                    Path empty = directory.resolve("empty.bin");
+                    Files.write(empty, new byte[0]);
+                    Thread.currentThread().interrupt();
+                    try {
+                        reject(InterruptedIOException.class, () -> CodeIdentities.hashFiles(Collections.singletonMap("empty", empty), "cfg", QuerySpec.RULE_VERSION));
+                        check(Thread.currentThread().isInterrupted(), "hashFiles retains interrupt");
+                    } finally {
+                        Thread.interrupted();
+                    }
+
+                    Path fileA = directory.resolve("a.bin");
+                    byte[] dataA = "alpha".getBytes(StandardCharsets.UTF_8);
+                    Files.write(fileA, dataA);
+                    Path fileB = directory.resolve("b.bin");
+                    byte[] dataB = new byte[70000];
+                    for (int i = 0; i < dataB.length; i++) dataB[i] = (byte) (i * 31 + 7);
+                    Files.write(fileB, dataB);
+                    Path fileC = directory.resolve("c.bin");
+                    Files.write(fileC, new byte[0]);
+
+                    CodeIdentity idA = CodeIdentities.hashFiles(Collections.singletonMap("a", fileA), "cfg", QuerySpec.RULE_VERSION);
+                    CodeIdentity idB = CodeIdentities.hashFiles(Collections.singletonMap("b", fileB), "cfg", QuerySpec.RULE_VERSION);
+                    CodeIdentity idC = CodeIdentities.hashFiles(Collections.singletonMap("c", fileC), "cfg", QuerySpec.RULE_VERSION);
+
+                    Map<String, Path> order1 = new LinkedHashMap<>();
+                    order1.put("c", fileC);
+                    order1.put("a", fileA);
+                    order1.put("b", fileB);
+                    Map<String, Path> order2 = new LinkedHashMap<>();
+                    order2.put("b", fileB);
+                    order2.put("c", fileC);
+                    order2.put("a", fileA);
+
+                    CodeIdentity multi1 = CodeIdentities.hashFiles(order1, "cfg", QuerySpec.RULE_VERSION);
+                    CodeIdentity multi2 = CodeIdentities.hashFiles(order2, "cfg", QuerySpec.RULE_VERSION);
+                    check(multi1.artifacts().get("a").equals(idA.artifacts().get("a")), "digest reuse a");
+                    check(multi1.artifacts().get("b").equals(idB.artifacts().get("b")), "digest reuse b");
+                    check(multi1.artifacts().get("c").equals(idC.artifacts().get("c")), "digest reuse c");
+                    check(multi1.artifacts().get("a").equals(CodeIdentities.sha256(dataA)), "sha256 a");
+                    check(multi1.artifacts().get("b").equals(CodeIdentities.sha256(dataB)), "sha256 b");
+                    check(multi1.artifacts().get("c").equals(CodeIdentities.sha256(new byte[0])), "sha256 c");
+                    check(multi1.matchesStrong(multi2), "multi-file order independent");
+                    check(multi1.fingerprint().equals(multi2.fingerprint()), "multi-file fingerprint deterministic");
+                } finally {
+                    deleteRecursively(directory);
+                }
+            });
+            run("independent_verifier_kinds_modifiers_and_finite_universe", () -> {
+                ClassLoader loader = MultiFixture.class.getClassLoader();
+                MemberDescriptor field = MemberDescriptor.field(Target.class.getName(), "number", "I");
+                MemberDescriptor wrongFieldType = MemberDescriptor.field(Target.class.getName(), "number", "J");
+                MemberDescriptor missingField = MemberDescriptor.field(Target.class.getName(), "absent", "I");
+                MemberDescriptor ctorNone = MemberDescriptor.constructor(MultiFixture.class.getName());
+                MemberDescriptor ctorInt = MemberDescriptor.constructor(MultiFixture.class.getName(), "I");
+                MemberDescriptor wrongCtor = MemberDescriptor.constructor(MultiFixture.class.getName(), "Ljava/lang/String;");
+                MemberDescriptor alpha = MemberDescriptor.method(MultiFixture.class.getName(), "alpha", "I");
+                MemberDescriptor beta = MemberDescriptor.method(MultiFixture.class.getName(), "beta", "Ljava/lang/String;", "I", "[Ljava/lang/String;");
+                MemberDescriptor wrongBeta = MemberDescriptor.method(MultiFixture.class.getName(), "beta", "Ljava/lang/String;", "I", "[Ljava/lang/Object;");
+                MemberDescriptor singleField = MemberDescriptor.field(SingleFieldFixture.class.getName(), "only", "I");
+                MemberDescriptor wrongSingleField = MemberDescriptor.field(SingleFieldFixture.class.getName(), "only", "J");
+                MemberDescriptor first = MemberDescriptor.field(MultiFixture.class.getName(), "first", "I");
+                MemberDescriptor second = MemberDescriptor.field(MultiFixture.class.getName(), "second", "Ljava/lang/String;");
+
+                check(IndependentVerifier.verify(loader, ECHO, Modifier.PUBLIC, Modifier.STATIC) == IndependentVerifier.Status.VERIFIED, "method verified");
+                check(IndependentVerifier.verify(loader, beta, Modifier.PUBLIC, Modifier.STATIC) == IndependentVerifier.Status.VERIFIED, "array method verified");
+                check(IndependentVerifier.verify(loader, wrongBeta, 0, 0) == IndependentVerifier.Status.MISMATCH, "method mismatch");
+                check(IndependentVerifier.verify(loader, ECHO, Modifier.STATIC, 0) == IndependentVerifier.Status.MISMATCH, "method required mod mismatch");
+                check(IndependentVerifier.verify(loader, ECHO, 0, Modifier.PUBLIC) == IndependentVerifier.Status.MISMATCH, "method forbidden mod mismatch");
+
+                check(IndependentVerifier.verify(loader, field, Modifier.PUBLIC, Modifier.FINAL | Modifier.STATIC) == IndependentVerifier.Status.VERIFIED, "field verified");
+                check(IndependentVerifier.verify(loader, wrongFieldType, 0, 0) == IndependentVerifier.Status.MISMATCH, "field type mismatch");
+                check(IndependentVerifier.verify(loader, missingField, 0, 0) == IndependentVerifier.Status.MISMATCH, "field name mismatch");
+                check(IndependentVerifier.verify(loader, field, Modifier.FINAL, 0) == IndependentVerifier.Status.MISMATCH, "field required mod mismatch");
+                check(IndependentVerifier.verify(loader, field, 0, Modifier.PUBLIC) == IndependentVerifier.Status.MISMATCH, "field forbidden mod mismatch");
+
+                check(IndependentVerifier.verify(loader, ctorNone, Modifier.PUBLIC, Modifier.PRIVATE) == IndependentVerifier.Status.VERIFIED, "ctor0 verified");
+                check(IndependentVerifier.verify(loader, ctorInt, Modifier.PUBLIC, Modifier.STATIC) == IndependentVerifier.Status.VERIFIED, "ctor1 verified");
+                check(IndependentVerifier.verify(loader, wrongCtor, 0, 0) == IndependentVerifier.Status.MISMATCH, "ctor mismatch");
+                check(IndependentVerifier.verify(loader, ctorNone, Modifier.PROTECTED, 0) == IndependentVerifier.Status.MISMATCH, "ctor required mod mismatch");
+                check(IndependentVerifier.verify(loader, ctorNone, 0, Modifier.PUBLIC) == IndependentVerifier.Status.MISMATCH, "ctor forbidden mod mismatch");
+
+                MemberDescriptor absentClass = MemberDescriptor.method("io.github.jichuo1.meguviz.ref.diagnostics.MissingFixtureClass", "x", "V");
+                check(IndependentVerifier.verify(loader, absentClass, 0, 0) == IndependentVerifier.Status.UNAVAILABLE, "missing class unavailable");
+
+                check(IndependentVerifier.verifyFiniteUniverse(EmptyFixture.class, MemberKind.METHOD, Collections.emptyList()) == IndependentVerifier.Status.VERIFIED, "zero methods");
+                check(IndependentVerifier.verifyFiniteUniverse(EmptyFixture.class, MemberKind.FIELD, Collections.emptyList()) == IndependentVerifier.Status.VERIFIED, "zero fields");
+                check(IndependentVerifier.verifyFiniteUniverse(EmptyFixture.class, MemberKind.METHOD, Collections.singletonList(alpha)) == IndependentVerifier.Status.MISMATCH, "zero vs one");
+
+                check(IndependentVerifier.verifyFiniteUniverse(SingleFieldFixture.class, MemberKind.FIELD, Collections.singletonList(singleField)) == IndependentVerifier.Status.VERIFIED, "single field verified");
+                check(IndependentVerifier.verifyFiniteUniverse(SingleFieldFixture.class, MemberKind.FIELD, Collections.singletonList(wrongSingleField)) == IndependentVerifier.Status.MISMATCH, "single field mismatch");
+                reject(NullPointerException.class, () -> IndependentVerifier.verifyFiniteUniverse(SingleFieldFixture.class, MemberKind.FIELD, Collections.singletonList(null)));
+                check(IndependentVerifier.verifyFiniteUniverse(EmptyFixture.class, MemberKind.CONSTRUCTOR,
+                        Collections.singletonList(MemberDescriptor.constructor(EmptyFixture.class.getName()))) == IndependentVerifier.Status.VERIFIED, "single ctor verified");
+
+                check(IndependentVerifier.verifyFiniteUniverse(MultiFixture.class, MemberKind.METHOD, Arrays.asList(beta, alpha)) == IndependentVerifier.Status.VERIFIED, "multi method reversed");
+                check(IndependentVerifier.verifyFiniteUniverse(MultiFixture.class, MemberKind.METHOD, Arrays.asList(alpha, alpha)) == IndependentVerifier.Status.MISMATCH, "duplicate method multiset mismatch");
+                check(IndependentVerifier.verifyFiniteUniverse(MultiFixture.class, MemberKind.METHOD, Arrays.asList(alpha, wrongBeta)) == IndependentVerifier.Status.MISMATCH, "multi method wrong entry");
+                check(IndependentVerifier.verifyFiniteUniverse(MultiFixture.class, MemberKind.METHOD, Collections.singletonList(alpha)) == IndependentVerifier.Status.MISMATCH, "multi method wrong size");
+                reject(NullPointerException.class, () -> IndependentVerifier.verifyFiniteUniverse(MultiFixture.class, MemberKind.METHOD, Arrays.asList(alpha, null)));
+
+                check(IndependentVerifier.verifyFiniteUniverse(MultiFixture.class, MemberKind.FIELD, Arrays.asList(second, first)) == IndependentVerifier.Status.VERIFIED, "multi field reversed");
+                check(IndependentVerifier.verifyFiniteUniverse(MultiFixture.class, MemberKind.FIELD, Arrays.asList(first, first)) == IndependentVerifier.Status.MISMATCH, "duplicate field multiset mismatch");
+                check(IndependentVerifier.verifyFiniteUniverse(MultiFixture.class, MemberKind.CONSTRUCTOR, Arrays.asList(ctorInt, ctorNone)) == IndependentVerifier.Status.VERIFIED, "multi ctor reversed");
+                check(IndependentVerifier.verifyFiniteUniverse(MultiFixture.class, MemberKind.CONSTRUCTOR, Arrays.asList(ctorNone, ctorNone)) == IndependentVerifier.Status.MISMATCH, "duplicate ctor multiset mismatch");
+            });
+            run("stored_resolution_query_fingerprint_cached_sha256", () -> {
+                StoredResolution resolution = record();
+                String first = resolution.queryFingerprint();
+                String second = resolution.queryFingerprint();
+                check(first == second, "fingerprint instance cached");
+                check(first.equals(second), "fingerprint equal");
+                check(first.length() == 64, "sha256 length");
+                for (int i = 0; i < first.length(); i++) {
+                    char c = first.charAt(i);
+                    check((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'), "lowercase hex");
+                }
+                check(first.equals(record().queryFingerprint()), "equal across instances");
+                StoredResolution differentModifiers = new StoredResolution(IDENTITY, ECHO, POLICY, Modifier.PUBLIC, 0);
+                check(!first.equals(differentModifiers.queryFingerprint()), "modifiers included in fingerprint");
             });
             Files.write(output, ("<testsuite name=\"DiagnosticsContractTest\" tests=\"" + tests + "\" failures=\"0\" errors=\"0\" skipped=\"0\">" + cases + "</testsuite>\n").getBytes(StandardCharsets.UTF_8));
             System.out.println("DiagnosticsContractTest: " + tests + " tests passed");
@@ -163,5 +591,35 @@ public final class DiagnosticsContractTest {
     private static void run(String name, Checked action) throws Exception { action.run(); tests++; cases.append("<testcase name=\"").append(name).append("\"/>"); }
     private static void check(boolean condition, String detail) { if (!condition) throw new AssertionError(detail); }
     private static void reject(Checked action) throws Exception { try { action.run(); throw new AssertionError("expected rejection"); } catch (IllegalArgumentException expected) { } }
+    private static <T extends Throwable> T reject(Class<T> type, Checked action) throws Exception {
+        try {
+            action.run();
+            throw new AssertionError("expected " + type.getSimpleName());
+        } catch (Throwable failure) {
+            if (type.isInstance(failure)) return type.cast(failure);
+            throw new AssertionError("expected " + type.getSimpleName() + " but got " + failure, failure);
+        }
+    }
+    private static String repeat(char c, int count) {
+        char[] chars = new char[count];
+        Arrays.fill(chars, c);
+        return new String(chars);
+    }
+    private static void deleteRecursively(Path directory) throws IOException {
+        if (directory == null || !Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) return;
+        try (Stream<Path> walk = Files.walk(directory)) {
+            List<Path> paths = walk.sorted(Comparator.reverseOrder()).collect(Collectors.toList());
+            IOException failure = null;
+            for (Path path : paths) {
+                try {
+                    Files.deleteIfExists(path);
+                } catch (IOException e) {
+                    if (failure == null) failure = e;
+                    else failure.addSuppressed(e);
+                }
+            }
+            if (failure != null) throw failure;
+        }
+    }
     private static String escape(String value) { return value.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;"); }
 }
