@@ -2,7 +2,7 @@
 
 ## 工具链
 
-- JDK 17；Gradle Wrapper 固定为 `9.9.4`，默认启用 Gradle Configuration Cache（`org.gradle.configuration-cache=true`）。
+- JDK 17；Gradle Wrapper 固定为 `9.9.4`，默认启用 Gradle Configuration Cache（`org.gradle.configuration-cache=true`）。Android 模式的 `samples:android-consumer` 依赖同一次构建先发布到 `build/local-maven/` 的制品，存储配置缓存会提前解析它们，因此涉及该样本的命令需加 `--no-configuration-cache`。
 - JVM 模式不要求 Android SDK。
 - Android 模式使用 AGP `9.5.3`、Kotlin `2.5.0`、SDK `platforms;android-37.2` 与 `build-tools;37.0.0`。CI 固定了 SDK 命令行工具版本：`ubuntu-latest` 执行完整 Android/打包/变异门禁（显式传 `-Pmeguviz.python=python3`），`windows-latest` 执行 `verifyHost` 与变异检查回归。
 
@@ -15,10 +15,10 @@
 bash gradlew verifyHost --build-cache --no-daemon
 
 # 增加 Android 库 lint 与 R8 消费应用构建
-bash gradlew -Pmeguviz.profile=android verifyHost verifyAndroid --build-cache --no-daemon
+bash gradlew -Pmeguviz.profile=android verifyHost verifyAndroid --no-configuration-cache --build-cache --no-daemon
 
 # 验证后生成三个模块的 Maven 制品、源码包及校验和
-bash gradlew -Pmeguviz.profile=android packageRelease --build-cache --no-daemon
+bash gradlew -Pmeguviz.profile=android packageRelease --no-configuration-cache --build-cache --no-daemon
 
 # 主机 JMH 微基准（默认不纳入构建，不发布，不属于 verifyHost）
 bash gradlew -Pmeguviz.benchmarks=true :benchmark-jvm:jmh -Pjmh.include=InvokeBenchmark "-Pjmh.args=-f 2 -wi 3 -i 5 -w 1s -r 1s -prof gc"

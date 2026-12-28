@@ -33,7 +33,7 @@ jobs:
           packages: 'platforms;android-37.2 build-tools;37.0.0'
           log-accepted-android-sdk-licenses: false
       - name: Verify and package once
-        run: bash gradlew -Pmeguviz.profile=android -Pmeguviz.python=python3 packageRelease --build-cache --no-daemon --console=plain
+        run: bash gradlew -Pmeguviz.profile=android -Pmeguviz.python=python3 packageRelease --no-configuration-cache --build-cache --no-daemon --console=plain
       - name: Publish same tested bytes to Maven and GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

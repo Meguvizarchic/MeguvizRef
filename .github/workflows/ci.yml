@@ -31,7 +31,7 @@ jobs:
           packages: 'platforms;android-37.2 build-tools;37.0.0'
           log-accepted-android-sdk-licenses: false
       - name: Contracts, consumers, ABI, Android lint/R8/test APK, and release package verification
-        run: bash gradlew -Pmeguviz.profile=android -Pmeguviz.python=python3 packageRelease :samples:android-consumer:assembleReleaseAndroidTest --build-cache --no-daemon --console=plain
+        run: bash gradlew -Pmeguviz.profile=android -Pmeguviz.python=python3 packageRelease :samples:android-consumer:assembleReleaseAndroidTest --no-configuration-cache --build-cache --no-daemon --console=plain
       - name: Compile optional benchmark and jcstress modules
         run: bash gradlew -Pmeguviz.benchmarks=true -Pmeguviz.jcstress=true :benchmark-jvm:classes :stress-jvm:classes --build-cache --no-daemon --console=plain
       - name: Mutation check
