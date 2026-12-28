@@ -2,17 +2,27 @@ plugins { id("com.android.application") }
 abstract class PrepareDexFixture : Exec() {
     @get:OutputDirectory abstract val outputDirectory: DirectoryProperty
 }
-repositories { maven { url = rootProject.layout.buildDirectory.dir("local-maven").get().asFile.toURI() } }
+repositories {
+    exclusiveContent {
+        forRepository { maven { url = rootProject.layout.buildDirectory.dir("local-maven").get().asFile.toURI() } }
+        filter { includeGroup("io.github.jichuo1.meguviz") }
+    }
+}
 android {
     namespace = "example.meguviz"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
+    buildToolsVersion = "37.0.0"
     enableKotlin = false
     defaultConfig {
         applicationId = "example.meguviz"
         minSdk = 27
         targetSdk = 37
         versionCode = 1
-        versionName = "0.1.0"
+        versionName = project.version.toString()
         testInstrumentationRunner = "example.meguviz.ContractInstrumentation"
         testProguardFiles("test-rules.pro")
     }
@@ -41,6 +51,9 @@ dependencies {
     // Isolated instrumentation benchmark baseline; never part of the application/POM.
     androidTestImplementation("com.highcapable.kavaref:kavaref-core:1.1.1")
     androidTestRuntimeOnly("com.highcapable.kavaref:kavaref-android:1.1.1")
+    constraints {
+        androidTestImplementation("org.jetbrains.kotlin:kotlin-stdlib:2.5.0")
+    }
 }
 dependencyLocking { lockAllConfigurations() }
 tasks.register("releaseDependencyReport") {

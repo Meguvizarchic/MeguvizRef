@@ -12,4 +12,4 @@
 
 期望来自手写完整描述符、独立 `Class.getDeclaredMethods` 结果或明确转换表。Provider 完整性回归刻意只返回一个存在的重载或空候选，确保其 `complete=true` 不能自证唯一/缺失。测试用 Provider 仅用于验证 MeguvizRef SPI。
 
-GC 用例记录 `loaderCollected` 的实际观测，并验证关闭后的计划失效和库持有引用清理；不要求一次 GC 必定回收、不宣称即时类卸载。`fixture-manifest.json` 记录的是 1.0.0 的历史夹具快照，不是当前构建产物的校验清单；当前测试结果以实际 XML 和构建输出为准。
+GC 用例记录 `loaderCollected` 的实际观测，并验证关闭后的计划失效和库持有引用清理；不要求一次 GC 必定回收、不宣称即时类卸载。当前测试结果以实际 XML 和构建输出为准。

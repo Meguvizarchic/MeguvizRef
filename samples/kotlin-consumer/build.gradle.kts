@@ -1,6 +1,10 @@
-plugins { kotlin("jvm") version "2.4.21"; application }
+plugins { kotlin("jvm") version "2.5.0"; application }
+val localRepo = providers.gradleProperty("meguviz.repository").get()
 repositories {
-    maven { url = uri(providers.gradleProperty("meguviz.repository").get()) }
+    exclusiveContent {
+        forRepository { maven { url = uri(localRepo) } }
+        filter { includeGroup("io.github.jichuo1.meguviz") }
+    }
     mavenCentral()
 }
 dependencies { implementation("io.github.jichuo1.meguviz:meguviz-ref-core:${providers.gradleProperty("meguviz.version").get()}") }

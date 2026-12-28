@@ -1,8 +1,8 @@
 pluginManagement {
     repositories { google(); mavenCentral(); gradlePluginPortal() }
     plugins {
-        id("com.android.library") version "9.4.1"
-        id("com.android.application") version "9.4.1"
+        id("com.android.library") version "9.5.3"
+        id("com.android.application") version "9.5.3"
     }
 }
 rootProject.name = "MeguvizRef"

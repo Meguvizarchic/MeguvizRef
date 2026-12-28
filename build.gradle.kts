@@ -19,13 +19,13 @@ allprojects {
                 pom {
                     name.set("MeguvizRef ${project.name}")
                     description.set("Scoped JVM reflection resolution and receiver-free invocation plans")
-                    url.set("https://github.com/jichuo1/MeguvizRef")
+                    url.set("https://github.com/Meguvizarchic/MeguvizRef")
                     licenses { license { name.set("AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict)"); url.set("https://github.com/Meguvizarchic/MeguvizRef/blob/main/LICENSE"); distribution.set("repo") }; license { name.set("Apache 2.0-NC License"); url.set("https://github.com/Meguvizarchic/MeguvizRef/blob/main/LICENSE-APACHENC"); distribution.set("repo") } }
                     developers { developer { id.set("jichuo1"); name.set("jichuo1") } }
                     scm {
-                        url.set("https://github.com/jichuo1/MeguvizRef")
-                        connection.set("scm:git:https://github.com/jichuo1/MeguvizRef.git")
-                        developerConnection.set("scm:git:ssh://git@github.com/jichuo1/MeguvizRef.git")
+                        url.set("https://github.com/Meguvizarchic/MeguvizRef")
+                        connection.set("scm:git:https://github.com/Meguvizarchic/MeguvizRef.git")
+                        developerConnection.set("scm:git:ssh://git@github.com/Meguvizarchic/MeguvizRef.git")
                     }
                 }
             }
@@ -77,11 +77,12 @@ tasks.register<Exec>("verifyHost") {
 }
 tasks.register("verifyAndroid") {
     group = "verification"
-    require(profile.get() == "android" || !gradle.startParameter.taskNames.any { it.endsWith("verifyAndroid") }) { "verifyAndroid requires -Pmeguviz.profile=android" }
+    require(profile.get() == "android" || !gradle.startParameter.taskNames.any { it == "verifyAndroid" || it.endsWith(":verifyAndroid") }) { "verifyAndroid requires -Pmeguviz.profile=android" }
     if (profile.get() == "android") dependsOn(":ref-android:assembleRelease", ":ref-android:lintRelease", ":samples:android-consumer:assembleRelease", ":samples:android-consumer:releaseDependencyReport")
 }
 tasks.register<Exec>("packageRelease") {
     group = "distribution"
+    require(profile.get() == "android" || !gradle.startParameter.taskNames.any { it == "packageRelease" || it.endsWith(":packageRelease") }) { "packageRelease requires -Pmeguviz.profile=android" }
     dependsOn("verifyHost", "verifyAndroid", publishLocal)
     commandLine(python.get(), "tools/package_release.py", "--version", version.toString())
 }
@@ -89,6 +90,7 @@ val centralClean = tasks.register<Delete>("centralClean") { delete(centralStagin
 tasks.register<Zip>("centralBundle") {
     group = "publishing"
     description = "Signed bundle for manual upload to the Central Portal; requires -Pmeguviz.central=true"
+    require(centralRelease || !gradle.startParameter.taskNames.any { it == "centralBundle" || it.endsWith(":centralBundle") }) { "centralBundle requires -Pmeguviz.central=true" }
     dependsOn(centralClean, ":ref-core:publishAllPublicationsToCentralRepository", ":ref-diagnostics:publishAllPublicationsToCentralRepository")
     if (profile.get() == "android") dependsOn(":ref-android:publishAllPublicationsToCentralRepository")
     from(centralStaging)

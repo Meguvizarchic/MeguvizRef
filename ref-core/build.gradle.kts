@@ -16,6 +16,7 @@ tasks.register<JavaExec>("querySpecHashContractTests") {
     classpath = sourceSets.test.get().runtimeClasspath
     mainClass.set("io.github.jichuo1.meguviz.ref.QuerySpecHashContractTest")
     javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(17)) })
+    workingDir = rootProject.projectDir
 }
 tasks.register<JavaExec>("providerDomainContractTests") {
     dependsOn(tasks.testClasses)

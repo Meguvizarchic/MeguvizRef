@@ -13,8 +13,6 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import sys
-import tempfile
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
@@ -96,7 +94,7 @@ def artifacts(version):
                 raise ValueError(f"Missing current artifact {path}")
             result[path.relative_to(ROOT).as_posix()] = sha(path)
         pom = ET.parse(published_artifact(module, version, ".pom"))
-        for dep in pom.findall(".//{*}dependency"):
+        for dep in pom.findall("./{*}dependencies/{*}dependency"):
             group = dep.findtext("{*}groupId", "")
             artifact = dep.findtext("{*}artifactId", "")
             if (group, artifact) != ("io.github.jichuo1.meguviz", "meguviz-ref-core") or module == "core":
@@ -116,12 +114,12 @@ def artifacts(version):
     return result
 
 
-def api_dump(version, update_baseline=False):
+def api_dump(version):
     for module in ("core", "diagnostics"):
         jar = ROOT / f"ref-{module}/build/libs/ref-{module}-{version}.jar"
         with zipfile.ZipFile(jar) as archive:
             classes = sorted(n[:-6].replace("/", ".") for n in archive.namelist() if n.endswith(".class"))
-        raw = subprocess.run(["javap", "-classpath", str(jar), "-public", *classes], capture_output=True, text=True, check=True).stdout
+        raw = subprocess.run(["javap", "-classpath", str(jar), "-public", *classes], capture_output=True, text=True, encoding="utf-8", check=True).stdout
         # Include public nested types and omit non-public implementation/anonymous classes.
         blocks = raw.split("Compiled from ")
         output = "".join("Compiled from " + block for block in blocks if any(line.startswith("public ") for line in block.splitlines()))
@@ -129,10 +127,9 @@ def api_dump(version, update_baseline=False):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(output, encoding="utf-8")
         baseline = ROOT / f"verification/api-baseline/ref-{module}.txt"
-        if update_baseline:
-            baseline.parent.mkdir(parents=True, exist_ok=True)
-            baseline.write_text(output, encoding="utf-8")
-        if baseline.exists() and baseline.read_text(encoding="utf-8") != output:
+        if not baseline.exists():
+            raise RuntimeError(f"Missing frozen API baseline: {baseline}")
+        if baseline.read_text(encoding="utf-8") != output:
             raise ValueError(f"API differs from frozen baseline: {module}; explicit review required")
 
 
@@ -150,11 +147,28 @@ def host(version):
         raise ValueError("Independent Kotlin consumer did not pass on Java17")
     origin = Path(urllib.parse.unquote(urllib.parse.urlparse(consumer["origin"]).path).lstrip("/") if os.name == "nt" else urllib.parse.unquote(urllib.parse.urlparse(consumer["origin"]).path))
     expected = published_artifact("core", version)
-    if not origin.is_file() or sha(origin) != sha(expected):
+    expected_sha = sha(expected)
+    if not origin.is_file() or sha(origin) != expected_sha:
         raise ValueError("Consumer resolved a different or stale Maven artifact")
+    abi_receipt_path = ROOT / "verification/compatibility-clients/receipt.json"
+    if not abi_receipt_path.is_file():
+        raise ValueError(f"Missing ABI compatibility receipt: {abi_receipt_path}")
+    abi_receipt = json.loads(abi_receipt_path.read_text(encoding="utf-8"))
+    abi_tests = abi_receipt.get("tests")
+    if abi_receipt.get("status") != "passed" or not isinstance(abi_tests, int) or isinstance(abi_tests, bool) or abi_tests <= 0:
+        raise ValueError("ABI compatibility receipt did not record passing tests")
+    if abi_receipt.get("artifact_sha256") != expected_sha:
+        raise ValueError("ABI compatibility receipt references a different or stale Maven artifact")
+    abi_manifest_path = ROOT / "verification/compatibility-clients/manifest.json"
+    if not abi_manifest_path.is_file():
+        raise ValueError(f"Missing ABI compatibility manifest: {abi_manifest_path}")
+    abi_manifest = json.loads(abi_manifest_path.read_text(encoding="utf-8"))
+    if abi_receipt.get("clients") != abi_manifest:
+        raise ValueError("ABI compatibility receipt clients do not match manifest.json")
     record = {"status": "passed", "scope": "Java17+ JVM", "source_sha256": source_digest(), "version": version,
               "test_counts": counts, "consumer_tests": consumer["tests"], "kotlin_consumer_tests": kotlin["tests"], "artifacts": artifacts(version),
-              "reports": {p.relative_to(ROOT).as_posix(): sha(p) for p in reports}, "consumer_sha256": sha(consumer_path)}
+              "reports": {p.relative_to(ROOT).as_posix(): sha(p) for p in reports}, "consumer_sha256": sha(consumer_path),
+              "abi_receipt_sha256": sha(abi_receipt_path)}
     record["api_baselines"] = {p.relative_to(ROOT).as_posix(): sha(p) for p in (ROOT / "verification/api-baseline").glob("*.txt")}
     save("verification/host-gate/receipt.json", record)
     print(f"HOST PASSED contract/consumer tests={sum(counts.values()) + consumer['tests'] + kotlin['tests']} source={record['source_sha256']}")
