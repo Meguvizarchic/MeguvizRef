@@ -27,6 +27,8 @@ description: 指导在 Java 17 与 Android API 27+ 工程中接入与迁移 Megu
 
 ## 第 2 阶段：选择模块与接入依赖
 
+`1.2.3` 尚未发布到 Maven Central 时，先确认目标仓库能解析该版本；否则使用 `1.2.0`，并避开标注“1.2.3 起”的 API。
+
 `io.github.jichuo1.meguviz:meguviz-ref-*:1.2.3` 可通过 `meguviz-bom:1.2.3` 或显式坐标引入：
 
 | 适用场景 | 制品坐标（groupId: `io.github.jichuo1.meguviz`） | 依赖边界与要求 |

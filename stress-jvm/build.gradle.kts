@@ -1,5 +1,5 @@
 // Opt-in jcstress tests for CodeScope's admission/close protocol and lock-free cache-hit memo (host JVM only).
-// Not published and not part of verifyHost/CI. Run (see docs/performance.md):
+// Not published and not part of verifyHost; CI runs the quick mode. Run (see docs/performance.md):
 //   bash gradlew -Pmeguviz.jcstress=true :stress-jvm:jcstress "-Pjcstress.args=-m quick"
 plugins { java }
 java { toolchain.languageVersion.set(JavaLanguageVersion.of(17)) }

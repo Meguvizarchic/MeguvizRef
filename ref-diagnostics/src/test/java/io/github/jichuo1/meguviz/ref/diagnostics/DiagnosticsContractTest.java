@@ -239,6 +239,18 @@ public final class DiagnosticsContractTest {
                 check(new String(lowBytes, StandardCharsets.UTF_8).contains("\"reason\":\"bad\\udc00reason\""), "lone low surrogate escaped");
                 reject(() -> BoundedJson.decode(lowBytes));
             });
+            run("receipt_json_explain_exceeds_record_limits", () -> {
+                ResolutionReceipt large = new ResolutionReceipt(
+                        repeat('q', 9000), Selection.ALL, ResolutionStatus.ALL_MATCHES,
+                        new Coverage("u", true, 5000, "complete"), Collections.nCopies(5000, ECHO), "complete", null);
+                byte[] encoded = ReceiptJson.explain(large);
+                String text = new String(encoded, StandardCharsets.UTF_8);
+                check(encoded.length > BoundedJson.MAX_BYTES, "larger than a record");
+                check(text.contains("\"query\":\"" + repeat('q', 9000) + "\""), "long query kept");
+                check(text.split("\"kind\":\"METHOD\"", -1).length == 5001, "every member kept");
+                check(text.endsWith("]}"), "complete document");
+                reject(() -> ReceiptJson.decode(encoded));
+            });
             run("persistent_resolutions_restore_statuses_and_argument_guards", () -> {
                 MemoryReceiptStore store = new MemoryReceiptStore(4);
                 store.write("echo", ReceiptJson.encode(record()));

@@ -171,6 +171,13 @@ def api_dump_android(version):
     dump_jar_api(classes_jar, "android")
 
 
+def check_origin(name, origin, expected_sha):
+    path = urllib.parse.unquote(urllib.parse.urlparse(origin).path)
+    path = Path(path.lstrip("/") if os.name == "nt" else path)
+    if not path.is_file() or sha(path) != expected_sha:
+        raise ValueError(f"{name} consumer resolved a different or stale Maven artifact")
+
+
 def host(version):
     verify_inputs_unchanged()
     reports = [ROOT / f"ref-{m}/build/test-results/contracts/TEST-{m}.xml" for m in ("core", "diagnostics")]
@@ -183,11 +190,9 @@ def host(version):
     kotlin = json.loads(kotlin_path.read_text(encoding="utf-8"))
     if kotlin.get("tests") != 2 or kotlin.get("java") != 17 or kotlin.get("status") != "passed":
         raise ValueError("Independent Kotlin consumer did not pass on Java17")
-    origin = Path(urllib.parse.unquote(urllib.parse.urlparse(consumer["origin"]).path).lstrip("/") if os.name == "nt" else urllib.parse.unquote(urllib.parse.urlparse(consumer["origin"]).path))
-    expected = published_artifact("core", version)
-    expected_sha = sha(expected)
-    if not origin.is_file() or sha(origin) != expected_sha:
-        raise ValueError("Consumer resolved a different or stale Maven artifact")
+    expected_sha = sha(published_artifact("core", version))
+    check_origin("Java", consumer["origin"], expected_sha)
+    check_origin("Kotlin", kotlin["origin"], expected_sha)
     abi_receipt_path = ROOT / "verification/compatibility-clients/receipt.json"
     if not abi_receipt_path.is_file():
         raise ValueError(f"Missing ABI compatibility receipt: {abi_receipt_path}")

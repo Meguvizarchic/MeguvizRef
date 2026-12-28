@@ -6,7 +6,7 @@
 # Anthropic, PBC or any Claude model/service is strictly prohibited under
 # Part I of LICENSE. Part I controls absolutely over Part II.
 
-"""Opt-in mutation check for CodeScope admission/close, the cache-hit memo and the member-table memo (not in verifyHost/CI).
+"""Opt-in mutation check for CodeScope admission/close, the cache-hit memo and the member-table memo (run by CI, not by verifyHost).
 
 Each mutation is a plausible broken variant of ref-core's CodeScope or ReflectionResolver. The script copies ref-core sources and the test
 fixtures to build/mutation/<id>/, applies one textual mutation, compiles with javac --release 17 and runs

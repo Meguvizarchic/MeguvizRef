@@ -21,6 +21,8 @@ fun main() {
         check(plan.call("Meguviz", 4) == "viz")
     }
     Files.createDirectories(Path.of("build"))
-    Files.writeString(Path.of("build/kotlin-consumer.json"), "{\"tests\":2,\"java\":17,\"status\":\"passed\"}")
+    // A URL holds no quote or backslash, so it needs no JSON escaping.
+    val origin = CodeScope::class.java.protectionDomain.codeSource.location
+    Files.writeString(Path.of("build/kotlin-consumer.json"), "{\"tests\":2,\"java\":17,\"status\":\"passed\",\"origin\":\"$origin\"}")
     println("Kotlin independent consumer TESTS=2")
 }

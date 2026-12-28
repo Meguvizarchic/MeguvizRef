@@ -62,7 +62,10 @@ public final class ReceiptJson {
         return record;
     }
 
-    /** Diagnostic export is deliberately distinct from the persistable hint envelope. */
+    /**
+     * Diagnostic export is deliberately distinct from the persistable hint envelope. Its size follows the receipt, so a
+     * large {@code ALL} result can exceed the record limit that {@link #decode} and the receipt stores enforce.
+     */
     public static byte[] explain(ResolutionReceipt receipt) {
         Map<String, Object> json = new LinkedHashMap<>();
         json.put("schema_major", ResolutionReceipt.SCHEMA_MAJOR);
@@ -82,7 +85,7 @@ public final class ReceiptJson {
         List<Object> members = new ArrayList<>();
         for (MemberDescriptor descriptor : receipt.descriptors()) members.add(member(descriptor));
         json.put("members", members);
-        return BoundedJson.encode(json);
+        return BoundedJson.encodeUnbounded(json);
     }
     private static Map<String, Object> identity(CodeIdentity identity) {
         Map<String, Object> json = new LinkedHashMap<>();

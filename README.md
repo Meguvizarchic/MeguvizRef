@@ -40,7 +40,7 @@ public final class Example {
 
 ## 按需选择模块
 
-下表制品使用 groupId `io.github.jichuo1.meguviz`，当前发布版本为 `1.2.3`。
+下表制品使用 groupId `io.github.jichuo1.meguviz`，当前源码版本为 `1.2.3`，尚未发布；Maven Central 上的最新版本是 `1.2.0`，不含上例中的 `exactMethod(Class, ...)` 与 `call1`。
 
 | 制品 | 用途 |
 | --- | --- |

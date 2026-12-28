@@ -39,6 +39,12 @@ final class BoundedJson {
         if (bytes.length > MAX_BYTES) throw invalid("record too large");
         return bytes;
     }
+    /** For output that is never read back as a record: only depth is limited, because the value is already in memory. */
+    static byte[] encodeUnbounded(Object value) {
+        StringBuilder text = new StringBuilder(256);
+        append(text, value, 0, null);
+        return text.toString().getBytes(StandardCharsets.UTF_8);
+    }
 
     private Object value(int depth) {
         if (depth > 16 || ++nodes > 4096) throw invalid("depth or node limit");
@@ -172,19 +178,20 @@ final class BoundedJson {
         return -1;
     }
 
+    /** {@code nodes} counts values against the record limits; null disables every limit except depth. */
     private static void append(StringBuilder out, Object value, int depth, int[] nodes) {
-        if (depth > 16 || ++nodes[0] > 4096 || out.length() > MAX_BYTES) throw invalid("output limit");
+        if (depth > 16 || nodes != null && (++nodes[0] > 4096 || out.length() > MAX_BYTES)) throw invalid("output limit");
         if (value == null || value instanceof Boolean || value instanceof Integer || value instanceof Long) {
             out.append(value);
         } else if (value instanceof String) {
-            appendString(out, (String) value);
+            appendString(out, (String) value, nodes != null);
         } else if (value instanceof Map) {
             out.append('{');
             boolean separator = false;
             for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
                 if (!(entry.getKey() instanceof String)) throw invalid("key must be string");
                 if (separator) out.append(',');
-                appendString(out, (String) entry.getKey());
+                appendString(out, (String) entry.getKey(), nodes != null);
                 out.append(':');
                 append(out, entry.getValue(), depth + 1, nodes);
                 separator = true;
@@ -202,8 +209,8 @@ final class BoundedJson {
         } else throw invalid("unsupported value type");
     }
 
-    private static void appendString(StringBuilder out, String text) {
-        if (text.length() > 8192) throw invalid("string too large");
+    private static void appendString(StringBuilder out, String text, boolean bounded) {
+        if (bounded && text.length() > 8192) throw invalid("string too large");
         out.append('"');
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
@@ -216,7 +223,7 @@ final class BoundedJson {
             } else out.append(c);
         }
         out.append('"');
-        if (out.length() > MAX_BYTES) throw invalid("output limit");
+        if (bounded && out.length() > MAX_BYTES) throw invalid("output limit");
     }
     private void whitespace() {
         while (position < input.length()) {
