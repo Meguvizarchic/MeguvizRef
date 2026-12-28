@@ -23,11 +23,15 @@ public final class ResolutionReceipt {
     public ResolutionReceipt(String querySummary, Selection selection, ResolutionStatus status, Coverage coverage, List<MemberDescriptor> descriptors, String reason, String causeType, InterruptionOrigin interruptionOrigin) {
         this.querySummary = Objects.requireNonNull(querySummary); this.selection = Objects.requireNonNull(selection);
         this.status = Objects.requireNonNull(status); this.coverage = Objects.requireNonNull(coverage);
-        ArrayList<MemberDescriptor> copy = new ArrayList<>(descriptors);
-        for (MemberDescriptor descriptor : copy) Objects.requireNonNull(descriptor);
-        this.descriptors = copy.isEmpty() ? EMPTY_DESCRIPTORS
-                : copy.size() == 1 ? Collections.singletonList(copy.get(0))
-                : Collections.unmodifiableList(copy); this.reason = Objects.requireNonNull(reason); this.causeType = causeType;
+        int count = descriptors.size();
+        if (count == 0) this.descriptors = EMPTY_DESCRIPTORS;
+        else if (count == 1) this.descriptors = Collections.singletonList(Objects.requireNonNull(descriptors.get(0)));
+        else {
+            ArrayList<MemberDescriptor> copy = new ArrayList<>(descriptors);
+            for (MemberDescriptor descriptor : copy) Objects.requireNonNull(descriptor);
+            this.descriptors = Collections.unmodifiableList(copy);
+        }
+        this.reason = Objects.requireNonNull(reason); this.causeType = causeType;
         this.interruptionOrigin = Objects.requireNonNull(interruptionOrigin);
     }
     public String querySummary() { return querySummary; }

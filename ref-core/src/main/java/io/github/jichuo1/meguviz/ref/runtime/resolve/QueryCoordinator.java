@@ -30,7 +30,9 @@ public final class QueryCoordinator<K, V> {
         synchronized (this) {
             if (closed) throw new CancellationException("scope closed");
             flight = flights.get(key);
+            if (flight != null && flight.discard()) { flights.remove(key); flight = null; }
             if (flight == null) {
+                if (flights.size() >= capacity) flights.values().removeIf(Flight::discard);
                 if (flights.size() >= capacity) throw new RejectedExecutionException("single-flight capacity");
                 flight = new Flight<>(current); flights.put(key, flight);
             } else {
@@ -53,12 +55,17 @@ public final class QueryCoordinator<K, V> {
             }
         }
         if (future == null) {
-            V result;
-            try { result = work.get(); }
-            catch (Throwable failure) { CompletableFuture<V> waiting = finish(key, flight); if (waiting != null) waiting.completeExceptionally(failure); throw failure; }
-            CompletableFuture<V> waiting = finish(key, flight);
-            if (waiting != null) waiting.complete(result);
-            return result;
+            try {
+                V result;
+                try { result = work.get(); }
+                catch (Throwable failure) { finish(key, flight, null, failure); throw failure; }
+                finish(key, flight, result, null);
+                return result;
+            } catch (Throwable failure) {
+                // finish itself can fail when the stack is nearly exhausted; a field write needs no further frame.
+                flight.failure = failure; flight.abandoned = true;
+                throw failure;
+            }
         }
         try { return future.get(timeoutMillis, TimeUnit.MILLISECONDS); }
         catch (InterruptedException interrupted) {
@@ -73,20 +80,23 @@ public final class QueryCoordinator<K, V> {
         } finally { synchronized (this) { if (waits != null) waits.remove(current); } }
     }
     /**
-     * Owner completion: removing the flight and reading its future under the monitor means every waiter that attached
-     * gets this outcome, and a later caller starts a new flight.
+     * Owner completion: completing the future and removing the flight under the monitor means every waiter that attached
+     * gets this outcome, and a later caller starts a new flight. The flight is removed last, so if completion fails its
+     * waiters stay reachable for a later caller or close.
      */
-    private CompletableFuture<V> finish(K key, Flight<V> flight) {
+    private void finish(K key, Flight<V> flight, V result, Throwable failure) {
         synchronized (this) {
             flight.done = true;
+            if (flight.future != null) {
+                if (failure == null) flight.future.complete(result); else flight.future.completeExceptionally(failure);
+            }
             if (flights.get(key) == flight) flights.remove(key);
-            return flight.future;
         }
     }
     /** Caller holds the monitor. A waiter of a finished flight is about to run again, so it no longer depends on the owner. */
     private Thread blocker(Thread waiter) {
         Flight<V> flight = waits == null ? null : waits.get(waiter);
-        return flight == null || flight.done ? null : flight.owner;
+        return flight == null || flight.done || flight.abandoned ? null : flight.owner;
     }
     public synchronized void close() {
         closed = true;
@@ -99,6 +109,16 @@ public final class QueryCoordinator<K, V> {
         CompletableFuture<V> future;
         /** Guarded by the coordinator monitor; set when the owner's work has ended. */
         boolean done;
+        /** Set without the monitor once the owner has failed; an entry still mapped then is stale and may be replaced. */
+        volatile boolean abandoned;
+        /** Written before {@link #abandoned}. */
+        Throwable failure;
         Flight(Thread owner) { this.owner = owner; }
+        /** Caller holds the coordinator monitor and unmaps the flight if this returns true; its waiters are released first. */
+        boolean discard() {
+            if (!abandoned) return false;
+            if (future != null) future.completeExceptionally(failure);
+            return true;
+        }
     }
 }

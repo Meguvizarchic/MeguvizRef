@@ -8,7 +8,7 @@
 
 """Opt-in mutation check for CodeScope admission/close, the cache-hit memo and the member-table memo (run by CI, not by verifyHost).
 
-Each mutation is a plausible broken variant of ref-core's CodeScope or ReflectionResolver. The script copies ref-core sources and the test
+Each mutation is a plausible broken variant of ref-core's CodeScope, ReflectionResolver or TypeDescriptor. The script copies ref-core sources and the test
 fixtures to build/mutation/<id>/, applies one textual mutation, compiles with javac --release 17 and runs
 CoreContractTest. A mutation is "caught" when the contract run fails. The unmutated control must pass.
 
@@ -34,42 +34,46 @@ ROOT = Path(__file__).resolve().parents[1]
 SCOPE = "ref-core/src/main/java/io/github/jichuo1/meguviz/ref/scope/CodeScope.java"
 
 RESOLVER = "ref-core/src/main/java/io/github/jichuo1/meguviz/ref/runtime/resolve/ReflectionResolver.java"
+TYPE_DESCRIPTOR = "ref-core/src/main/java/io/github/jichuo1/meguviz/ref/api/descriptor/TypeDescriptor.java"
+COORDINATOR = "ref-core/src/main/java/io/github/jichuo1/meguviz/ref/runtime/resolve/QueryCoordinator.java"
+RECEIPT = "ref-core/src/main/java/io/github/jichuo1/meguviz/ref/api/evidence/ResolutionReceipt.java"
+RESULT = "ref-core/src/main/java/io/github/jichuo1/meguviz/ref/api/result/ResolutionResult.java"
 # (id, description, anchor, replacement[, file[, jcstress test regex]])
 MUTATIONS = [
     ("close-skips-cells", "close sets CLOSING only on the base word and treats every cell as idle",
-     "for (int cell = 1; cell <= CELLS; cell++) if (table.getAndAdd(cell * STRIDE, CLOSING) == 0) idle++;",
+     "for (int cell = 1; cell <= CELLS; cell++) if (table[cell * STRIDE].getAndAdd(CLOSING) == 0) idle++;",
      "idle += CELLS;"),
     ("cells-before-base", "close closes the cells before the base word",
-     "int idle = (admission.getAndAdd(CLOSING) & COUNT) == 0 ? 1 : 0;\n                for (int cell = 1; cell <= CELLS; cell++) if (table.getAndAdd(cell * STRIDE, CLOSING) == 0) idle++;",
-     "int idle = 0;\n                for (int cell = 1; cell <= CELLS; cell++) if (table.getAndAdd(cell * STRIDE, CLOSING) == 0) idle++;\n                if ((admission.getAndAdd(CLOSING) & COUNT) == 0) idle++;"),
+     "int idle = (admission.getAndAdd(CLOSING) & COUNT) == 0 ? 1 : 0;\n                for (int cell = 1; cell <= CELLS; cell++) if (table[cell * STRIDE].getAndAdd(CLOSING) == 0) idle++;",
+     "int idle = 0;\n                for (int cell = 1; cell <= CELLS; cell++) if (table[cell * STRIDE].getAndAdd(CLOSING) == 0) idle++;\n                if ((admission.getAndAdd(CLOSING) & COUNT) == 0) idle++;"),
     ("cell-skips-base-check", "a call on an inflated scope goes to its cell without checking the base word's CLOSING bit",
      "            if (value < 0) throw stale();\n            if ((value & INFLATED) != 0) return admitCell(cells);",
      "            if ((value & INFLATED) != 0) return admitCell(cells);\n            if (value < 0) throw stale();"),
     ("no-close-share", "the hand-off counter omits close's own share",
-     "table.lazySet(PENDING, CELLS + 2);", "table.lazySet(PENDING, CELLS + 1);"),
+     "table[PENDING].lazySet(CELLS + 2);", "table[PENDING].lazySet(CELLS + 1);"),
     ("pending-after-closing", "the hand-off counter is initialized after the CLOSING bits are set",
-     "                table.lazySet(PENDING, CELLS + 2);\n", ""),
+     "                table[PENDING].lazySet(CELLS + 2);\n", ""),
     ("pending-after-closing-placed", "(companion edit of pending-after-closing)",
      "                // With every word idle no releaser can take a share",
-     "                table.lazySet(PENDING, CELLS + 2);\n                // With every word idle no releaser can take a share"),
+     "                table[PENDING].lazySet(CELLS + 2);\n                // With every word idle no releaser can take a share"),
     ("increment-then-check", "a cell admission increments first and undoes the increment when closing",
-     "            int index = (cell + 1) * STRIDE, value = table.get(index);\n            if (value < 0) throw stale();\n            if (table.compareAndSet(index, value, value + 1)) return cell + 1;\n            cell = (cell + 1) & (CELLS - 1); // collided with another thread: probe the next cell",
-     "            int index = (cell + 1) * STRIDE;\n            if (table.getAndIncrement(index) >= 0) return cell + 1;\n            release(cell + 1); throw stale();"),
+     "            AtomicInteger counter = table[(cell + 1) * STRIDE];\n            int value = counter.get();\n            if (value < 0) throw stale();\n            if (counter.compareAndSet(value, value + 1)) return cell + 1;\n            cell = (cell + 1) & (CELLS - 1); // collided with another thread: probe the next cell",
+     "            if (table[(cell + 1) * STRIDE].getAndIncrement() >= 0) return cell + 1;\n            release(cell + 1); throw stale();"),
     ("release-to-base", "every release decrements the base word",
-     "int value = word == BASE ? admission.decrementAndGet() : cells.decrementAndGet(word * STRIDE);",
+     "int value = word == BASE ? admission.decrementAndGet() : cells[word * STRIDE].decrementAndGet();",
      "int value = admission.decrementAndGet();"),
     ("inflate-without-lock", "cells are created without the scope lock and state check",
-     "            if (cells == null && state == State.OPEN) { cells = new AtomicIntegerArray((CELLS + 2) * STRIDE); admission.getAndAdd(INFLATED); }",
-     "            if (cells == null) { Thread.yield(); cells = new AtomicIntegerArray((CELLS + 2) * STRIDE); admission.getAndAdd(INFLATED); }"),
+     "            if (cells == null && state == State.OPEN) { cells = newCells(); admission.getAndAdd(INFLATED); }",
+     "            if (cells == null) { Thread.yield(); cells = newCells(); admission.getAndAdd(INFLATED); }"),
     ("inflate-without-lock-unlocked", "(companion edit of inflate-without-lock)",
      "        synchronized (lock) {\n            // cells is written", "        {\n            // cells is written"),
     ("inflated-before-cells", "INFLATED is set before the cells are published",
-     "{ cells = new AtomicIntegerArray((CELLS + 2) * STRIDE); admission.getAndAdd(INFLATED); }",
-     "{ admission.getAndAdd(INFLATED); Thread.yield(); cells = new AtomicIntegerArray((CELLS + 2) * STRIDE); }"),
+     "{ cells = newCells(); admission.getAndAdd(INFLATED); }",
+     "{ admission.getAndAdd(INFLATED); Thread.yield(); cells = newCells(); }"),
     ("release-exact-closing", "a release drains only on exactly CLOSING, ignoring the base word's INFLATED bit",
      "if (value < 0 && (value & COUNT) == 0) drained();", "if (value == CLOSING) drained();"),
     ("idle-shortcut-always", "close always treats the hand-off as its own",
-     "drained = idle == CELLS + 1 || table.addAndGet(PENDING, -(idle + 1)) == 0;", "drained = true;"),
+     "drained = idle == CELLS + 1 || table[PENDING].addAndGet(-(idle + 1)) == 0;", "drained = true;"),
     ("memo-survives-put", "a cache put keeps the most-recent memo (no longer the LRU tail)",
      "cache.put(query, result); if (recent != null) recent = null;", "cache.put(query, result);", SCOPE, "MemoStress"),
     ("memo-survives-close", "close keeps the most-recent memo",
@@ -101,6 +105,25 @@ MUTATIONS = [
     ("cheap-matches-skips-modifiers", "cheapMatches skips required/forbidden modifier constraints",
      "if ((required | forbidden) != 0 && ((modifiers & required) != required || (modifiers & forbidden) != 0)) return false;",
      "if (false) return false;", RESOLVER),
+    ("type-name-cache-ignores-name", "a type-name slot is served without comparing the class name",
+     "if (recent != null && recent.name.equals(name)) return recent.descriptor;", "if (recent != null) return recent.descriptor;", TYPE_DESCRIPTOR, None),
+    ("identity-unlocked", "first use of the lazy identity does not take the scope lock",
+     "public String identity() { synchronized (lock) { return currentIdentity(); } }", "public String identity() { return currentIdentity(); }", SCOPE, None),
+    ("current-ignores-resolver", "a resolution that raced a wrapped epoch is still published",
+     " && resolver == context.resolver; }", "; }", SCOPE, None),
+    ("abandoned-flight-kept", "a flight whose cleanup failed keeps blocking its key",
+     "if (flight != null && flight.discard()) { flights.remove(key); flight = null; }", "", COORDINATOR, None),
+    ("abandoned-flight-fills-capacity", "abandoned flights keep counting against the capacity",
+     "if (flights.size() >= capacity) flights.values().removeIf(Flight::discard);", "", COORDINATOR, None),
+    ("abandoned-flight-strands-waiters", "an abandoned flight is unmapped without releasing its waiters",
+     "            if (future != null) future.completeExceptionally(failure);\n", "", COORDINATOR, None),
+    ("flight-unmapped-before-completion", "a flight is unmapped before its waiters are completed",
+     "            flight.done = true;\n            if (flight.future != null) {",
+     "            flight.done = true;\n            if (flights.get(key) == flight) flights.remove(key);\n            if (flight.future != null) {", COORDINATOR, None),
+    ("receipt-wraps-caller-list", "a receipt keeps the caller's mutable descriptor list",
+     "this.descriptors = Collections.unmodifiableList(copy);", "this.descriptors = Collections.unmodifiableList(descriptors);", RECEIPT, None),
+    ("result-wraps-caller-list", "a result keeps the caller's mutable member list",
+     "this.members = Collections.unmodifiableList(copy);", "this.members = Collections.unmodifiableList(members);", RESULT, None),
 ]
 
 # Mutations applied together under one id.

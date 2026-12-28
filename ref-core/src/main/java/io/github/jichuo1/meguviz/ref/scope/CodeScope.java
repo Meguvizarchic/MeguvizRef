@@ -79,10 +79,11 @@ public final class CodeScope implements AutoCloseable {
     /** Power of two at least the processor count (2..64), like Striped64's table bound. */
     private static final int CELLS = cellCount(Runtime.getRuntime().availableProcessors());
     /**
-     * Cells sit 32 ints (128 bytes, HotSpot's default @Contended padding width) apart, with a leading and trailing pad,
-     * so no two cells and no neighbouring object share a cache line or an adjacent-line prefetch pair.
+     * Cells sit 8 counters apart, about 128 bytes when the table is laid out in order, with a leading and trailing pad;
+     * the idle counters between them only keep cells off a shared cache line. Not an AtomicIntegerArray: contended calls
+     * measured several times slower with one on Android 13 before JIT compiled the caller.
      */
-    private static final int STRIDE = 32;
+    private static final int STRIDE = 8;
     /**
      * Index of the drain hand-off counter inside the leading pad of {@link #cells}: admission words that still held
      * work at close, plus one for close itself. Written before the first CLOSING bit; the last releaser of each busy
@@ -91,7 +92,7 @@ public final class CodeScope implements AutoCloseable {
      */
     private static final int PENDING = 0;
     /** In-process identities: a per-load random prefix plus a sequence, without SecureRandom per scope. */
-    private static final long IDENTITY_PREFIX = new SplittableRandom().nextLong();
+    private static final String IDENTITY_HEAD = new UUID(new SplittableRandom().nextLong(), 0).toString().substring(0, 19);
     private static final AtomicLong IDENTITY_SEQUENCE = new AtomicLong();
     private final Object lock = new Object();
     private final AccessPolicy accessPolicy;
@@ -113,10 +114,10 @@ public final class CodeScope implements AutoCloseable {
      * so a call that starts after any caller was rejected finds the base word closed: rejections never precede an
      * admission. A scope that never sees contention never allocates them.
      */
-    private volatile AtomicIntegerArray cells;
+    private volatile AtomicInteger[] cells;
     private ClassLoader loader;
     private State state = State.OPEN;
-    private String identity = newIdentity();
+    private String identity;
     private long codeEpoch, nextSlot = 1, cacheHits;
     private boolean resolved;
     private Map<QuerySpec, ResolutionResult> cache;
@@ -136,7 +137,7 @@ public final class CodeScope implements AutoCloseable {
     private LongAdder recentHits;
     private Map<Member, Slot> memberSlots;
     /** Current identity, epoch and append-only slot table; replaced under the lock, read lock-free by plan calls. */
-    private volatile Bindings bindings;
+    private volatile Bindings bindings = Bindings.CLOSED;
     /** Created on the first cache miss and dropped by advanceCodeEpoch; diagnostics treat null as empty. */
     private ReflectionResolver resolver;
     /** Keys are QuerySpec for token resolves and RawKey for resolveRaw; values are the matching result type. */
@@ -149,13 +150,23 @@ public final class CodeScope implements AutoCloseable {
         this.loader = loader; this.accessPolicy = Objects.requireNonNull(accessPolicy);
         this.singleFlightTimeoutMillis = singleFlightTimeoutMillis;
         this.negativeCache = negativeCache; this.rawCache = rawCache;
-        bindings = new Bindings(identity, 0, nextSlot, capacity);
     }
     private static int requireCapacity(int capacity) {
         if (capacity < 1 || capacity > 1000000) throw new IllegalArgumentException("capacity");
         return capacity;
     }
-    private static String newIdentity() { return new UUID(IDENTITY_PREFIX, IDENTITY_SEQUENCE.incrementAndGet()).toString(); }
+    /** The text of {@code UUID(prefix, sequence)} in two allocations; Android's UUID.toString builds a dozen per call. */
+    private static String newIdentity() {
+        char[] text = new char[36];
+        IDENTITY_HEAD.getChars(0, 19, text, 0);
+        long sequence = IDENTITY_SEQUENCE.incrementAndGet();
+        for (int i = 35; i >= 19; i--) {
+            if (i == 23) { text[i] = '-'; continue; }
+            text[i] = Character.forDigit((int) sequence & 15, 16);
+            sequence >>>= 4;
+        }
+        return new String(text);
+    }
     public static CodeScope open(ClassLoader loader) { return new CodeScope(loader, AccessPolicy.PRESERVE_JAVA_ACCESS, 4096, 2000, false, false); }
     /** Default capacity 4096 with an explicit access policy. */
     public static CodeScope open(ClassLoader loader, AccessPolicy accessPolicy) { return new CodeScope(loader, accessPolicy, 4096, 2000, false, false); }
@@ -171,11 +182,23 @@ public final class CodeScope implements AutoCloseable {
      * A null identity never matches.
      */
     public boolean isCurrent(ClassLoader candidate, String expectedIdentity, long expectedEpoch) {
-        synchronized (lock) { return state == State.OPEN && loader == candidate && identity.equals(expectedIdentity) && codeEpoch == expectedEpoch; }
+        synchronized (lock) { return state == State.OPEN && loader == candidate && identity != null && identity.equals(expectedIdentity) && codeEpoch == expectedEpoch; }
     }
     public State state() { synchronized (lock) { return state; } }
     public long codeEpoch() { synchronized (lock) { return codeEpoch; } }
-    public String identity() { synchronized (lock) { return identity; } }
+    public String identity() { synchronized (lock) { return currentIdentity(); } }
+    /**
+     * Caller holds the lock. Created on first use, together with this epoch's slot table: a scope used only through
+     * resolveRaw needs neither. Until then every token is foreign, which the identity-less table already rejects.
+     */
+    private String currentIdentity() {
+        if (identity == null) {
+            String created = newIdentity();
+            if (state == State.OPEN) bindings = new Bindings(created, codeEpoch, nextSlot, capacity);
+            identity = created; // last, so a failed allocation above is retried instead of leaving no table
+        }
+        return identity;
+    }
     /** Provider teardown failures remain observable without replacing an in-flight target's exception. */
     public String closeFailureType() { return closeFailureType; }
     /** Registry ownership transfers once, before resolution; create a new scope to install a new snapshot. */
@@ -252,7 +275,8 @@ public final class CodeScope implements AutoCloseable {
                 Object value = coordinate(miss, new RawKey(query), query, singleFlightTimeoutMillis, () -> resolveUncachedRaw(query, miss));
                 result = value instanceof RawResolution ? (RawResolution) value : RawResolution.failed((ResolutionResult) value);
             }
-            for (Member member : result.members()) prepareAccess(member);
+            // prepareAccess does nothing under the other policy, so a large ALL result is not walked a second time.
+            if (accessPolicy == AccessPolicy.TRY_SUPPRESS_JAVA_CHECKS) for (Member member : result.members()) prepareAccess(member);
             if (hit == null && rawCache && isCacheable(result.status(), result.receipt().coverage(), result.receipt().reason())) {
                 synchronized (lock) {
                     if (current(context)) {
@@ -268,7 +292,7 @@ public final class CodeScope implements AutoCloseable {
     /** Caller holds the lock with the scope OPEN. */
     private Context context() {
         if (resolver == null) { resolver = new ReflectionResolver(capacity); coordinator = new QueryCoordinator<>(Math.min(capacity, 256)); }
-        return new Context(loader, identity, codeEpoch, resolver, coordinator, providers, codeFingerprint);
+        return new Context(loader, codeEpoch, resolver, coordinator, providers, codeFingerprint);
     }
     /** Caller holds the lock; cached tokens always belong to the current bindings. */
     private RawResolution raw(ResolutionResult cached) {
@@ -392,9 +416,10 @@ public final class CodeScope implements AutoCloseable {
      * plan calls usually pass the identity check.
      */
     private ResolvedMember token(ReflectionResolver.Entry entry) {
+        String scopeId = currentIdentity(); // before append: it installs this epoch's table
         Slot slot = memberSlots.get(entry.member);
         if (slot == null) { slot = new Slot(nextSlot++, entry.member, entry.descriptor); memberSlots.put(entry.member, slot); bindings.append(slot); }
-        return new ResolvedMember(identity, codeEpoch, slot.number, slot.descriptor);
+        return new ResolvedMember(scopeId, codeEpoch, slot.number, slot.descriptor);
     }
     private boolean isCacheable(ResolutionStatus status, Coverage coverage, String reason) {
         if (coverage.complete() && (status == ResolutionStatus.RESOLVED || status == ResolutionStatus.ALL_MATCHES)) return true;
@@ -472,7 +497,8 @@ public final class CodeScope implements AutoCloseable {
         }
         return home;
     }
-    private boolean current(Context context) { return state == State.OPEN && identity.equals(context.identity) && codeEpoch == context.epoch; }
+    /** advanceCodeEpoch drops the resolver, so the instance also tells a wrapped epoch apart. */
+    private boolean current(Context context) { return state == State.OPEN && codeEpoch == context.epoch && resolver == context.resolver; }
     private static ResolutionResult failure(QuerySpec query, ResolutionStatus status, String reason) {
         return failure(query, status, reason, ResolutionReceipt.InterruptionOrigin.UNKNOWN);
     }
@@ -642,13 +668,14 @@ public final class CodeScope implements AutoCloseable {
      * cell, so this call is linearized at that read (before close) even if its cell CAS lands later, and the cell's
      * own CLOSING bit then tells whether close has already taken that cell's count.
      */
-    private int admitCell(AtomicIntegerArray table) {
+    private int admitCell(AtomicInteger[] table) {
         @SuppressWarnings("deprecation") // threadId() is JDK 19+; getId() is the same value and exists on Android
         int cell = (int) Thread.currentThread().getId() & (CELLS - 1);
         for (;;) {
-            int index = (cell + 1) * STRIDE, value = table.get(index);
+            AtomicInteger counter = table[(cell + 1) * STRIDE];
+            int value = counter.get();
             if (value < 0) throw stale();
-            if (table.compareAndSet(index, value, value + 1)) return cell + 1;
+            if (counter.compareAndSet(value, value + 1)) return cell + 1;
             cell = (cell + 1) & (CELLS - 1); // collided with another thread: probe the next cell
         }
     }
@@ -656,8 +683,13 @@ public final class CodeScope implements AutoCloseable {
     private void inflate() {
         synchronized (lock) {
             // cells is written before INFLATED, so a caller that reads INFLATED also sees the table.
-            if (cells == null && state == State.OPEN) { cells = new AtomicIntegerArray((CELLS + 2) * STRIDE); admission.getAndAdd(INFLATED); }
+            if (cells == null && state == State.OPEN) { cells = newCells(); admission.getAndAdd(INFLATED); }
         }
+    }
+    private static AtomicInteger[] newCells() {
+        AtomicInteger[] table = new AtomicInteger[(CELLS + 2) * STRIDE];
+        for (int i = 0; i < table.length; i++) table[i] = new AtomicInteger();
+        return table;
     }
     private static StalePlanException stale() { return new StalePlanException("scope identity or epoch is stale"); }
     private static int cellCount(int processors) { return Math.min(64, Integer.highestOneBit(Math.max(1, processors - 1)) << 1); }
@@ -689,8 +721,8 @@ public final class CodeScope implements AutoCloseable {
     /** Sum of all admission words; like LongAdder.sum(), exact when no call starts or ends during the read. */
     private long inFlight() {
         long total = admission.get() & COUNT;
-        AtomicIntegerArray table = cells;
-        if (table != null) for (int cell = 1; cell <= CELLS; cell++) total += table.get(cell * STRIDE) & COUNT;
+        AtomicInteger[] table = cells;
+        if (table != null) for (int cell = 1; cell <= CELLS; cell++) total += table[cell * STRIDE].get() & COUNT;
         return total;
     }
     @Override public void close() {
@@ -698,17 +730,17 @@ public final class CodeScope implements AutoCloseable {
         QueryCoordinator<Object, Object> previous;
         synchronized (lock) {
             if (state != State.OPEN) return;
-            AtomicIntegerArray table = cells;
+            AtomicInteger[] table = cells;
             boolean drained;
             // Linearization point: the base word first, so no call can start after a rejection and still be admitted.
             if (table == null) drained = admission.getAndAdd(CLOSING) == 0;
             else {
                 // Published to releasers by the CLOSING read-modify-writes below, which they observe before taking a share.
-                table.lazySet(PENDING, CELLS + 2);
+                table[PENDING].lazySet(CELLS + 2);
                 int idle = (admission.getAndAdd(CLOSING) & COUNT) == 0 ? 1 : 0;
-                for (int cell = 1; cell <= CELLS; cell++) if (table.getAndAdd(cell * STRIDE, CLOSING) == 0) idle++;
+                for (int cell = 1; cell <= CELLS; cell++) if (table[cell * STRIDE].getAndAdd(CLOSING) == 0) idle++;
                 // With every word idle no releaser can take a share, so close owns the hand-off without touching it.
-                drained = idle == CELLS + 1 || table.addAndGet(PENDING, -(idle + 1)) == 0;
+                drained = idle == CELLS + 1 || table[PENDING].addAndGet(-(idle + 1)) == 0;
             }
             state = State.RETIRING; loader = null; bindings = Bindings.CLOSED; cache = null; if (recent != null) recent = null; memberSlots = null; codeFingerprint = null;
             if (recentTable != null) recentTable = null;
@@ -737,7 +769,7 @@ public final class CodeScope implements AutoCloseable {
     }
     private void release(int word) {
         // Only the release that drains the last admitted work of a word after close sees CLOSING with a zero count.
-        int value = word == BASE ? admission.decrementAndGet() : cells.decrementAndGet(word * STRIDE);
+        int value = word == BASE ? admission.decrementAndGet() : cells[word * STRIDE].decrementAndGet();
         if (value < 0 && (value & COUNT) == 0) drained();
     }
     /**
@@ -745,8 +777,8 @@ public final class CodeScope implements AutoCloseable {
      * never created after close, so this sees the table close saw.
      */
     private void drained() {
-        AtomicIntegerArray table = cells;
-        if (table != null && table.decrementAndGet(PENDING) != 0) return;
+        AtomicInteger[] table = cells;
+        if (table != null && table[PENDING].decrementAndGet() != 0) return;
         ProviderRegistry retired = null;
         synchronized (lock) {
             if (state == State.RETIRING) {
@@ -820,13 +852,13 @@ public final class CodeScope implements AutoCloseable {
     }
     private static final class Context {
         final ClassLoader loader;
-        final String identity, codeFingerprint;
+        final String codeFingerprint;
         final long epoch;
         final ReflectionResolver resolver;
         final QueryCoordinator<Object, Object> coordinator;
         final ProviderRegistry providers;
-        Context(ClassLoader loader, String identity, long epoch, ReflectionResolver resolver, QueryCoordinator<Object, Object> coordinator, ProviderRegistry providers, String codeFingerprint) {
-            this.loader = loader; this.identity = identity; this.epoch = epoch; this.resolver = resolver; this.coordinator = coordinator; this.providers = providers; this.codeFingerprint = codeFingerprint;
+        Context(ClassLoader loader, long epoch, ReflectionResolver resolver, QueryCoordinator<Object, Object> coordinator, ProviderRegistry providers, String codeFingerprint) {
+            this.loader = loader; this.epoch = epoch; this.resolver = resolver; this.coordinator = coordinator; this.providers = providers; this.codeFingerprint = codeFingerprint;
         }
     }
 }

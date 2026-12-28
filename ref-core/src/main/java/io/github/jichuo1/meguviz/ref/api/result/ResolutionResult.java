@@ -18,11 +18,14 @@ public final class ResolutionResult {
     private final ResolutionReceipt receipt;
     public ResolutionResult(ResolutionStatus status, List<ResolvedMember> members, ResolutionReceipt receipt) {
         this.status = Objects.requireNonNull(status);
-        ArrayList<ResolvedMember> copy = new ArrayList<>(members);
-        for (ResolvedMember member : copy) Objects.requireNonNull(member);
-        this.members = copy.isEmpty() ? EMPTY_MEMBERS
-                : copy.size() == 1 ? Collections.singletonList(copy.get(0))
-                : Collections.unmodifiableList(copy);
+        int count = members.size();
+        if (count == 0) this.members = EMPTY_MEMBERS;
+        else if (count == 1) this.members = Collections.singletonList(Objects.requireNonNull(members.get(0)));
+        else {
+            ArrayList<ResolvedMember> copy = new ArrayList<>(members);
+            for (ResolvedMember member : copy) Objects.requireNonNull(member);
+            this.members = Collections.unmodifiableList(copy);
+        }
         this.receipt = Objects.requireNonNull(receipt);
     }
     public ResolutionStatus status() { return status; }

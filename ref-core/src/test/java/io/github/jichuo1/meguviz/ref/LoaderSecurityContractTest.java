@@ -16,7 +16,6 @@ import io.github.jichuo1.meguviz.ref.runtime.resolve.ReflectionResolver;
 import io.github.jichuo1.meguviz.ref.scope.CodeScope;
 import java.io.IOException;
 import java.lang.reflect.Field;
-import java.lang.reflect.Member;
 import java.lang.reflect.Method;
 import java.net.URL;
 import java.net.URLClassLoader;

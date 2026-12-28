@@ -34,6 +34,7 @@ public final class MemberDescriptor {
         if (!(kind == MemberKind.CONSTRUCTOR && name.equals("<init>"))) {
             for (int i = 0; i < name.length(); i++) {
                 char c = name.charAt(i);
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) continue;
                 if (Character.isHighSurrogate(c)) {
                     if (i + 1 >= name.length() || !Character.isLowSurrogate(name.charAt(i + 1))) throw new IllegalArgumentException("member name");
                     i++;

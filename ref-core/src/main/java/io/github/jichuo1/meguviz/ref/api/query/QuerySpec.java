@@ -148,10 +148,33 @@ public final class QuerySpec {
         if (value == null) summary = value = describe();
         return value;
     }
+    /** One presized builder: every uncached lookup builds this text, and on ART plain concatenation regrows its buffer. */
     private String describe() {
-        String base = RULE_VERSION + ":" + kind + ":" + owner + ":" + name + ":" + selection + ":" + hierarchy + ":" + exact + ":" + staticOnly + ":" + bridge + ":" + synthetic + ":" + parameterCount + ":" + candidateBudget + ":" + resultLimit + ":" + depthLimit + ":" + compatibility + ":" + Arrays.toString(parameterClasses) + ":" + Arrays.toString(argumentClasses) + ":" + returnClass + ":" + providerId;
-        if (requiredModifiers == 0 && forbiddenModifiers == 0 && returnAssignableTo == null) return base;
-        return base + ":req=" + requiredModifiers + ":forb=" + forbiddenModifiers + ":assign=" + returnAssignableTo;
+        int types = (parameterClasses == null ? 0 : parameterClasses.length) + (argumentClasses == null ? 0 : argumentClasses.length);
+        StringBuilder text = new StringBuilder(112 + owner.length() + (name == null ? 0 : name.length()) + 12 * types);
+        text.append(RULE_VERSION).append(':').append(kind.name()).append(':').append(owner).append(':').append(name)
+                .append(':').append(selection.name()).append(':').append(hierarchy.name()).append(':').append(exact)
+                .append(':').append(staticOnly).append(':').append(bridge).append(':').append(synthetic)
+                .append(':').append(parameterCount).append(':').append(candidateBudget).append(':').append(resultLimit).append(':').append(depthLimit)
+                .append(':').append(compatibility).append(':');
+        appendTypes(text, parameterClasses);
+        text.append(':');
+        appendTypes(text, argumentClasses);
+        text.append(':').append(returnClass).append(':').append(providerId);
+        if (requiredModifiers != 0 || forbiddenModifiers != 0 || returnAssignableTo != null) {
+            text.append(":req=").append(requiredModifiers).append(":forb=").append(forbiddenModifiers).append(":assign=").append(returnAssignableTo);
+        }
+        return text.toString();
+    }
+    /** Same text as {@link Arrays#toString(Object[])}. */
+    private static void appendTypes(StringBuilder text, Class<?>[] types) {
+        if (types == null) { text.append((String) null); return; }
+        text.append('[');
+        for (int i = 0; i < types.length; i++) {
+            if (i != 0) text.append(", ");
+            text.append(types[i]);
+        }
+        text.append(']');
     }
     @Override public boolean equals(Object other) {
         if (!(other instanceof QuerySpec)) return false;
@@ -232,6 +255,7 @@ public final class QuerySpec {
             boolean previousSeparator = true;
             for (int i = 0; i < length; i++) {
                 char c = owner.charAt(i);
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { previousSeparator = false; continue; }
                 if (Character.isHighSurrogate(c)) {
                     if (i + 1 >= length || !Character.isLowSurrogate(owner.charAt(i + 1))) throw new IllegalArgumentException("reference name");
                     i++;

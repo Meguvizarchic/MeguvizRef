@@ -16,6 +16,17 @@ public final class TypeDescriptor {
     /** Immutable value objects, so the nine primitive descriptors are shared instances. */
     private static final TypeDescriptor[] PRIMITIVE = new TypeDescriptor[PRIMITIVES.length()];
     static { for (int i = 0; i < PRIMITIVE.length; i++) PRIMITIVE[i] = new TypeDescriptor(PRIMITIVES.substring(i, i + 1)); }
+    /**
+     * Recently described classes by name, so members sharing a few types do not rebuild and revalidate the same text.
+     * Holds strings only, never a Class or loader; a collision replaces the slot. Racy by design: Named is immutable,
+     * so a reader sees a complete value or misses.
+     */
+    private static final Named[] RECENT = new Named[256];
+    private static final class Named {
+        final String name;
+        final TypeDescriptor descriptor;
+        Named(String name, TypeDescriptor descriptor) { this.name = name; this.descriptor = descriptor; }
+    }
     private final String value;
     private TypeDescriptor(String value) { this.value = value; }
     /** Same checks, order and messages as before; validated in place without substring copies. */
@@ -37,6 +48,7 @@ public final class TypeDescriptor {
             if (value.charAt(start) == '/' || value.charAt(end - 1) == '/' || value.indexOf("//", start) >= 0) throw new IllegalArgumentException("reference name");
             for (int i = start; i < end; i++) {
                 char c = value.charAt(i);
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) continue;
                 if (Character.isHighSurrogate(c)) {
                     if (i + 1 >= end || !Character.isLowSurrogate(value.charAt(i + 1))) throw new IllegalArgumentException("reference name");
                     i++;
@@ -59,6 +71,8 @@ public final class TypeDescriptor {
         boolean previousSeparator = true; // a leading separator is rejected like a doubled one
         for (int i = 0; i < length; i++) {
             char c = owner.charAt(i);
+            // Letters pass every check below; skipping the calls matters before ART compiles this loop.
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { previousSeparator = false; continue; }
             if (Character.isHighSurrogate(c)) {
                 if (i + 1 >= length || !Character.isLowSurrogate(owner.charAt(i + 1))) throw new IllegalArgumentException("reference name");
                 i++;
@@ -72,8 +86,18 @@ public final class TypeDescriptor {
         if (previousSeparator) throw new IllegalArgumentException("reference name");
     }
     public static TypeDescriptor fromClass(Class<?> type) {
-        if (type.isArray()) return of(type.getName().replace('.', '/'));
-        if (!type.isPrimitive()) return of("L" + type.getName().replace('.', '/') + ";");
+        if (!type.isPrimitive()) {
+            // Only array names start with '[', so the name alone determines the descriptor.
+            String name = type.getName();
+            int hash = name.hashCode(), slot = (hash ^ (hash >>> 16)) & (RECENT.length - 1);
+            Named recent = RECENT[slot];
+            if (recent != null && recent.name.equals(name)) return recent.descriptor;
+            String path = name.replace('.', '/');
+            // Presized: D8 turns concatenation into a StringBuilder that regrows once per referenced type.
+            TypeDescriptor result = of(type.isArray() ? path : new StringBuilder(path.length() + 2).append('L').append(path).append(';').toString());
+            if (name.length() <= 256) RECENT[slot] = new Named(name, result);
+            return result;
+        }
         if (type == void.class) return PRIMITIVE[0];
         if (type == boolean.class) return PRIMITIVE[1];
         if (type == byte.class) return PRIMITIVE[2];

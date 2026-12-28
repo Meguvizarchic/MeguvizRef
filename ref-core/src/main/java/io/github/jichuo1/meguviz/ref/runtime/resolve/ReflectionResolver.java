@@ -308,12 +308,12 @@ public final class ReflectionResolver {
                             return select(query, Collections.singletonList(new Entry(member, schema.descriptor())), false, inspected, complete ? "first_in_reflection_order" : reason, cause);
                         }
                         if (matches == null) {
-                            matches = new ArrayList<>(query.selection() == Selection.UNIQUE ? 2 : 10);
+                            matches = new ArrayList<>(query.selection() == Selection.UNIQUE ? 2 : query.name() != null ? 10 : Math.min(members.length, query.resultLimit()));
                         } else if (matches.size() == 1) {
                             if (matches.get(0).member.equals(member)) continue;
                         } else {
                             if (accepted == null) {
-                                accepted = new HashSet<>();
+                                accepted = query.name() != null ? new HashSet<>() : new HashSet<>(Math.min(members.length, query.resultLimit()) * 4 / 3 + 1);
                                 for (Entry match : matches) accepted.add(match.member);
                             }
                             if (!accepted.add(member)) continue;
@@ -544,7 +544,7 @@ public final class ReflectionResolver {
         Hierarchy hierarchy = query.hierarchy();
         Universe last = lastUniverse;
         if (last != null && last.hierarchy == hierarchy && (last.owner == owner || last.owner.equals(owner))) return last.text;
-        String text = "java-visible:" + owner + ":" + hierarchy;
+        String text = new StringBuilder(26 + owner.length()).append("java-visible:").append(owner).append(':').append(hierarchy).toString();
         lastUniverse = new Universe(owner, hierarchy, text);
         return text;
     }

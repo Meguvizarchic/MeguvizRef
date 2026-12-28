@@ -217,6 +217,91 @@ public final class CoreContractTest {
                 String before = scope.identity(); scope.advanceCodeEpoch("overflow fixture"); check(!before.equals(scope.identity()), "new identity"); eq(0L, scope.codeEpoch());
             }
         });
+        test("identity-created-on-first-use", () -> { try (CodeScope scope = CodeScope.open(LOADER); CodeScope other = CodeScope.open(LOADER)) {
+            Field identity = CodeScope.class.getDeclaredField("identity"); identity.setAccessible(true);
+            QuerySpec query = QuerySpec.exact(descriptor("zero", "I"));
+            ResolvedMember foreign = other.resolve(query).requireSingle();
+            scope.resolveRaw(query); eq(null, identity.get(scope)); check(!scope.isCurrent(LOADER, null, 0L), "no identity");
+            expect(StalePlanException.class, () -> scope.exportRaw(foreign));
+            scope.advanceCodeEpoch("before identity");
+            ResolvedMember own = scope.resolve(query).requireSingle();
+            eq(scope.identity(), own.scopeId()); eq(1L, own.codeEpoch()); scope.exportRaw(own);
+        } });
+        test("identity-first-use-takes-scope-lock", () -> { try (CodeScope scope = CodeScope.open(LOADER)) {
+            Field lock = CodeScope.class.getDeclaredField("lock"); lock.setAccessible(true);
+            Thread reader = new Thread(scope::identity);
+            synchronized (lock.get(scope)) {
+                reader.start(); long deadline = System.nanoTime() + 5_000_000_000L;
+                while (reader.getState() != Thread.State.BLOCKED && reader.isAlive() && System.nanoTime() < deadline) Thread.onSpinWait();
+                check(reader.getState() == Thread.State.BLOCKED, "identity() skipped the scope lock");
+            }
+            reader.join(5000); check(!reader.isAlive(), "reader finished");
+        } });
+        test("resolution-racing-a-wrapped-epoch-is-stale", () -> {
+            AtomicReference<CodeScope> ref = new AtomicReference<>();
+            Field epoch = CodeScope.class.getDeclaredField("codeEpoch"); epoch.setAccessible(true);
+            ClassLoader hook = new ClassLoader(LOADER) {
+                @Override protected Class<?> loadClass(String name, boolean link) throws ClassNotFoundException {
+                    CodeScope target = ref.getAndSet(null);
+                    if (target != null) { target.advanceCodeEpoch("during"); try { epoch.setLong(target, 0); } catch (IllegalAccessException e) { throw new AssertionError(e); } }
+                    return super.loadClass(name, link);
+                }
+            };
+            try (CodeScope scope = CodeScope.open(hook)) {
+                ref.set(scope);
+                eq(ResolutionStatus.STALE, scope.resolve(QuerySpec.builder("java.lang.String", MemberKind.METHOD).name("trim").parameters().returns(String.class).build()).status());
+            }
+        });
+        test("single-flight-recovers-when-cleanup-fails", () -> {
+            class Key {
+                final int hash; boolean fail;
+                Key(int hash) { this.hash = hash; }
+                @Override public int hashCode() { if (fail) { fail = false; throw new StackOverflowError("injected"); } return hash; }
+            }
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+            try {
+                for (boolean workFails : new boolean[] {false, true}) for (int retry = 0; retry < 3; retry++) {
+                    QueryCoordinator<Key, String> coordinator = new QueryCoordinator<>(1); Key key = new Key(1);
+                    expect(StackOverflowError.class, () -> coordinator.execute(key, () -> { key.fail = true; if (workFails) throw new IllegalStateException("work"); return "lost"; }, 1000));
+                    if (retry == 0) eq("same-thread", coordinator.execute(key, () -> "same-thread", 1000));
+                    else if (retry == 1) eq("other-thread", executor.submit(() -> coordinator.execute(key, () -> "other-thread", 1000)).get(5, TimeUnit.SECONDS));
+                    else eq("other-key", coordinator.execute(new Key(2), () -> "other-key", 1000));
+                }
+            } finally { executor.shutdownNow(); }
+        });
+        test("single-flight-releases-waiters-when-completion-fails", () -> {
+            class FailingFuture extends CompletableFuture<String> {
+                private boolean fail = true;
+                private void failOnce() { if (fail) { fail = false; throw new StackOverflowError("injected"); } }
+                @Override public boolean complete(String value) { failOnce(); return super.complete(value); }
+                @Override public boolean completeExceptionally(Throwable failure) { failOnce(); return super.completeExceptionally(failure); }
+            }
+            Field flights = field(QueryCoordinator.class, "flights");
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+            try {
+                Thread waiterThread = executor.submit(Thread::currentThread).get(5, TimeUnit.SECONDS);
+                for (boolean workFails : new boolean[] {false, true}) for (int next = 0; next < 3; next++) {
+                    QueryCoordinator<String, String> coordinator = new QueryCoordinator<>(1); AtomicReference<Future<String>> waiter = new AtomicReference<>();
+                    expect(StackOverflowError.class, () -> coordinator.execute("key", () -> {
+                        try {
+                            synchronized (coordinator) {
+                                Object flight = ((Map<?, ?>) flights.get(coordinator)).get("key");
+                                field(flight.getClass(), "future").set(flight, new FailingFuture());
+                            }
+                        } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+                        waiter.set(executor.submit(() -> coordinator.execute("key", () -> "unexpected", 30000)));
+                        awaitCoordinatorWait(coordinator, waiterThread, Thread.currentThread());
+                        if (workFails) throw new IllegalStateException("work");
+                        return "lost";
+                    }, 1000));
+                    if (next == 0) eq("same-key", coordinator.execute("key", () -> "same-key", 1000));
+                    else if (next == 1) eq("other-key", coordinator.execute("other", () -> "other-key", 1000));
+                    else coordinator.close();
+                    try { waiter.get().get(5, TimeUnit.SECONDS); throw new AssertionError("waiter outcome"); }
+                    catch (ExecutionException failure) { eq(next == 2 ? CancellationException.class : StackOverflowError.class, failure.getCause().getClass()); }
+                }
+            } finally { executor.shutdownNow(); }
+        });
         test("different-scopes-reject-token", () -> { try (CodeScope one = CodeScope.open(LOADER); CodeScope two = CodeScope.open(LOADER)) { ResolvedMember member = one.resolve(QuerySpec.exact(descriptor("zero", "I"))).requireSingle(); expect(StalePlanException.class, () -> two.bindMethod(member)); } });
         test("raw-member-outlives-close", () -> { CodeScope scope = CodeScope.open(LOADER); Method raw = (Method) scope.exportRaw(scope.resolve(QuerySpec.exact(descriptor("zero", "I"))).requireSingle()); scope.close(); eq(0, raw.invoke(new Target())); });
         test("cache-only-complete-success", () -> { try (CodeScope scope = CodeScope.open(LOADER)) { QuerySpec success = QuerySpec.exact(descriptor("zero", "I")); scope.resolve(success); scope.resolve(success); eq(1L, scope.diagnostics().get("cacheHits")); QuerySpec partial = QuerySpec.builder(Target.class, MemberKind.METHOD).name("missing").candidateBudget(1).build(); scope.resolve(partial); scope.resolve(partial); eq(1L, scope.diagnostics().get("cachedQueries")); } });
@@ -1053,13 +1138,13 @@ public final class CoreContractTest {
                 worker.setDaemon(true); workers.add(worker); worker.start();
             }
             for (Thread worker : workers) { worker.join(15000); check(!worker.isAlive(), "worker stopped"); }
-            eq(null, failure.get()); AtomicIntegerArray table = cells(busy); check(table != null, "a failed base CAS inflated the cells");
+            eq(null, failure.get()); AtomicInteger[] table = cells(busy); check(table != null, "a failed base CAS inflated the cells");
             int count = (Integer) field(CodeScope.class, "CELLS").get(null), stride = (Integer) field(CodeScope.class, "STRIDE").get(null);
             check(Integer.bitCount(count) == 1 && count >= 2 && count <= 64 && count >= Math.min(64, Runtime.getRuntime().availableProcessors()), "cell count " + count);
-            eq(32, stride); eq((count + 2) * stride, table.length());
+            eq(8, stride); eq((count + 2) * stride, table.length);
             eq((long) target.calls.get(), admitted.get()); eq(0L, busy.diagnostics().get("inFlight"));
             check(cells(busy) == table, "cells are never replaced"); busy.close(); eq(CodeScope.State.CLOSED, busy.state());
-            for (int cell = 1; cell <= count; cell++) eq(Integer.MIN_VALUE, table.get(cell * stride));
+            for (int cell = 1; cell <= count; cell++) eq(Integer.MIN_VALUE, table[cell * stride].get());
         });
         for (boolean baseLast : new boolean[]{false, true}) test("striped-admission-close-drains-cells-and-base-before-provider-close" + (baseLast ? "-base-last" : "-cells-last"), () -> {
             Provider provider = new Provider("p", ""); provider.entered = new CountDownLatch(1); provider.exit = new CountDownLatch(1);
@@ -1110,7 +1195,7 @@ public final class CoreContractTest {
         test("striped-admission-close-sets-base-word-before-cells", () -> {
             for (int round = 0; round < 200; round++) {
                 CodeScope scope = CodeScope.open(LOADER); inflate(scope);
-                AtomicInteger base = (AtomicInteger) field(CodeScope.class, "admission").get(scope); AtomicIntegerArray table = cells(scope);
+                AtomicInteger base = (AtomicInteger) field(CodeScope.class, "admission").get(scope); AtomicInteger[] table = cells(scope);
                 int count = (Integer) field(CodeScope.class, "CELLS").get(null), stride = (Integer) field(CodeScope.class, "STRIDE").get(null);
                 AtomicInteger violations = new AtomicInteger(); AtomicBoolean closeReturned = new AtomicBoolean(); CountDownLatch watching = new CountDownLatch(1);
                 Thread observer = new Thread(() -> {
@@ -1118,12 +1203,12 @@ public final class CoreContractTest {
                     for (boolean last = false; !last; ) {
                         last = closeReturned.get();
                         // Reading a closed cell and then an open base word proves the cell was closed first.
-                        for (int cell = count; cell >= 1; cell--) if (table.get(cell * stride) < 0 && base.get() >= 0) violations.incrementAndGet();
+                        for (int cell = count; cell >= 1; cell--) if (table[cell * stride].get() < 0 && base.get() >= 0) violations.incrementAndGet();
                     }
                 });
                 observer.setDaemon(true); observer.start(); await(watching); scope.close(); closeReturned.set(true); observer.join(6000);
                 check(!observer.isAlive(), "observer stopped"); eq(0, violations.get());
-                check(base.get() < 0, "base word closed"); for (int cell = 1; cell <= count; cell++) check(table.get(cell * stride) < 0, "cell " + cell + " closed");
+                check(base.get() < 0, "base word closed"); for (int cell = 1; cell <= count; cell++) check(table[cell * stride].get() < 0, "cell " + cell + " closed");
             }
         });
         test("striped-admission-close-race-stress-natural-contention", () -> admissionCloseRace(false, 100));
@@ -1194,15 +1279,15 @@ public final class CoreContractTest {
         }
     }
     private static Field field(Class<?> owner, String name) throws NoSuchFieldException { Field field = owner.getDeclaredField(name); field.setAccessible(true); return field; }
-    private static AtomicIntegerArray cells(CodeScope scope) throws ReflectiveOperationException { return (AtomicIntegerArray) field(CodeScope.class, "cells").get(scope); }
-    private static AtomicIntegerArray cellsOrNull(CodeScope scope) { try { return cells(scope); } catch (ReflectiveOperationException e) { throw new AssertionError(e); } }
+    private static AtomicInteger[] cells(CodeScope scope) throws ReflectiveOperationException { return (AtomicInteger[]) field(CodeScope.class, "cells").get(scope); }
+    private static AtomicInteger[] cellsOrNull(CodeScope scope) { try { return cells(scope); } catch (ReflectiveOperationException e) { throw new AssertionError(e); } }
     /** White-box: the same inflation a failed base CAS triggers, so cell paths are exercised deterministically. */
     private static void inflate(CodeScope scope) throws ReflectiveOperationException {
         Method inflate = CodeScope.class.getDeclaredMethod("inflate"); inflate.setAccessible(true); inflate.invoke(scope); check(cells(scope) != null, "inflated");
     }
     private static long cellCounts(CodeScope scope) throws ReflectiveOperationException {
-        AtomicIntegerArray table = cells(scope); int count = (Integer) field(CodeScope.class, "CELLS").get(null), stride = (Integer) field(CodeScope.class, "STRIDE").get(null); long total = 0;
-        for (int cell = 1; cell <= count; cell++) total += table.get(cell * stride) & Integer.MAX_VALUE;
+        AtomicInteger[] table = cells(scope); int count = (Integer) field(CodeScope.class, "CELLS").get(null), stride = (Integer) field(CodeScope.class, "STRIDE").get(null); long total = 0;
+        for (int cell = 1; cell <= count; cell++) total += table[cell * stride].get() & Integer.MAX_VALUE;
         return total;
     }
     private static void recentHitContracts() {
@@ -1398,6 +1483,14 @@ public final class CoreContractTest {
             for (Class<?> type : new Class<?>[]{void.class, boolean.class, byte.class, char.class, short.class, int.class, long.class, float.class, double.class, String.class, int[].class, String[][].class, Map.Entry.class})
                 eq(previousTypeOf(type.isArray() ? type.getName().replace('.', '/') : type.isPrimitive() ? TypeDescriptor.fromClass(type).value() : "L" + type.getName().replace('.', '/') + ";"), TypeDescriptor.fromClass(type).value());
         });
+        test("type-descriptor-reuse-survives-slot-collisions", () -> {
+            // 510 distinct names over 256 slots, so some must share a slot and replace each other.
+            List<Class<?>> types = new ArrayList<>(Arrays.asList(String.class, Map.Entry.class, Target.class));
+            for (int dimensions = 1; dimensions <= 255; dimensions++) for (Class<?> element : new Class<?>[]{int.class, String.class})
+                types.add(java.lang.reflect.Array.newInstance(element, new int[dimensions]).getClass());
+            for (int pass = 0; pass < 2; pass++) for (Class<?> type : types)
+                for (int repeat = 0; repeat < 2; repeat++) eq(type.descriptorString(), TypeDescriptor.fromClass(type).value());
+        });
         test("owner-normalization-matches-previous-implementation", () -> {
             Runnable lambda = () -> { };
             String hidden = lambda.getClass().getName(); check(hidden.indexOf('/') > 0, "lambda proxy is a hidden class: " + hidden);
@@ -1432,6 +1525,19 @@ public final class CoreContractTest {
             eq(expected, query.summary()); check(query.summary() == query.summary(), "memoized instance");
             QuerySpec exact = QuerySpec.exact(descriptor("zero", "I"));
             eq(QuerySpec.RULE_VERSION + ":METHOD:" + Target.class.getName() + ":zero:EXACT:DECLARED:" + Target.class.getName() + "#zero()I:null:null:null:-1:16384:4096:256:null:null:null:null:null", exact.summary());
+            String head = QuerySpec.RULE_VERSION + ":METHOD:" + Target.class.getName() + ":";
+            eq(head + "null:ALL:SUPERCLASSES:null:true:false:true:2:7:8:9:null:[" + String.class + ", " + int[].class + "]:null:" + Runnable.class + ":p:req=1:forb=16:assign=" + Object.class,
+                    QuerySpec.builder(Target.class, MemberKind.METHOD).selection(Selection.ALL).hierarchy(Hierarchy.SUPERCLASSES).staticOnly(true).bridge(false).synthetic(true).parameters(String.class, int[].class)
+                            .candidateBudget(7).resultLimit(8).depthLimit(9).returns(Runnable.class).provider("p").requiredModifiers(1).forbiddenModifiers(16).returnAssignableTo(Object.class).build().summary());
+            CompatibilityPolicy policy = CompatibilityPolicy.values()[0];
+            eq(head + "four:UNIQUE:DECLARED:null:null:null:null:2:16384:4096:256:" + policy + ":null:[" + String.class + ", null]:null:null",
+                    QuerySpec.builder(Target.class, MemberKind.METHOD).name("four").arguments(policy, "x", null).build().summary());
+            eq(head + "four:UNIQUE:DECLARED:null:null:null:null:0:16384:4096:256:" + policy + ":[]:[]:null:null",
+                    QuerySpec.builder(Target.class, MemberKind.METHOD).name("four").parameters().arguments(policy).build().summary());
+            String bare = head + "four:UNIQUE:DECLARED:null:null:null:null:-1:16384:4096:256:null:null:null:null:null";
+            eq(bare + ":req=1:forb=0:assign=null", QuerySpec.builder(Target.class, MemberKind.METHOD).name("four").requiredModifiers(1).build().summary());
+            eq(bare + ":req=0:forb=16:assign=null", QuerySpec.builder(Target.class, MemberKind.METHOD).name("four").forbiddenModifiers(16).build().summary());
+            eq(bare + ":req=0:forb=0:assign=" + Object.class, QuerySpec.builder(Target.class, MemberKind.METHOD).name("four").returnAssignableTo(Object.class).build().summary());
         });
     }
     private static void apiAdditionContracts() {
@@ -1785,6 +1891,17 @@ public final class CoreContractTest {
             expect(UnsupportedOperationException.class, () -> singleResult.members().clear());
             expect(NullPointerException.class, () -> new ResolutionResult(ResolutionStatus.RESOLVED, Collections.singletonList(null), receipt));
             expect(NullPointerException.class, () -> new ResolutionResult(ResolutionStatus.RESOLVED, Arrays.asList(token, null), receipt));
+            for (int size = 0; size <= 2; size++) {
+                List<MemberDescriptor> descriptors = new ArrayList<>(Collections.nCopies(size, d));
+                List<ResolvedMember> tokens = new ArrayList<>(Collections.nCopies(size, token));
+                ResolutionReceipt copiedReceipt = new ResolutionReceipt("q", Selection.ALL, ResolutionStatus.ALL_MATCHES, coverage, descriptors, "ok", null);
+                ResolutionResult copiedResult = new ResolutionResult(ResolutionStatus.ALL_MATCHES, tokens, copiedReceipt);
+                descriptors.clear(); tokens.clear();
+                eq(Collections.nCopies(size, d), copiedReceipt.descriptors());
+                eq(Collections.nCopies(size, token), copiedResult.members());
+                expect(UnsupportedOperationException.class, () -> copiedReceipt.descriptors().add(d));
+                expect(UnsupportedOperationException.class, () -> copiedResult.members().add(token));
+            }
 
             CandidateBatch emptyBatch = new CandidateBatch(Collections.emptyList(), "fp", "u", true);
             expect(UnsupportedOperationException.class, () -> emptyBatch.candidates().clear());
@@ -2480,10 +2597,10 @@ public final class CoreContractTest {
                 await(inFlight);
                 draining.close();
                 eq(0, providerCloses.get());
-                AtomicIntegerArray cellTable = (AtomicIntegerArray) field(CodeScope.class, "cells").get(draining);
-                Method admitCell = CodeScope.class.getDeclaredMethod("admitCell", AtomicIntegerArray.class);
+                AtomicInteger[] cellTable = (AtomicInteger[]) field(CodeScope.class, "cells").get(draining);
+                Method admitCell = CodeScope.class.getDeclaredMethod("admitCell", AtomicInteger[].class);
                 admitCell.setAccessible(true);
-                InvocationTargetException rejected = expect(InvocationTargetException.class, () -> admitCell.invoke(draining, cellTable));
+                InvocationTargetException rejected = expect(InvocationTargetException.class, () -> admitCell.invoke(draining, (Object) cellTable));
                 check(rejected.getCause() instanceof StalePlanException, "closed cell rejects with StalePlanException");
                 eq(0, providerCloses.get()); // rejected caller must never decrement PENDING or drain providers early
             } finally {
