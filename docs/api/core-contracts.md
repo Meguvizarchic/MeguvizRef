@@ -29,7 +29,7 @@ MeguvizRef 编译为 Java 17 字节码，零第三方生产依赖；Kotlin 消�
 - 协变返回或 bridge 方法导致返回类型表面不一致，或字节码/DEX 声明同名异型字段时，均在中断与预算限制内回退到声明域验证完整签名。
 - 所有类加载均采用 `Class.forName(name, false, loader)`，查询不会主动触发静态初始化。
 - 同一作用域（同一 epoch）从第二次查找起，owner 与类型的成功加载结果按“发起加载器引用 + 名字”缓存（1.2.0 起）：命中效果与对同一加载器重复调用 `Class.forName` 一致，不同加载器互不串用；加载失败不缓存，条目数不超过作用域容量，随 `advanceCodeEpoch` 与 `close` 清空。缓存命中后不再重复触发 `Class.forName` 内部的安全管理器检查（同一加载器与名称的权限仅首次检查），`getClassLoader()` 检查及回退逻辑不变。
-- 精确描述符路径不区分“成员不存在”与“被系统隐藏”，统一返回 `UNAVAILABLE`（`not_found_or_filtered`），不把未覆盖的隐藏域当成成员一定不存在；其他查询在可见域覆盖完整时返回 `NOT_FOUND_IN_VISIBLE_UNIVERSE`。
+- 精确描述符路径不区分“成员不存在”与“被系统隐藏”，统一返回 `UNAVAILABLE`（`not_found_or_filtered`），不把未覆盖的隐藏域当成成员一定不存在；其他查询在可见域覆盖完整时返回 `NOT_FOUND_IN_VISIBLE_UNIVERSE`。原因 `owner_type_unavailable` 既表示 owner 无法加载，也表示精确描述符中的参数、返回或字段类型无法加载。
 
 ### 继承层级与选择模式
 

@@ -46,6 +46,7 @@ jobs:
             ref-android/build/reports/lint-results-release.*
             samples/android-consumer/build/outputs/mapping/release/
   concurrency-checks:
+    name: ${{ matrix.check }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:

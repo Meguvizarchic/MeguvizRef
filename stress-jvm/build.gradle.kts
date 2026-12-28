@@ -12,11 +12,13 @@ dependencies {
 dependencyLocking { lockAllConfigurations() }
 val jcstressArgs = providers.gradleProperty("jcstress.args").orElse("-m quick")
 val jcstressReports = layout.buildDirectory.dir("reports/jcstress")
+// Without the (missing) resources directory: jcstress fails its @Contended probe on absent classpath directories.
+val jcstressRuntime = sourceSets["main"].output.classesDirs + configurations["runtimeClasspath"]
 tasks.register<JavaExec>("jcstress") {
     group = "verification"
     description = "Runs the jcstress tests on the host JDK 17 (not ART evidence)."
     dependsOn(tasks.named("classes"))
-    classpath = sourceSets["main"].runtimeClasspath
+    classpath = jcstressRuntime
     mainClass.set("org.openjdk.jcstress.Main")
     javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(17)) })
     val extra = jcstressArgs
@@ -30,7 +32,7 @@ tasks.register<JavaExec>("jcstress") {
 // Classpath for tools/mutation_check.py --jcstress (mutated ref-core classes are prepended to it).
 tasks.register("jcstressClasspath") {
     dependsOn(tasks.named("classes"))
-    val runtimePath = sourceSets["main"].runtimeClasspath.elements.map { elems ->
+    val runtimePath = jcstressRuntime.elements.map { elems ->
         elems.joinToString(File.pathSeparator) { it.asFile.absolutePath }
     }
     inputs.property("runtimePath", runtimePath)
