@@ -70,7 +70,7 @@ scope.advanceCodeEpoch("plugin-updated");
 ### 模式 4：批量导出原始 `Member` 给 Hook 或外部组件
 
 ```java
-// 1.2.0 推荐：resolveRaw 不建立 binding 槽位，避免在长生命周期导出大量成员时触及 4096 binding_capacity
+// 推荐（1.2.0+）：resolveRaw 不建立 binding 槽位，避免在长生命周期导出大量成员时触及 4096 binding_capacity
 RawResolution raw = scope.resolveRaw(QuerySpec.builder(TargetClass.class, MemberKind.METHOD)
         .name("onEvent")
         .selection(Selection.ALL)
@@ -103,8 +103,8 @@ try (CodeScope scope = CodeScope.open(appLoader, AccessPolicy.PRESERVE_JAVA_ACCE
 
 - **无锁调用与分段计数**：`MethodPlan.call`、`FieldPlan.get/set` 与 `ConstructorPlan.create` 不进入作用域监视锁；并发竞争时作用域会一次性切换为按线程散列的 128 字节填充计数单元。
 - **`close()` 排空约定**：`CodeScope.close()` 先拒绝新调用和解析，再对已在途的调用排空；它不阻塞等待正在执行的目标方法返回。若有已注册的 `ProviderRegistry`，最后一个排空退出的工作线程或无在途时的 `close()` 会执行 Provider 关闭。
-- **单飞等待（single-flight）**：同一未命中查询并发执行时共享一次解析，等待超时为 `2000 ms`，并发在途查询数上限为 `min(capacity, 256)`。等待者线程被中断时返回 `CANCELLED`，且 `receipt().interruptionOrigin()` 为 `SINGLE_FLIGHT_WAITER`。
-- **容量限制**：默认容量 `4096` 同时约束查询/schema 缓存、成员表缓存保留的 `Member` 引用总数以及已发布的 `binding` 数量。新绑定超出上限会返回 `PARTIAL`（原因为 `binding_capacity`），不会驱逐已发布的绑定。
+- **单飞等待（single-flight）**：同一未命中查询并发执行时共享一次解析，等待超时默认为 `2000 ms`（1.2.3 起可通过 `CodeScope.Options.withSingleFlightTimeoutMillis` 在 `1..600000 ms` 范围配置），并发在途查询数上限为 `min(capacity, 256)`。等待者线程被中断时返回 `CANCELLED`，且 `receipt().interruptionOrigin()` 为 `SINGLE_FLIGHT_WAITER`。
+- **容量限制**：默认容量 `4096` 分别约束查询/schema/类型缓存、成员表缓存保留的 `Member` 引用总数、可选的独立 `rawCacheMap` 以及已发布的 `binding` 数量。新绑定超出上限会返回 `PARTIAL`（原因为 `binding_capacity`），不会驱逐已发布的绑定。
 
 ## 3. 高频问题排查表
 
@@ -114,7 +114,7 @@ try (CodeScope scope = CodeScope.open(appLoader, AccessPolicy.PRESERVE_JAVA_ACCE
 | `NOT_FOUND_IN_VISIBLE_UNIVERSE` | 在目标类可见域内完整检查后无匹配成员 | 若需查父类方法，改用 `Hierarchy.SUPERCLASSES`；若成员被 R8 裁剪，检查消费方 Keep 规则 |
 | `UNAVAILABLE` | 类缺失、链接失败或被系统隐藏 API 过滤 | 不区分“不存在”与“被系统过滤”；检查 `receipt().reason()` 与 `causeType()`，走功能降级分支 |
 | `PARTIAL`（`binding_capacity`） | 同一 `CodeScope` 绑定成员数超过容量上限 | 仅导出原始成员时改用 `resolveRaw`；或增大 `open` 容量 / 按生命周期拆分作用域 |
-| `PARTIAL`（`single_flight_timeout`） | 并发同键查询等待超过 2000 ms | 排查查询工厂或自定义 Provider 是否存在慢 I/O 或锁争用 |
+| `PARTIAL`（`single_flight_timeout`） | 并发同键查询等待超过配置的超时（默认 2000 ms） | 排查慢 I/O 或锁争用，或通过 `CodeScope.Options.withSingleFlightTimeoutMillis(...)` 放宽超时 |
 | `CANCELLED` | 线程进入前已中断或等待期间被中断 | 检查 `receipt().interruptionOrigin()`，按中断协议清理并重试或放弃 |
 | `ACCESS_DENIED` / `IllegalAccessException` | `TRY_SUPPRESS_JAVA_CHECKS` 下 `setAccessible(true)` 被模块封装或安全策略拒绝 | 检查 `cause`；确认模块导出配置或改走公开接口 |
 | `StalePlanException` | 计划所在 `CodeScope` 已 `close()` 或已调用 `advanceCodeEpoch` | 在当前有效 `CodeScope` 重新解析并绑定新计划 |

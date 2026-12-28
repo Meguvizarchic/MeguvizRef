@@ -1,6 +1,6 @@
 ---
 name: meguviz-ref
-description: 指导在 Java 17 与 Android API 27+ 工程中接入与迁移 MeguvizRef（io.github.jichuo1.meguviz:meguviz-ref-*:1.2.0），替代脆弱的 Class.forName、getDeclaredMethod 静态缓存与跨加载器反射封装。遇到“JVM 反射解析”“CodeScope”“QuerySpec”“MethodPlan”“FieldPlan”“ConstructorPlan”“RawResolution”“代码代次刷新”“R8 反射保留”时触发。若需拦截方法执行 Hook，转交 meguviz-hook；若需扫描未加载 DEX/APK，转交 dexmeguviz（或 hook-dex-bridge）。
+description: 指导在 Java 17 与 Android API 27+ 工程中接入与迁移 MeguvizRef（io.github.jichuo1.meguviz:meguviz-ref-*:1.2.3），替代脆弱的 Class.forName、getDeclaredMethod 静态缓存与跨加载器反射封装。遇到“JVM 反射解析”“CodeScope”“QuerySpec”“MethodPlan”“FieldPlan”“ConstructorPlan”“RawResolution”“代码代次刷新”“R8 反射保留”时触发。若需拦截方法执行 Hook，转交 meguviz-hook；若需扫描未加载 DEX/APK，转交 dexmeguviz（或 hook-dex-bridge）。
 ---
 
 # MeguvizRef 接入与迁移
@@ -27,22 +27,22 @@ description: 指导在 Java 17 与 Android API 27+ 工程中接入与迁移 Megu
 
 ## 第 2 阶段：选择模块与接入依赖
 
-`io.github.jichuo1.meguviz:meguviz-ref-*:1.2.0` 已发布至 Maven Central，可通过 `meguviz-bom:1.2.0` 统一管理版本：
+`io.github.jichuo1.meguviz:meguviz-ref-*:1.2.3` 可通过 `meguviz-bom:1.2.3` 或显式坐标引入：
 
 | 适用场景 | 制品坐标（groupId: `io.github.jichuo1.meguviz`） | 依赖边界与要求 |
 | --- | --- | --- |
-| 查询、作用域与调用计划（核心必选） | `meguviz-ref-core:1.2.0` | Java 17 字节码，零第三方生产依赖 |
-| 结构化回执 JSON 与磁盘持久化恢复 | `meguviz-ref-diagnostics:1.2.0` | 传递依赖 `ref-core`，仅持久化/独立复验时引入 |
-| Android 平台环境路径与 ABI 快照 | `meguviz-ref-android:1.2.0` | 需 `minSdk 27`、`compileSdk 37+`，不持有 `Context` |
+| 查询、作用域与调用计划（核心必选） | `meguviz-ref-core:1.2.3` | Java 17 字节码，零第三方生产依赖 |
+| 结构化回执 JSON、独立复验与单文件/目录持久化 | `meguviz-ref-diagnostics:1.2.3` | 传递依赖 `ref-core`，仅持久化/独立复验时引入 |
+| Android 平台环境快照与 APK 强代码身份辅助 | `meguviz-ref-android:1.2.3` | 需 `minSdk 27`、`compileSdk 37.2+`，不持有 `Context` |
 
 ```kotlin
 dependencies {
-    implementation(platform("io.github.jichuo1.meguviz:meguviz-bom:1.2.0"))
+    implementation(platform("io.github.jichuo1.meguviz:meguviz-bom:1.2.3"))
     implementation("io.github.jichuo1.meguviz:meguviz-ref-core")
 }
 ```
 
-- **依赖最小化**：仅做内存反射解析时不要引入 `ref-diagnostics` 或 `ref-android`；若仅需从已发布版本获取且不启用 BOM，可直接写明 `:1.2.0`。
+- **依赖最小化**：仅做内存反射解析时不要引入 `ref-diagnostics` 或 `ref-android`；若不使用 BOM，可直接写明 `:1.2.3`。
 - **兄弟库协作边界**：需要安装方法拦截 Hook 时，使用 `meguviz-hook` 的 `hook-ref-bridge` 复用 `CodeScope`；需要离线扫描未加载 DEX 字节定位混淆方法时，转交 `dexmeguviz`（或 `hook-dex-bridge`），不要在 `MeguvizRef` 中自行遍历字节码。
 
 ## 第 3 阶段：执行最小迁移与生命周期对齐
@@ -52,8 +52,8 @@ dependencies {
 ```java
 // 1. 作用域内绑定与复用调用计划（按需选择 AccessPolicy）
 try (CodeScope scope = CodeScope.open(targetLoader, AccessPolicy.PRESERVE_JAVA_ACCESS)) {
-    MethodPlan sub = scope.bindMethod(QuerySpec.method(String.class, "substring", int.class));
-    Object slice = sub.call("Meguviz", 4); // "viz"
+    MethodPlan sub = scope.bindMethod(QuerySpec.exactMethod(String.class, "substring", String.class, int.class));
+    Object slice = sub.call1("Meguviz", 4); // "viz"（单参免 null 变长歧义；零参用 call0）
 
     // 2. 结构条件查找父类或重载成员
     QuerySpec inherited = QuerySpec.builder(SubTarget.class, MemberKind.METHOD)
@@ -63,12 +63,12 @@ try (CodeScope scope = CodeScope.open(targetLoader, AccessPolicy.PRESERVE_JAVA_A
             .selection(Selection.UNIQUE)
             .build();
     MethodPlan compute = scope.bindMethod(inherited);
-    Object result = compute.call(targetInstance, 42);
+    Object result = compute.call1(targetInstance, 42);
 
     // 3. 批量导出原始 Member 给外部桥接（不占 4096 binding 槽位）
     RawResolution raw = scope.resolveRaw(QuerySpec.exact(
             MemberDescriptor.method("com.example.HookTarget", "onEvent", "V", "Ljava/lang/String;")));
-    if (raw.status() == ResolutionStatus.ALL_MATCHES || raw.status() == ResolutionStatus.RESOLVED) {
+    if (raw.status() == ResolutionStatus.RESOLVED && raw.receipt().coverage().complete()) {
         for (Member m : raw.members()) { /* 由调用方接管后续生命周期 */ }
     }
 }

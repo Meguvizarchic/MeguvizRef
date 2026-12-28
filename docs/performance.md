@@ -1,6 +1,6 @@
-# 性能说明（1.2.0）
+# 性能说明（1.2.0–1.2.3）
 
-本页记录 1.2.0 两轮性能改动的依据、验证方法、主机测量结果和后续方向。
+本页记录 1.2.0 两轮性能改动与 1.2.3 增量优化的依据、验证方法、主机测量结果和后续方向。
 
 > **适用范围与验证说明**：以下测量与并发校验数据均来自宿主 JDK 17 x86-64 环境，不代表 Android ART 运行时或真实设备的性能收益，设备端收益需在目标设备另行基准验证。
 
@@ -31,7 +31,7 @@ bash gradlew -Pmeguviz.benchmarks=true :benchmark-jvm:jmh \
 
 ### jcstress
 
-`stress-jvm/` 是可选的 [jcstress](https://github.com/openjdk/jcstress) 0.16 模块（Maven Central 上的最新版本），同样只在显式开启时纳入构建，不参与 `verifyHost` 和 CI：
+`stress-jvm/` 是可选的 [jcstress](https://github.com/openjdk/jcstress) 0.16 模块（Maven Central 上的最新版本），同样只在显式开启时纳入构建，不参与 `verifyHost`（CI 仅编译 `:stress-jvm:classes` 而不执行耗时 jcstress 运行）：
 
 ```sh
 # 约 1.5 分钟：单一 JVM 配置、不拆分各 actor 的编译模式
@@ -275,12 +275,27 @@ MeguvizHook 桥接计划用一个作用域解析同一 owner 上的多个描述�
 
 - 多线程共享一个作用域的计划调用从随线程数线性上升变为基本持平：8 线程 725 → 28.9 ns/op（8 vCPU 为 4 核 × 2 SMT），与"每线程一个作用域"的参照相当。单线程调用和作用域开关没有变化。
 - 同一作用域解析 20 个目标时，结构查询快约 10%，完整精确描述符快约 30%（类型缓存省去重复的 `Class.forName`）。每个目标一个作用域时成员表无法复用，主要成本仍是每次的 `getDeclaredMethods()` 复制，这正是桥接应在同一次安装中共用一个作用域的原因。
-- 后续收束优化中，`CodeScope` 的 `cache` 与 `memberSlots` 改为按需懒分配（不增加实例字段），主机 JDK 17 JMH 下 `ResolveBenchmark.scopeOpenClose` 单次分配进一步由 376 B/op 降至 272 B/op，纯 `resolveRaw` 会话亦不再预分配这两个 Map。
+- 后续收束优化中，`CodeScope` 的 `cache` 与 `memberSlots` 改为按需懒分配，并在 `1.2.3` 中加入精确签名直查快路径（`ReflectionResolver.directStructural`）、8 槽无锁热点查询表（`recentTable`）、可选负/原始结果缓存、`loaded` 真 LRU 淘汰以及 `FieldPlan` 原始类型零装箱 / `MethodPlan.call0` 零数组调用。
+
+### 1.2.3 新增路径测量（宿主 JDK 17.0.21.1 x86-64，JMH 1.37，`-f 1 -wi 3 -i 3 -w 500ms -r 500ms -prof gc`）
+
+| 基准 | 线程 | 1.2.3 ns/op | 1.2.3 B/op | 说明 |
+|---|---|---|---|---|
+| `ResolveBenchmark.structuralMissFreshScope`（155 方法参照） | 1 | 3842.3 | 16624 | 无返回类型的 `UNIQUE` 需枚举声明表 |
+| `ResolveBenchmark.directExactMethodMissFreshScope` | 1 | 848.5 | 2000 | `QuerySpec.exactMethod` 直查快路径，约 4.5× 提速、8.3× 降分配 |
+| `ResolveBenchmark.alternatingFourHits`（4 组不同查询交替） | 1 | 27.05 | 0 | 写时复制 8 槽无锁 `recentTable`，单次约 6.76 ns、0 分配 |
+| `ResolveBenchmark.negativeCacheHit` | 1 | 6.92 | 0 | `Options.withNegativeCache(true)` 无锁命中 |
+| `ResolveBenchmark.rawCacheHit` | 1 | 15.17 | 0 | `Options.withRawCache(true)` 命中已准备成员 |
+| `ResolveBenchmark.scopeOpenClose` | 1 | 53.9 | 288 | 懒分配仍低于 1.2.0 的 376 B/op |
+| `InvokeBenchmark.planFieldGetInt` | 1 | 12.31 | 0 | 原始 `int` 字段零装箱读取 |
+| `InvokeBenchmark.planCall0` | 1 | 12.59 | 0 | 零参调用零 `Object[]` 分配 |
+
+1.2.3 下 `stress-jvm` 的 9 项 jcstress 测试（`-m quick -jvmArgs -Xmx1g -sc false`，18 配置）全部通过，`tools/mutation_check.py` 扩展至 23 项变异全部击杀。
 
 ## 后续方向
 
-1. 在 ART 设备上验证分段在途计数、成员表与类型缓存（`samples/android-consumer`），补充设备数据；手机大小核的缓存行为与 x86 SMT 不同。
-2. MeguvizHook 桥接在 `1.2.0` 已采用 `resolveRaw`（避免累计 binding）和 `isCurrent`（单次加锁合并检查）。
+1. 在目标 ART 设备上运行 `samples/android-consumer`（已新增 `exactMethod` 直查与 4 线程竞争调用场景）补充真机数据；手机大小核的缓存行为与 x86 SMT 不同。
+2. 消费方（如 BIL `KavaMemberLookup` 与 `hook-ref-bridge`）升级至 `1.2.3` 后，可直接以 `QuerySpec.exactMethod`/`exactField`/`exactConstructor`、`Selection.FIRST` 及 `CodeScope.Options`（`negativeCache` + `rawCache`）替代外层旁路直查与手写缓存。
 3. 回执与结果的内部免复制构造需要跨包 API，若将来调整包结构可再评估。
 4. jcstress 目前只在 x86 主机上运行；如有 ARM 主机，补跑一次完整组合。
 

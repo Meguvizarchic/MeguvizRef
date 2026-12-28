@@ -14,7 +14,9 @@
 
 ## 3. 文件存储与恢复条件
 
-- `FileReceiptStore` 使用键的 SHA-256 作为文件名，键校验拒绝孤立 UTF-16 代理项以避免 UTF-8 替换碰撞；要求调用方独占存储目录并限制最大条目数，拒绝符号链接与非常规文件，不负责跨多写入进程的容量协调。
+- `FileReceiptStore` 使用键的 SHA-256 作为文件名，键校验拒绝孤立 UTF-16 代理项以避免 UTF-8 替换碰撞；要求调用方独占存储目录并限制最大条目数（`1..10000`），拒绝符号链接与非常规文件，不负责跨多写入进程的容量协调；支持 `delete(key)`、`clear()` 与前置常规文件/容量校验的 `writeAll(Map)`（1.2.3 起；`MemoryReceiptStore.writeAll` 同样前置校验键值并在超容时按 LRU 淘汰）。
+- `CompactFileReceiptStore`（1.2.3 新增）将全部收据打包保存在单个带魔数与末尾 SHA-256 校验的 `receipts.mvxr` 快照文件中（条目容量 `1..10000`，单文件上限 `32 MiB`），默认支持满容量 LRU 淘汰（亦可选严格拒绝模式），调用 `writeAll(Map)` 时仅执行一次临时文件写入、`fsync` 与 `ATOMIC_MOVE`，适合 Android 冷启动批量持久化。
+- `ReceiptJson.explain(ResolutionReceipt)` 自 1.2.3 起同时输出 `interruption_origin` 字段（`UNKNOWN` / `SINGLE_FLIGHT_WAITER`）；`IndependentVerifier.verify` 优先走 `getDeclaredMethod` / `getDeclaredField` / `getDeclaredConstructor` 直查快路径，在协变返回、同名异型字段、缺参类或 `SecurityException` / `LinkageError` 时回退全表扫描，降低 `PersistentResolutions.restore` 冷启动开销且保持跨加载器与安全策略下的等价判定。
 - 写入流程为：写临时文件 → 刷盘（`force`） → 检查线程中断标志 → 原子替换目标文件。无法执行原子替换时保留旧记录、清理临时文件（不掩盖主异常）并抛出 `IOException`。
 - 恢复时必须传入与目标 `CodeScope` 一致的 `ClassLoader`（允许为 `null` 表示引导类加载器）及当前实际的强 `CodeIdentity`。`PersistentResolutions.restore` 在重新绑定阶段遇到作用域取消或关闭/代次过期时分别返回 `Status.CANCELLED` 与 `Status.STALE_IDENTITY`，并保留原始 `ResolutionResult`。库会校验加载器与访问策略，代码集合变更与作用域 epoch 同步仍由外部加载系统负责。持久化文件不是安全边界，不能把不可信的哈希值宣称为已验证代码。
 

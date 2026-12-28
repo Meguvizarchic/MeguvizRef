@@ -25,14 +25,14 @@
 ```
 
 - `centralBundle` 本身不直接运行验证任务，打包前请先执行 `verifyHost` 与 `-Pmeguviz.profile=android verifyAndroid`。
-- 构建强制要求 `-Pmeguviz.central=true`；需同时启用 `android` profile，才会包含 `meguviz-ref-android`。
+- 构建强制要求 `-Pmeguviz.central=true` 与 `-Pmeguviz.profile=android`，保证发布包完整包含三个模块。
 - 签名时会弹出 Pinentry 窗口，输入 GPG 口令。
 - 产物为 `build/central/meguviz-ref-<版本>-central.zip`，内含三个模块的全部文件、签名和校验文件。
 
 ## 上传与发布
 
 1. 打开 <https://central.sonatype.com/publishing>，点击 Publish Component。
-2. 填写 Deployment Name（如 `meguviz-ref-1.2.0`），选择上面生成的 zip 上传。
+2. 填写 Deployment Name（如 `meguviz-ref-1.2.3`），选择上面生成的 zip 上传。
 3. 等待 Portal 校验通过（签名、POM 元数据、校验和）。失败时按报错修复后重新生成并上传。
 4. 校验通过后点击 Publish。通常几十分钟后可在 <https://repo1.maven.org/maven2/io/github/jichuo1/meguviz/> 查到。
 

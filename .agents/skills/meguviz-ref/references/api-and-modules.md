@@ -1,16 +1,16 @@
 # MeguvizRef API 与模块速查
 
-本文汇总 MeguvizRef `1.2.0` 的真实 Maven 制品、编译要求、核心类签名以及家族配合边界，所有符号均以仓库源码为依据。
+本文汇总 MeguvizRef `1.2.3` 的真实 Maven 制品、编译要求、核心类签名以及家族配合边界，所有符号均以仓库源码为依据。
 
 ## 1. 制品与工具链要求
 
-统一 groupId：`io.github.jichuo1.meguviz`，当前发布版本 `1.2.0`（支持 `io.github.jichuo1.meguviz:meguviz-bom:1.2.0` 统一对齐）。
+统一 groupId：`io.github.jichuo1.meguviz`，当前版本 `1.2.3`（对 `1.0.0` / `1.2.0` 完全二进制兼容）。
 
 | 制品 `artifactId` | 核心能力 | 编译/运行要求 | 第三方生产依赖 |
 | --- | --- | --- | --- |
 | `meguviz-ref-core` | 描述符、查询规范、作用域、调用计划、SPI | Java 17 字节码 | 无（仅 JDK） |
-| `meguviz-ref-diagnostics` | 强代码身份、收据 JSON、文件存储与复验 | Java 17 字节码，依赖 `ref-core` | 无 |
-| `meguviz-ref-android` | `AndroidEnvironment`（APK 路径与 ABI 快照） | Android `minSdk 27`、`compileSdk 37+`、Java 17 | 无 |
+| `meguviz-ref-diagnostics` | 强代码身份、收据 JSON、单文件/目录存储与复验 | Java 17 字节码，依赖 `ref-core` | 无 |
+| `meguviz-ref-android` | `AndroidEnvironment` 与 `AndroidCodeIdentities` | Android `minSdk 27`、`compileSdk 37.2+`、Java 17 | 无 |
 
 > 备用 Maven 仓库：`https://raw.githubusercontent.com/Meguvizarchic/MeguvizRef/maven/`；JitPack 坐标组为 `com.github.jichuo1.MeguvizRef`，请勿在同一工程混用不同来源的坐标。
 
@@ -24,6 +24,7 @@
   - `static CodeScope open(ClassLoader loader)`（默认 `AccessPolicy.PRESERVE_JAVA_ACCESS`，容量 `4096`）
   - `static CodeScope open(ClassLoader loader, AccessPolicy accessPolicy)`（容量 `4096`）
   - `static CodeScope open(ClassLoader loader, AccessPolicy accessPolicy, int capacity)`（`capacity` 范围 `1..1000000`）
+  - `static CodeScope openWithOptions(ClassLoader loader, CodeScope.Options options)`（1.2.3，可配置 `singleFlightTimeoutMillis`、`negativeCache`、`rawCache`）
   - `void installProviders(ProviderRegistry registry, CodeIdentity codeIdentity)`（仅可在首次解析前调用一次，且需 `CodeIdentity.Strength.STRONG`）
 - **状态与一致性核对**
   - `State state()`：`OPEN` / `RETIRING` / `CLOSED`
@@ -34,7 +35,7 @@
   - `String closeFailureType()`（仅在排空后 Provider 关闭失败时记录异常类名）
 - **查询、绑定与导出**
   - `ResolutionResult resolve(QuerySpec query)`
-  - `RawResolution resolveRaw(QuerySpec query) throws IllegalAccessException`（不创建 binding、不写入查询缓存，返回 `RawResolution`）
+  - `RawResolution resolveRaw(QuerySpec query) throws IllegalAccessException`（不创建 binding、不写入 `resolve` 令牌缓存；开启 `Options.rawCache(true)` 时写入独立 `rawCacheMap`）
   - `MethodPlan bindMethod(ResolvedMember member) throws IllegalAccessException`
   - `MethodPlan bindMethod(QuerySpec query) throws IllegalAccessException`（等价于 `bindMethod(resolve(query).requireSingle())`）
   - `FieldPlan bindField(ResolvedMember member) throws IllegalAccessException` / `bindField(QuerySpec query)`
@@ -64,14 +65,15 @@
 
 - `QuerySpec`（`RULE_VERSION = "mvx-ref-1"`，`SCHEMA_MAJOR = 1`）
   - `static QuerySpec exact(MemberDescriptor descriptor)`（可移植精确查询，默认 `Selection.EXACT`）
+  - `static QuerySpec exactMethod(Class<?> owner, String name, Class<?> returnType, Class<?>... parameters)` / `exactField(Class<?> owner, String name, Class<?> fieldType)` / `exactConstructor(Class<?> owner, Class<?>... parameters)`（1.2.3，常规路径直查不枚举整类成员表；协变/桥接/同名异型或异常时自动回退）
   - `static QuerySpec method(Class<?> owner, String name, Class<?>... parameters)`（runtime-only，默认 `UNIQUE` + `DECLARED`）
   - `static QuerySpec field(Class<?> owner, String name)`（runtime-only，默认 `UNIQUE` + `DECLARED`）
   - `static QuerySpec constructor(Class<?> owner, Class<?>... parameters)`（runtime-only，默认 `UNIQUE` + `DECLARED`）
   - `static Builder builder(Class<?> owner, MemberKind kind)` / `static Builder builder(String owner, MemberKind kind)`
   - `Builder` 配置项：
-    - `name(String)`、`parameters(Class<?>...)`、`arguments(CompatibilityPolicy, Object...)`、`returns(Class<?>)`
+    - `name(String)`、`parameters(Class<?>...)`、`arguments(CompatibilityPolicy, Object...)`、`returns(Class<?>)`、`returnAssignableTo(Class<?>)`
     - `hierarchy(Hierarchy)`、`selection(Selection)`
-    - `staticOnly(boolean)`、`bridge(boolean)`、`synthetic(boolean)`、`parameterCount(int)`
+    - `staticOnly(boolean)`、`bridge(boolean)`、`synthetic(boolean)`、`requiredModifiers(int)`、`forbiddenModifiers(int)`、`parameterCount(int)`
     - `candidateBudget(int)`（默认 `16384`）、`resultLimit(int)`（默认 `4096`）、`depthLimit(int)`（默认 `256`）、`provider(String id)`
 - `AccessPolicy`：`PRESERVE_JAVA_ACCESS`、`TRY_SUPPRESS_JAVA_CHECKS`
 - `Hierarchy`：`DECLARED`（仅声明类）、`SUPERCLASSES`（当前类沿父类逐级向上至 `Object`，不枚举接口 DAG）、`JAVA_PUBLIC`（公开成员语义）
@@ -82,9 +84,9 @@
 
 ### 2.4 调用计划与结果：`invoke`、`result` 与 `evidence`
 
-- `MethodPlan`：`Object invoke(Object receiver, Object[] arguments)`、`Object call(Object receiver, Object... arguments)`、`MemberDescriptor descriptor()`
-- `FieldPlan`：`Object get(Object receiver)`、`void set(Object receiver, Object value)`、`MemberDescriptor descriptor()`
-- `ConstructorPlan`：`Object newInstance(Object[] arguments)`、`Object create(Object... arguments)`、`MemberDescriptor descriptor()`
+- `MethodPlan`：`invoke(receiver, Object[])`、`call(receiver, Object...)`、`call0(receiver)`、`call1(receiver, arg0)`、`call2(receiver, arg0, arg1)`、`callStatic(Object...)`、`descriptor()`
+- `FieldPlan`：`get(receiver)`、`set(receiver, value)`、`getBoolean/setBoolean` ... `getDouble/setDouble`（8 种原始类型零装箱访问）、`descriptor()`
+- `ConstructorPlan`：`newInstance(Object[])`、`create(Object...)`、`create0()`、`create1(arg0)`、`descriptor()`
 - `StalePlanException`（继承 `IllegalStateException`）：作用域已关闭或 epoch 已推进时抛出
 - `ResolutionResult`：`ResolutionStatus status()`、`List<ResolvedMember> members()`、`ResolutionReceipt receipt()`、`ResolvedMember requireSingle()`
 - `RawResolution`：`ResolutionStatus status()`、`List<Member> members()`、`ResolutionReceipt receipt()`
@@ -95,10 +97,11 @@
 ### 2.5 诊断、持久化与 Android：`ref-diagnostics` / `ref-android`
 
 - `CodeIdentities.hashFiles(Map<String, Path> files, String loadingConfiguration, String ruleVersion)`（生成 `CodeIdentity.Strength.STRONG`）
-- `FileReceiptStore(Path directory, int capacity)` / `MemoryReceiptStore`（实现 `ReceiptStore`）
+- `CompactFileReceiptStore(Path directory, int capacity[, boolean evictWhenFull])`（1.2.3，单文件批量原子快照）/ `FileReceiptStore` / `MemoryReceiptStore`（均实现 `ReceiptStore`，支持 `read`/`write`/`writeAll`/`delete`/`clear`）
 - `PersistentResolutions.restore(ReceiptStore store, String key, CodeIdentity current, AccessPolicy policy, ClassLoader loader, CodeScope scope)`
   - 返回 `LoadResult`（`Status`：`REBOUND` / `MISS` / `INVALID_RECORD` / `STALE_IDENTITY` / `POLICY_MISMATCH` / `IO_FAILURE` / `UNAVAILABLE` / `CANCELLED`）
-- `AndroidEnvironment.capture(Context context)`：复制 API、targetSdk、APK/split 路径与支持 ABI 列表，不持有 `Context` 或 `ClassLoader`
+- `AndroidEnvironment.capture(Context context)`：复制 API、targetSdk、APK/split 路径、支持 ABI 列表与 `vmVersion()`，不持有 `Context` 或 `ClassLoader`
+- `AndroidCodeIdentities.fromContext(Context, loadingConfiguration[, ruleVersion])` / `fromApplicationInfo(...)` / `defaultLoadingConfiguration(Context)`（1.2.3）：计算 base + split APKs 的强 `CodeIdentity`
 
 ## 3. 与家族其他库的配合边界
 

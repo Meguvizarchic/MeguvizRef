@@ -7,7 +7,9 @@ MeguvizRef 编译为 Java 17 字节码，零第三方生产依赖；Kotlin 消�
 - `TypeDescriptor.of` 会校验 JVM 类型语法、`void` 合法位置、最多 255 维数组、禁止 `'\0'` 与孤立 UTF-16 代理项（允许合法代理对）以及长度预算，且解析类型时不主动初始化类。
 - `MemberDescriptor` 保存真实声明类 `owner`、成员种类、名称、完整参数列表及返回/字段类型，名称与 `owner` 同样拒绝 `'\0'` 与孤立代理项。
 - `QuerySpec.exact(MemberDescriptor)` 是可跨进程持久化的精确描述查询；`QuerySpec.builder(Class, MemberKind)` 及各类接受 `Class` 或实参的快捷入口仅用于当前运行时，缓存按 `Class` 对象引用隔离，不会把不同加载器下的同名类合并。实参入口仅记录参数运行时 `Class`（或 `null`），不保留接收者或参数对象值。
-- `QuerySpec.method(owner, name, parameters...)`、`QuerySpec.field(owner, name)` 和 `QuerySpec.constructor(owner, parameters...)`（1.2.0 新增）分别等价于对应 `builder` 加上 `name` / `parameters` 后调用 `build()`：默认采用 `Selection.UNIQUE` 与 `Hierarchy.DECLARED`，按参数 `Class` 身份精确匹配，不附加 `bridge` / `synthetic` 等额外过滤。
+- `QuerySpec.method(owner, name, parameters...)`、`QuerySpec.field(owner, name)` 和 `QuerySpec.constructor(owner, parameters...)`（1.2.0 新增）分别等价于对应 `builder` 加上 `name` / `parameters` 后调用 `build()`：默认采用 `Selection.UNIQUE` 与 `Hierarchy.DECLARED`，按参数 `Class` 身份精确匹配。
+- `QuerySpec.exactMethod(owner, name, returnType, parameters...)`、`QuerySpec.exactField(owner, name, fieldType)` 和 `QuerySpec.exactConstructor(owner, parameters...)`（1.2.3 新增）在已知返回/字段 `Class` 类型时直接走精确反射快路径，不触发整类成员表枚举与 `Class.forName`。
+- `QuerySpec.Builder` 支持 `requiredModifiers(int)`、`forbiddenModifiers(int)` 与 `returnAssignableTo(Class<?>)`（1.2.3 新增），其中修饰符掩码冲突在 `build()` 时抛出 `IllegalArgumentException`；上述过滤同时作用于结构查询、直查快路径和 Provider 独立复核。
 
 ### 查询复用与类加载器持有边界
 
@@ -37,7 +39,7 @@ MeguvizRef 编译为 Java 17 字节码，零第三方生产依赖；Kotlin 消�
 |  | `SUPERCLASSES` | 按当前类、父类直至 `Object` 逐级搜索，不枚举接口继承图 |
 |  | `JAVA_PUBLIC` | 使用 Java 公开成员查询语义（等同 `getMethods` / `getFields` 可见范围） |
 | 匹配模式 `Selection` | `UNIQUE` | 默认值；要求完整可见域内仅存在唯一匹配，发现两个不同真实成员即直接判定歧义 |
-|  | `FIRST` | 按公开反射枚举顺序找到首项即停；即使返回 `RESOLVED`，也不代表覆盖完整或唯一 |
+|  | `FIRST` | 找到首项即停（结构枚举遵循公开反射顺序；具名精确参数直查走 `getDeclaredMethod`/`getMethod`/`getDeclaredField`/`getField` 语义并跳过 bridge 方法，不承诺与多接口或协变桥接数组顺序一致）；即使返回 `RESOLVED`，也不代表覆盖完整或唯一 |
 |  | `ALL` | 收集所有匹配成员；达到 `resultLimit` 时保守标为 `PARTIAL` |
 |  | `EXACT` | 由 `QuerySpec.exact` 使用，按完整描述符精确匹配 |
 | 参数兼容 `CompatibilityPolicy` | `LEGACY_BIL` | 严格装箱匹配，`null` 仅匹配引用类型，不做原始类型拓宽 |
@@ -49,17 +51,18 @@ MeguvizRef 编译为 Java 17 字节码，零第三方生产依赖；Kotlin 消�
 
 ## 3. 缓存机制与容量限制
 
-- **结构查询成员表复用**：结构筛选按 `name` / `static` / `arity` / 标志位先短路，再建立一次参数快照（私有数组不通过 getter 泄露）。同一作用域内，结构查询按 `(Class 身份, 成员种类, public/declared)` 复用首次枚举得到的成员表并保持枚举顺序；`LinkageError` / `SecurityException` 枚举失败不缓存，成员表随 `advanceCodeEpoch` 与 `close` 清空。若首次枚举之后才注册 Android hidden API 豁免或类结构发生改变，需推进 epoch 或新建作用域。Provider 候选域与覆盖复核继续直接枚举。`parameterReads` 仅统计成功构建的方法或构造器 schema，不包含失败读取、独立复核、精确路径直接反射以及 VM 内部分配。
-- **查询缓存与无锁最近命中**：精确查询不创建全类 schema；schema 缓存有界。查询缓存仅保存完整且稳定的正向结果，没有负缓存。命中最近使用的一项时不加锁直接返回，同时保持 LRU 顺序与 `cacheHits` 计数。
-- **容量 4096 约束**：默认容量 4096 同时约束查询缓存、schema 缓存、成员表缓存保留的 `Member` 引用总数（空表计 1，单表超容时只用一次不保留）以及当前存活的绑定数量。前三类按 LRU 淘汰；已发布的 binding 不自动驱逐，新成员超出 binding 容量时返回 `PARTIAL`（`binding_capacity`），既有计划仍可正常调用。长期运行场景应按需设置容量或定期重建作用域。
+- **精确签名直查快路径（1.2.3 起）**：未携带 `arguments(...)` 时，对 `CONSTRUCTOR + parameters`、`DECLARED`/`SUPERCLASSES` 下 `METHOD + name + parameters + (returnClass != null || Selection.FIRST)` 与 `FIELD + name + (returnClass != null || Selection.FIRST)`、`JAVA_PUBLIC` 下具名精确参数 `Selection.FIRST` 命中，以及上述各类精确查询的缺失探测（含无返回类型的 `QuerySpec.method/field` 缺失探测），解析器直接调用 `getDeclaredMethod` / `getDeclaredField` / `getDeclaredConstructor`（或 `getMethod` / `getField`）而不枚举整类成员表；无返回类型的 `QuerySpec.method/field` 命中、`JAVA_PUBLIC` 非 `FIRST` 命中、协变返回/合成桥接/同名异型字段不匹配、条件不满足或 `LinkageError` / `SecurityException` 时自动回退到结构枚举。
+- **结构查询成员表复用**：结构筛选按 `name` / `static` / 修饰符 / `arity` / 标志位先短路，再建立一次参数快照（私有数组不通过 getter 泄露）。同一作用域内，结构查询按 `(Class 身份, 成员种类, public/declared)` 复用首次枚举得到的成员表并保持枚举顺序；`LinkageError` / `SecurityException` 枚举失败不缓存，成员表随 `advanceCodeEpoch` 与 `close` 清空。若首次枚举之后才注册 Android hidden API 豁免或类结构发生改变，需推进 epoch 或新建作用域。Provider 候选域与覆盖复核继续直接枚举。`parameterReads` 仅统计成功构建的方法或构造器 schema，不包含失败读取、独立复核、精确路径直接反射以及 VM 内部分配。
+- **查询缓存、多槽无锁热点表与可选负/原始缓存**：精确查询不创建全类 schema；schema 缓存与精确类型加载缓存（`loaded`）均按容量做 LRU 淘汰。默认仅保存完整且稳定的正向结果；通过 `CodeScope.openWithOptions(loader, CodeScope.Options.defaults().withNegativeCache(true).withRawCache(true))`（1.2.3 起）可按需开启完整负结果缓存（写入 `cache`）与已准备权限的 `resolveRaw` 独立 LRU 缓存（`rawCacheMap`），以及自定义单飞超时（`withSingleFlightTimeoutMillis(1..600000)`）。命中最近一项（`recent`）或在 `capacity > 8` 且缓存未满时命中写时复制 8 槽无锁热点表（`recentTable`）均不加锁直接返回，碰撞覆盖或趋近淘汰时重放热点访问标记并在 `advanceCodeEpoch` / `close` 时清空。
+- **容量 4096 约束**：默认容量 4096 分别约束查询缓存（`cache`）、独立原始结果缓存（`rawCacheMap`，开启 `rawCache` 时生效；`diagnostics().get("cachedQueries")` 为两者条目之和）、schema 缓存、精确类型加载缓存（`loaded`）、成员表缓存保留的 `Member` 引用总数（空表计 1，单表超容时只用一次不保留）以及当前存活的绑定数量。缓存类按 LRU 淘汰；已发布的 binding 不自动驱逐，新成员超出 binding 容量时返回 `PARTIAL`（`binding_capacity`），既有计划仍可正常调用。长期运行场景应按需设置容量或定期重建作用域。
 - **取消查询的容量边界**：查询被取消时，若部分匹配所需新 binding 超出容量，保留 `CANCELLED` 与原中断原因且不创建 binding；容量充足时保留部分结果行为。取消回执的覆盖率始终为不完整，不能作为完整查询结论。
 
 ## 4. 调用计划、访问策略与无锁计数
 
 - **访问策略**：作用域 `AccessPolicy` 在打开时固定，默认为 `PRESERVE_JAVA_ACCESS`；`CodeScope.open(loader, policy)`（1.2.0 起）使用默认容量 4096。选择 `TRY_SUPPRESS_JAVA_CHECKS` 时仅调用公开的 `setAccessible(true)`，被拒时抛出保留原始 cause 的 `IllegalAccessException`，不承诺绕过 Java 模块封装或 Android hidden API。
-- **调用计划分离**：`MethodPlan`、`FieldPlan` 与 `ConstructorPlan` 各自独立且不持有接收者实例，调用时完整保留反射参数转换、虚方法分派、类初始化语义及 `InvocationTargetException`；进入目标方法后不会切换候选或重试。`MethodPlan.call(receiver, args...)` 与 `ConstructorPlan.create(args...)`（1.2.0 起）为可变参数快捷写法，数组约定与 `Method.invoke` 完全一致（Kotlin 调用 `call(receiver, null)` 会按单元素 `Object[]{null}` 传递，传数组需使用 `*args` 展开）。`bindMethod/bindField/bindConstructor(QuerySpec)`（1.2.0 起）等价于对 `resolve(query).requireSingle()` 绑定，非唯一结果抛出 `ResolutionException`。
+- **调用计划分离**：`MethodPlan`、`FieldPlan` 与 `ConstructorPlan` 各自独立且不持有接收者实例，调用时完整保留反射参数转换、虚方法分派、类初始化语义及 `InvocationTargetException`；进入目标方法后不会切换候选或重试。`MethodPlan.call(receiver, args...)` 与 `ConstructorPlan.create(args...)`（1.2.0 起）为可变参数快捷写法，数组约定与 `Method.invoke` 完全一致（Kotlin 调用 `call(receiver, null)` 会按单元素 `Object[]{null}` 传递，传数组需使用 `*args` 展开）；`MethodPlan.call0` / `ConstructorPlan.create0`（1.2.3 起）复用空数组实现零数组分配，`call1` / `call2` / `create1` 避免 `null` 变长参数歧义，`callStatic(Object...)` 等价于 `call(null, args...)`，`FieldPlan.getBoolean/setBoolean/.../getDouble/setDouble` 提供 8 种原始类型零装箱访问。`bindMethod/bindField/bindConstructor(QuerySpec)`（1.2.0 起）等价于对 `resolve(query).requireSingle()` 绑定，非唯一结果抛出 `ResolutionException`。
 - **无锁并发计数与分段**：调用计划执行不进入作用域锁：先对照最新的绑定快照校验令牌的 `identity`、`epoch`、槽位索引与描述符，再原子增加在途计数。平时只更新单个原子计数字；当计划调用检测到 CAS 连续竞争后，作用域会在锁内一次性创建按线程 ID 分配、相隔 128 字节填充的计数单元数组（1.2.0 起），之后调用直接计入本线程所属单元，解析请求仍计入基础计数字。`advanceCodeEpoch` 前取得旧快照的调用仍可正常完成，之后开始的调用抛出 `StalePlanException`。`diagnostics().get("inFlight")` 返回计数字与各单元之和，无并发出入时为精确值。`identity()` 为进程内唯一 UUID 格式字符串，并非不可预测的安全凭证。
-- **导出原始成员**：`exportRaw(token)` 导出原始 `Member` 后由调用方自行管理生命周期，关闭作用域不会撤销已导出的引用，且可能延长类加载器存活时间。`resolveRaw(query)`（1.2.0 起）是批量导出入口：执行相同的查找与状态判定，但不创建 binding、不写入查询缓存（不会触发 `binding_capacity`），并在返回前按访问策略逐一调用 `prepareAccess`，`TRY_SUPPRESS_JAVA_CHECKS` 下首个被拒成员会抛出 `IllegalAccessException`；它与 `resolve` 使用独立的单飞去重键并计入在途排空。
+- **导出原始成员**：`exportRaw(token)` 导出原始 `Member` 后由调用方自行管理生命周期，关闭作用域不会撤销已导出的引用，且可能延长类加载器存活时间。`resolveRaw(query)`（1.2.0 起）是批量导出入口：执行相同的查找与状态判定，但不创建 binding（不会触发 `binding_capacity`），也不写入 `resolve` 的令牌缓存（默认无独立缓存；开启 `Options.rawCache(true)` 时将已完成权限准备的原始结果存入独立的 `rawCacheMap`），并在返回前按访问策略逐一调用 `prepareAccess`，`TRY_SUPPRESS_JAVA_CHECKS` 下首个被拒成员会抛出 `IllegalAccessException`；它与 `resolve` 使用独立的单飞去重键并计入在途排空。
 
 ## 5. 作用域生命周期与单飞中断识别
 
@@ -77,7 +80,7 @@ MeguvizRef 编译为 Java 17 字节码，零第三方生产依赖；Kotlin 消�
 
 ### 单飞去重与 `interruptionOrigin()` 判定
 
-- 单线程调用不开启任何后台线程。单飞去重（single-flight）对同一未命中键共享解析，等待超时为 `2000 ms`，并发在途查询上限为 `min(capacity, 256)`。同线程重入与跨线程等待环直接返回不完整结果；单个等待者中断不取消执行者。Provider 发现与覆盖复核结束后若观察到线程中断标志，即使结果为空也会返回 `CANCELLED`，不将其升格为完整未找到。
+- 单线程调用不开启任何后台线程。单飞去重（single-flight）对同一未命中键共享解析，等待超时默认为 `2000 ms`（1.2.3 起可通过 `CodeScope.Options.withSingleFlightTimeoutMillis` 在 `1..600000 ms` 范围内配置），并发在途查询上限为 `min(capacity, 256)`。同线程重入与跨线程等待环直接返回不完整结果；单个等待者中断不取消执行者。Provider 发现与覆盖复核结束后若观察到线程中断标志，即使结果为空也会返回 `CANCELLED`，不将其升格为完整未找到。
 - `result.receipt().interruptionOrigin()`（1.2.0 起）：仅当本次 `CodeScope.resolve` 或 `CodeScope.resolveRaw` 作为其他线程单飞请求的等待者，且在 `Future.get` 期间因中断未取得结果时返回 `SINGLE_FLIGHT_WAITER`；其余结果（包括执行者中断、进入前已中断、反序列化或手工构造回执）一律返回 `UNKNOWN`。它仅说明本次调用未亲自执行该查询的执行者工作，不保证共享工作成功或调用方此前无副作用。
 - 桥接方仍须独立检查作用域和会话状态，遇到 `UNKNOWN` 时保守处理。1.0.0 版本不包含此方法，不能根据 `reason` 字符串或异常类名反推来源；跨版本场景应要求至少 1.2.0 或显式探测能力。
 
