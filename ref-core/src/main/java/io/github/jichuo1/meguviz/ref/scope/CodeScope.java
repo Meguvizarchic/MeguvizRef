@@ -198,7 +198,7 @@ public final class CodeScope implements AutoCloseable {
         }
         Recent[] hot = recentTable;
         if (hot != null && !Thread.currentThread().isInterrupted()) {
-            Recent slot = hot[recentSlot(query.hashCode())];
+            Recent slot = hot[recentSlot(hot, query)];
             if (slot != null && slot.matches(query)) {
                 if (!slot.touched) slot.touched = true;
                 slot.hits.increment();
@@ -421,10 +421,9 @@ public final class CodeScope implements AutoCloseable {
     private void remember(QuerySpec query, ResolutionResult result) {
         if (recentHits == null) recentHits = new LongAdder();
         Recent[] table = recentTable;
-        int idx = recentSlot(query.hashCode());
         if (table != null) {
-            Recent existing = table[idx];
-            if (existing != null && existing.result == result && existing.query.equals(query)) {
+            Recent existing = table[recentSlot(table, query)];
+            if (existing != null && existing.result == result && existing.matches(query)) {
                 recent = existing;
                 return;
             }
@@ -434,10 +433,11 @@ public final class CodeScope implements AutoCloseable {
             if (table == null && recent != null) {
                 table = new Recent[RECENT_SLOTS];
                 Recent prev = recent;
-                table[recentSlot(prev.query.hashCode())] = prev;
-                table[idx] = entry;
+                table[recentSlot(table, prev.query)] = prev;
+                table[recentSlot(table, query)] = entry;
                 recentTable = table;
             } else if (table != null) {
+                int idx = recentSlot(table, query);
                 Recent old = table[idx];
                 if (old != null && old.result != result && old.touched) {
                     cache.get(old.query);
@@ -458,8 +458,19 @@ public final class CodeScope implements AutoCloseable {
             if (entry != null && entry.touched) cache.get(entry.query);
         }
     }
-    private static int recentSlot(int hash) {
-        return (hash ^ (hash >>> 16)) & (RECENT_SLOTS - 1);
+    /**
+     * Slot already holding the query, else the first free slot in probe order, else the home slot to overwrite. Entries
+     * are never removed one by one, so a free slot ends the probe.
+     */
+    private static int recentSlot(Recent[] table, QuerySpec query) {
+        int hash = query.hashCode();
+        int home = (hash ^ (hash >>> 16)) & (RECENT_SLOTS - 1);
+        for (int i = 0; i < RECENT_SLOTS; i++) {
+            int slot = (home + i) & (RECENT_SLOTS - 1);
+            Recent entry = table[slot];
+            if (entry == null || entry.matches(query)) return slot;
+        }
+        return home;
     }
     private boolean current(Context context) { return state == State.OPEN && identity.equals(context.identity) && codeEpoch == context.epoch; }
     private static ResolutionResult failure(QuerySpec query, ResolutionStatus status, String reason) {

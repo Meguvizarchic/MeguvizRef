@@ -2283,6 +2283,35 @@ public final class CoreContractTest {
                 eq(ResolutionStatus.STALE, scope.resolve(qb).status());
             }
         });
+        test("multi-slot-recent-table-keeps-colliding-queries", () -> {
+            try (CodeScope scope = CodeScope.open(LOADER, AccessPolicy.PRESERVE_JAVA_ACCESS, 64)) {
+                List<QuerySpec> queries = new ArrayList<>();
+                for (int budget = 100; queries.size() < 4; budget++) {
+                    QuerySpec q = QuerySpec.builder(Target.class, MemberKind.METHOD).name("zero").candidateBudget(budget).build();
+                    if (((q.hashCode() ^ (q.hashCode() >>> 16)) & 7) == 7) queries.add(q);
+                }
+                List<ResolutionResult> results = new ArrayList<>();
+                for (QuerySpec q : queries) results.add(scope.resolve(q));
+                for (int i = 0; i < 4; i++) check(scope.resolve(queries.get(i)) == results.get(i), "warm " + i);
+                Field rtField = field(CodeScope.class, "recentTable");
+                Object table = rtField.get(scope);
+                check(table != null, "recentTable allocated");
+                for (int round = 0; round < 10; round++) {
+                    for (int i = 0; i < 4; i++) check(scope.resolve(queries.get(i)) == results.get(i), "colliding " + i);
+                }
+                check(rtField.get(scope) == table, "colliding queries do not replace each other");
+                // More queries than slots: overwritten entries fall back to the locked cache with the same results.
+                for (int i = 0; i < 8; i++) {
+                    QuerySpec q = QuerySpec.builder(Target.class, MemberKind.METHOD).name("zero").candidateBudget(10000 + i).build();
+                    queries.add(q); results.add(scope.resolve(q));
+                }
+                long hits = scope.diagnostics().get("cacheHits");
+                for (int round = 0; round < 5; round++) {
+                    for (int i = 0; i < 12; i++) check(scope.resolve(queries.get(i)) == results.get(i), "overfull " + i);
+                }
+                eq(hits + 60L, scope.diagnostics().get("cacheHits"));
+            }
+        });
         test("loaded-type-cache-evicts-lru-instead-of-freezing", () -> {
             try (CodeScope small = CodeScope.open(LOADER, AccessPolicy.PRESERVE_JAVA_ACCESS, 2)) {
                 QuerySpec q1 = QuerySpec.exact(MemberDescriptor.method(Target.class.getName(), "zero", "I"));
