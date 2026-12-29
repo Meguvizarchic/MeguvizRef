@@ -29,6 +29,7 @@ try (CodeScope scope = CodeScope.open(loader, AccessPolicy.TRY_SUPPRESS_JAVA_CHE
     QuerySpec query = QuerySpec.builder("com.example.Parser", MemberKind.METHOD)
             .name("parse")
             .parameters(String.class)
+            .returns(Object.class) // 填写目标方法声明的返回类型；1.2.3 起据此直查，省略则命中时枚举整张成员表
             .build();
     MethodPlan parsePlan = scope.bindMethod(query);
     Object result = parsePlan.call(target, input);

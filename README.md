@@ -13,11 +13,11 @@ MeguvizRef 可通过类、成员描述符或结构条件定位方法、字段与
 
 ## 快速开始
 
-在 Gradle 的仓库配置中启用 `mavenCentral()`（可通过 `meguviz-bom:1.2.3` 统一管理版本）。
+在 Gradle 的仓库配置中启用 `mavenCentral()`。以下写法适用于已发布的 `1.2.0`：
 
 ```kotlin
 dependencies {
-    implementation(platform("io.github.jichuo1.meguviz:meguviz-bom:1.2.3"))
+    implementation(platform("io.github.jichuo1.meguviz:meguviz-bom:1.2.0"))
     implementation("io.github.jichuo1.meguviz:meguviz-ref-core")
 }
 ```
@@ -29,18 +29,43 @@ import io.github.jichuo1.meguviz.ref.scope.CodeScope;
 public final class Example {
     public static void main(String[] args) throws Throwable {
         try (CodeScope scope = CodeScope.open(Example.class.getClassLoader())) {
-            var substring = scope.bindMethod(QuerySpec.exactMethod(String.class, "substring", String.class, int.class));
-            System.out.println(substring.call1("hello", 2)); // llo
+            var substring = scope.bindMethod(QuerySpec.method(String.class, "substring", int.class));
+            System.out.println(substring.call("hello", 2)); // llo
         }
     }
 }
 ```
 
-结构查询默认要求唯一匹配；指定返回/字段类型的 `exactMethod` / `exactField` 与 `constructor` 在常规路径下直接走精确反射而不枚举整类成员表（协变/桥接/同名异型或异常时自动回退）。对公开成员遵循 Java 访问检查，访问非公开成员取决于平台权限。关闭作用域后会拒绝新的调用。
+查询默认要求唯一匹配。对公开成员遵循 Java 访问检查，访问非公开成员取决于平台权限。关闭作用域后会拒绝新的调用。
+
+## 高效用法
+
+最大的开销是枚举整个类的成员。在一台 Android 13 真机上，1.2.3 用新作用域直查 `View` 的一个方法约 11 µs，读取它的整张方法表约 5.2 ms。已知签名时，应选不枚举的写法：
+
+| 已知条件 | 推荐写法 | 起始版本 |
+| --- | --- | --- |
+| 完整的 JVM 描述符 | `QuerySpec.exact(MemberDescriptor...)` | 1.0.0 |
+| `Class`、名称、参数和返回/字段类型 | `QuerySpec.exactMethod` / `exactField` | 1.2.3 |
+| 构造器参数 | `QuerySpec.exactConstructor` / `constructor` | 1.2.3 起直查 |
+| 不知道返回类型，取一个非桥接方法即可 | `builder` 加 `name`、`parameters`、`Selection.FIRST`、`bridge(false)` | 1.2.3 起直查 |
+
+```java
+// 1.2.3 起
+var substring = scope.bindMethod(QuerySpec.exactMethod(String.class, "substring", String.class, int.class));
+substring.call1("hello", 2); // llo
+```
+
+- **会枚举的写法**：不带返回/字段类型的 `method(...)` / `field(...)` 在命中时仍需枚举，以确认匹配唯一；`arguments(...)` 和整表查询也会枚举。
+- **复用作用域**：同一作用域内重复相同查询会命中缓存，多次枚举同一个类也只读取一次成员表。
+- **复用调用计划**：绑定一次后反复调用，不再查找成员；多个线程可以共用一个计划。
+- **减少装箱和数组**（1.2.3 起）：基本类型字段用 `getInt` / `setInt` 等方法，无参方法用 `call0`。
+- **只要原始成员**：用 `resolveRaw`，不占用绑定容量。
+
+回退条件和测量数据见[快路径选择](docs/performance.md#快路径选择)。
 
 ## 按需选择模块
 
-下表制品使用 groupId `io.github.jichuo1.meguviz`，当前源码版本为 `1.2.3`，尚未发布；Maven Central 上的最新版本是 `1.2.0`，不含上例中的 `exactMethod(Class, ...)` 与 `call1`。
+下表制品使用 groupId `io.github.jichuo1.meguviz`，Maven Central 上的最新版本是 `1.2.0`。当前源码版本为 `1.2.3`，尚未发布，标注“1.2.3 起”的功能需等发布后使用。
 
 | 制品 | 用途 |
 | --- | --- |

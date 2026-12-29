@@ -7,6 +7,28 @@
 - 第 1 轮：计划调用无锁并发计数、作用域构造、结构查询成员表、描述符与缓存命中、`resolveRaw` / `isCurrent`。
 - 第 2 轮：多线程共享作用域时的分段在途计数、jcstress 与变异检查、未命中路径（single-flight、覆盖范围字符串、精确描述符类型缓存）和桥接安装批量。
 
+## 快路径选择
+
+未注明版本的条目指 1.2.3。1.2.0 中只有 `QuerySpec.exact(MemberDescriptor)` 能不枚举成员表直接查找。
+
+| 查询 | 是否枚举成员表 |
+|---|---|
+| `exact(MemberDescriptor)` | 否；返回/字段类型与直查结果不符时回退枚举 |
+| `exactMethod` / `exactField`，或 `builder` 指定名称、参数（方法）和 `returns(...)`，层级为 `DECLARED` / `SUPERCLASSES` | 否；遇到协变返回、桥接方法或同名异型字段时回退 |
+| `constructor` / `exactConstructor` | 否 |
+| `Selection.FIRST` 加名称和参数（方法） | 否；直查到桥接方法或不满足其余条件的成员时回退 |
+| `method(...)` / `field(...)`，不带返回/字段类型 | 命中时枚举，以确认唯一；成员不存在时不枚举 |
+| `arguments(...)`、只给部分条件、`JAVA_PUBLIC` 下非 `FIRST` 的命中 | 是 |
+| `Selection.ALL` 整表查询 | 是；同一作用域内再次读取时复用成员表 |
+
+直查遇到 `LinkageError` 或 `SecurityException` 时也会回退，完整条件见[核心约定](api/core-contracts.md#3-缓存机制与容量限制)。
+
+1. 能写出返回/字段类型就写上，这是避免枚举最简单的办法。
+2. 同一批查询共用一个作用域；代码变化后推进 epoch 或重建作用域。每张表只读一次时，共用作用域没有可辨收益。
+3. 绑定一次并保留计划。真机上单线程计划调用约 0.4 µs，同一查询的缓存命中约 0.05 µs，新作用域的一次精确查询约 4–5 µs（`View` 这样成员很多的类约 11 µs）。
+4. 反复查询不存在的成员，或在同一作用域反复调用 `resolveRaw` 时，可分别开启 `Options.withNegativeCache(true)` 与 `withRawCache(true)`；两者默认关闭。
+5. 基本类型字段用 `getInt` 等方法避免装箱，无参方法用 `call0` 避免参数数组。`call1` / `call2` 仍会分配参数数组，用途是避免 `null` 的可变参数歧义。
+
 ## 运行基准、jcstress 与变异检查
 
 基准位于 `benchmark-jvm/`，只在显式开启时纳入构建，不发布，也不参与 `verifyHost`：

@@ -76,6 +76,13 @@ try (CodeScope scope = CodeScope.open(targetLoader, AccessPolicy.PRESERVE_JAVA_A
 }
 ```
 
+### 优先选择快路径
+
+1. **写全签名**：已知返回/字段类型时用 `exactMethod` / `exactField`，或给 `builder` 加 `returns(...)`；构造器用 `exactConstructor`。这些写法自 1.2.3 起不枚举成员表。使用 `1.2.0` 时，只有 `QuerySpec.exact(MemberDescriptor)` 不枚举。
+2. **不知道返回类型**：只需一个非桥接方法时，用 `Selection.FIRST` 加 `bridge(false)`（1.2.3 起直查）。它不证明唯一；需要唯一性时用 `method(...)`，命中时会枚举。
+3. **复用**：同一批查询共用一个 `CodeScope`，热点调用保留 `MethodPlan` / `FieldPlan`，不要每次调用都重新解析。
+4. **热点调用**（1.2.3 起）：基本类型字段用 `getInt` 等方法，无参方法用 `call0`；只导出成员时用 `resolveRaw`。
+
 ### 生命周期与异常铁律
 
 1. **禁止无意触发类初始化**：`MeguvizRef` 默认通过 `Class.forName(name, false, loader)` 加载目标，定位阶段不执行目标类 `<clinit>`。

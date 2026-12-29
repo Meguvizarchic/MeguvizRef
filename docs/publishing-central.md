@@ -1,6 +1,6 @@
 # 发布到 Maven Central
 
-当前制品同时可从本仓库的 `maven` 分支获取。本文说明如何生成已签名的发布包并上传到 Maven Central。
+本仓库的 `maven` 分支是备用来源，目前只有 `1.0.0`。本文说明如何生成已签名的发布包并上传到 Maven Central。
 
 > Central Portal 的规则会更新，操作前请对照官方文档：<https://central.sonatype.org/publish/requirements/>。
 

@@ -4,7 +4,7 @@
 
 - JDK 17；Gradle Wrapper 固定为 `9.9.4`，默认启用 Gradle Configuration Cache（`org.gradle.configuration-cache=true`）。Android 模式的 `samples:android-consumer` 依赖同一次构建先发布到 `build/local-maven/` 的制品，存储配置缓存会提前解析它们，因此涉及该样本的命令需加 `--no-configuration-cache`。
 - JVM 模式不要求 Android SDK。
-- Android 模式使用 AGP `9.5.3`、Kotlin `2.5.0`、SDK `platforms;android-37.2` 与 `build-tools;37.0.0`。CI 固定了 SDK 命令行工具版本：`ubuntu-latest` 执行完整 Android/打包门禁（显式传 `-Pmeguviz.python=python3`），变异检查与 jcstress 快速模式各用一个独立的 `ubuntu-latest` 任务并行执行，`windows-latest` 执行 `verifyHost` 回归。
+- Android 模式使用 AGP `9.5.3`、Kotlin `2.5.0`、SDK `platforms;android-37.2` 与 `build-tools;37.0.0`。CI 固定了 SDK 命令行工具版本：`ubuntu-latest` 执行完整 Android/打包门禁（显式传 `-Pmeguviz.python=python3`），变异检查与 jcstress 快速模式各用一个独立的 `ubuntu-latest` 任务并行执行，`windows-latest` 执行 `verifyHost` 回归；`device-contracts` 任务在 API 27 与 37.2 模拟器上安装经 R8 的 release APK 并运行设备契约。
 
 ## 常用命令
 
