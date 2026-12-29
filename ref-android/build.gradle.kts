@@ -14,7 +14,8 @@ android {
     packaging.resources.excludes.removeAll(setOf("/META-INF/LICENSE", "/META-INF/NOTICE"))
 }
 dependencies { api(project(":ref-core")) }
-tasks.withType<JavaCompile>().configureEach { options.encoding = "UTF-8" }
+// Omits only local-variable tables; stack traces keep file names and line numbers.
+tasks.withType<JavaCompile>().configureEach { options.encoding = "UTF-8"; options.debugOptions.debugLevel = "source,lines" }
 tasks.withType<org.gradle.api.tasks.bundling.AbstractArchiveTask>().configureEach {
     isPreserveFileTimestamps = false
     isReproducibleFileOrder = true
