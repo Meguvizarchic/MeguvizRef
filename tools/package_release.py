@@ -64,6 +64,8 @@ def package(version):
         files = [base / f"{artifact}-{version}{suffix}" for suffix in (f".{extension}", "-sources.jar", ".pom", ".module")]
         if not all(p.is_file() for p in files):
             raise ValueError(f"Missing publication: {artifact}")
+        if b"\r" in files[2].read_bytes():
+            raise ValueError(f"Expected LF line endings in generated Maven POM: {artifact}")
         check_pom(ET.parse(files[2]).getroot(), artifact, version)
         expected_notices = {
             "META-INF/LICENSE": (ROOT / "LICENSE").read_bytes(),

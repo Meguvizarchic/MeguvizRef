@@ -21,4 +21,26 @@
 - 写入流程为：写临时文件 → 刷盘（`force`） → 检查线程中断标志 → 原子替换目标文件。无法执行原子替换时保留旧记录、清理临时文件（不掩盖主异常）并抛出 `IOException`。
 - 恢复时必须传入与目标 `CodeScope` 一致的 `ClassLoader`（允许为 `null` 表示引导类加载器）及当前实际的强 `CodeIdentity`。`PersistentResolutions.restore` 在重新绑定阶段遇到作用域取消或关闭/代次过期时分别返回 `Status.CANCELLED` 与 `Status.STALE_IDENTITY`，并保留原始 `ResolutionResult`；读取文件途中线程被中断时也返回 `Status.CANCELLED`，中断标志保留。库会校验加载器与访问策略，代码集合变更与作用域 epoch 同步仍由外部加载系统负责。持久化文件不是安全边界，不能把不可信的哈希值宣称为已验证代码。
 
+## 4. 恢复失败与批量写入边界
+
+恢复失败时应结合 `status()`、`reason()` 和 `resolution()` 判断处理方式。读取存储阶段的失败不会产生解析结果。
+
+| 情况 | 当前恢复状态 | 消费方处理 |
+|---|---|---|
+| 未找到记录 | `MISS` | 确认任务仍有效后按需查询 |
+| 普通存储读取 `IOException` | `IO_FAILURE` | 原因记录异常类名，保留已有记录并按存储策略处理 |
+| 调用前已中断、读取抛出 `InterruptedIOException` 或 `ClosedByInterruptException` | `CANCELLED` | 终止本次操作，保留已有中断标志，不自动重查或删除记录 |
+| 存储读取或记录解码抛出 `IllegalArgumentException` | `INVALID_RECORD` | 先检查查询键和具体原因；该状态本身不能证明磁盘记录损坏 |
+
+自定义存储仅抛出 `InterruptedIOException` 且没有设置线程中断标志时，恢复接口仍返回 `CANCELLED`，不会额外设置中断标志。消费方应检查返回状态。
+
+| 存储实现 | `writeAll` 失败边界 |
+|---|---|
+| `ReceiptStore` 默认实现 | 按传入 Map 的迭代顺序逐条调用 `write`；异常直接向上传递，之前完成的写入没有统一回滚保证 |
+| `MemoryReceiptStore` | 先校验并复制全部键值，校验失败保持已有记录 |
+| `FileReceiptStore` | 先检查记录、目标文件及容量，实际逐条写入阶段失败可能留下已写入的前缀 |
+| `CompactFileReceiptStore` | 整批准备新快照；严格容量检查失败时，内存记录与已有快照均保持不变 |
+
+`CompactFileReceiptStore` 在 LRU 模式下以较小容量打开已有快照时，先在当前实例的内存中淘汰最旧条目。仅打开和读取不会将缩容结果写回快照；下次实际成功替换快照后才持久化。严格模式继续拒绝超出容量的已有快照。调用者仍需保证目录独占，不能让多个实例交替写入。
+
 [返回文档目录](../README.md)

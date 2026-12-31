@@ -1,4 +1,5 @@
 import org.gradle.api.publish.maven.MavenPublication
+import org.gradle.api.publish.maven.tasks.GenerateMavenPom
 import org.gradle.api.publish.maven.tasks.PublishToMavenRepository
 import org.gradle.plugins.signing.SigningExtension
 
@@ -18,6 +19,26 @@ allprojects {
     }
     tasks.configureEach { if (name != "verificationStart") mustRunAfter(":verificationStart") }
     plugins.withId("maven-publish") {
+        // Normalize the generator's own output before publication, checksums or signing.
+        // Preserve all other XML bytes, including the Gradle module metadata marker.
+        tasks.withType<GenerateMavenPom>().configureEach {
+            val pomOutput = destinationFile
+            doLast {
+                val file = pomOutput.get().asFile
+                val bytes = file.readBytes()
+                var length = 0
+                for (i in bytes.indices) {
+                    if (bytes[i] == 13.toByte()) {
+                        check(i + 1 < bytes.size && bytes[i + 1] == 10.toByte()) {
+                            "Unexpected standalone CR in generated POM: $file"
+                        }
+                        continue
+                    }
+                    bytes[length++] = bytes[i]
+                }
+                if (length != bytes.size) file.writeBytes(bytes.copyOf(length))
+            }
+        }
         extensions.configure<PublishingExtension> {
             publications.withType<MavenPublication>().configureEach {
                 pom {

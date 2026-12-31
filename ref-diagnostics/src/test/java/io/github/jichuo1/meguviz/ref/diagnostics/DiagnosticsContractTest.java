@@ -254,11 +254,32 @@ public final class DiagnosticsContractTest {
                     reject(NullPointerException.class, () -> PersistentResolutions.restore(null, "echo", IDENTITY, POLICY, Target.class.getClassLoader(), scope));
                     reject(NullPointerException.class, () -> PersistentResolutions.restore(store, "echo", IDENTITY, POLICY, Target.class.getClassLoader(), null));
 
+                    // Preserve the current classification without treating a bad key as evidence of corrupt bytes.
+                    PersistentResolutions.LoadResult invalidKey = PersistentResolutions.restore(
+                            store, "", IDENTITY, POLICY, Target.class.getClassLoader(), scope);
+                    check(invalidKey.status() == PersistentResolutions.Status.INVALID_RECORD, "invalid store key status");
+                    check("key".equals(invalidKey.reason()) && !invalidKey.resolution().isPresent(), "invalid store key detail");
+                    for (IOException failure : Arrays.asList(new IOException("read failed"), new InterruptedIOException("read cancelled"))) {
+                        io.github.jichuo1.meguviz.ref.spi.ReceiptStore failing = new io.github.jichuo1.meguviz.ref.spi.ReceiptStore() {
+                            @Override public java.util.Optional<byte[]> read(String key) throws IOException { throw failure; }
+                            @Override public void write(String key, byte[] record) { throw new AssertionError("unexpected write during restore"); }
+                        };
+                        check(!Thread.currentThread().isInterrupted(), "unexpected interruption before restore");
+                        PersistentResolutions.LoadResult failed = PersistentResolutions.restore(
+                                failing, "echo", IDENTITY, POLICY, Target.class.getClassLoader(), scope);
+                        boolean cancelled = failure instanceof InterruptedIOException;
+                        check(failed.status() == (cancelled ? PersistentResolutions.Status.CANCELLED : PersistentResolutions.Status.IO_FAILURE), "store read failure status");
+                        check((cancelled ? "interrupted" : IOException.class.getName()).equals(failed.reason()), "store read failure reason");
+                        check(!failed.resolution().isPresent(), "failed read has no resolution");
+                        check(!Thread.currentThread().isInterrupted(), "store exception alone must not create an interrupt flag");
+                    }
+
                     Thread.currentThread().interrupt();
                     try {
                         PersistentResolutions.LoadResult cancelled = PersistentResolutions.restore(
                                 store, "echo", IDENTITY, POLICY, Target.class.getClassLoader(), scope);
                         check(cancelled.status() == PersistentResolutions.Status.CANCELLED, "interrupted cancelled");
+                        check("interrupted".equals(cancelled.reason()) && !cancelled.resolution().isPresent(), "pre-interrupted restore detail");
                         check(Thread.currentThread().isInterrupted(), "interrupted retained");
                     } finally {
                         Thread.interrupted();
@@ -672,7 +693,10 @@ public final class DiagnosticsContractTest {
                 Map<String, byte[]> backing = new LinkedHashMap<>();
                 io.github.jichuo1.meguviz.ref.spi.ReceiptStore legacy = new io.github.jichuo1.meguviz.ref.spi.ReceiptStore() {
                     @Override public java.util.Optional<byte[]> read(String key) { return java.util.Optional.ofNullable(backing.get(key)); }
-                    @Override public void write(String key, byte[] record) { backing.put(key, record.clone()); }
+                    @Override public void write(String key, byte[] record) throws IOException {
+                        if ("fail".equals(key)) throw new IOException("legacy write failed");
+                        backing.put(key, record.clone());
+                    }
                 };
                 reject(UnsupportedOperationException.class, () -> legacy.delete("k"));
                 reject(UnsupportedOperationException.class, () -> legacy.clear());
@@ -681,6 +705,15 @@ public final class DiagnosticsContractTest {
                 legacyBatch.put("a", new byte[]{1}); legacyBatch.put("b", new byte[]{2});
                 legacy.writeAll(legacyBatch);
                 check(legacy.read("a").isPresent() && legacy.read("b").isPresent(), "default writeAll delegates to write");
+                Map<String, byte[]> interruptedBatch = new LinkedHashMap<>();
+                interruptedBatch.put("prefix", new byte[]{7});
+                interruptedBatch.put("fail", new byte[]{8});
+                interruptedBatch.put("suffix", new byte[]{9});
+                IOException partial = reject(IOException.class, () -> legacy.writeAll(interruptedBatch));
+                check("legacy write failed".equals(partial.getMessage()), "default writeAll preserves write failure");
+                check(Arrays.equals(new byte[]{7}, legacy.read("prefix").get()), "default writeAll retains written prefix");
+                check(!legacy.read("fail").isPresent() && !legacy.read("suffix").isPresent(), "default writeAll stops at failure");
+                check(legacy.read("a").isPresent() && legacy.read("b").isPresent(), "default writeAll preserves previous records");
             });
             run("compact_file_receipt_store_batch_lru_reopen_and_corruption", () -> {
                 try (TempPath temp = tempDirectory(output, "compact-store-")) {
@@ -716,8 +749,19 @@ public final class DiagnosticsContractTest {
                     strict.write("only", new byte[]{1});
                     reject(IOException.class, () -> strict.write("second", new byte[]{2}));
                     check(strict.read("only").isPresent(), "strict preserved");
-                    // Corrupt snapshot byte triggers fail-closed IOException on reopen.
                     Path snap = dir.resolve("receipts.mvxr");
+                    byte[] beforeRejectedBatch = Files.readAllBytes(snap);
+                    Map<String, byte[]> oversizedBatch = new LinkedHashMap<>();
+                    oversizedBatch.put("only", new byte[]{8});
+                    oversizedBatch.put("extra", new byte[]{9});
+                    IOException capacity = reject(IOException.class, () -> strict.writeAll(oversizedBatch));
+                    check("store capacity reached".equals(capacity.getMessage()), "strict batch capacity reason");
+                    check(strict.size() == 1 && Arrays.equals(new byte[]{1}, strict.read("only").get())
+                            && !strict.read("extra").isPresent(), "strict rejected batch preserves memory");
+                    check(Arrays.equals(beforeRejectedBatch, Files.readAllBytes(snap)), "strict rejected batch preserves snapshot bytes");
+                    CompactFileReceiptStore afterRejection = new CompactFileReceiptStore(dir, 1, false);
+                    check(afterRejection.size() == 1 && Arrays.equals(new byte[]{1}, afterRejection.read("only").get()), "strict rejected batch survives reopen");
+                    // Corrupt snapshot byte triggers fail-closed IOException on reopen.
                     byte[] raw = Files.readAllBytes(snap);
                     raw[raw.length - 1] ^= 0x55;
                     Files.write(snap, raw);
@@ -749,6 +793,15 @@ public final class DiagnosticsContractTest {
                     Path compactLeftover = Files.write(compactDir.resolve(".receipts-abc.tmp"), new byte[]{1});
                     reject(IOException.class, () -> new CompactFileReceiptStore(compactDir, 2, false));
                     check(!Files.exists(compactLeftover), "compact leftover removed");
+                    // Opening with a smaller capacity changes only this instance until a successful mutation.
+                    Path snapshot = compactDir.resolve("receipts.mvxr");
+                    byte[] originalSnapshot = Files.readAllBytes(snapshot);
+                    CompactFileReceiptStore preview = new CompactFileReceiptStore(compactDir, 2);
+                    check(preview.size() == 2 && !preview.read("k1").isPresent(), "smaller read-only view");
+                    check(Arrays.equals(originalSnapshot, Files.readAllBytes(snapshot)), "read-only shrink preserves snapshot bytes");
+                    CompactFileReceiptStore unchanged = new CompactFileReceiptStore(compactDir, 3, false);
+                    check(unchanged.size() == 3 && unchanged.read("k1").isPresent()
+                            && unchanged.read("k2").isPresent() && unchanged.read("k3").isPresent(), "read-only shrink does not persist eviction");
                     CompactFileReceiptStore shrunk = new CompactFileReceiptStore(compactDir, 2);
                     check(shrunk.size() == 2 && !shrunk.read("k1").isPresent(), "eldest dropped on smaller capacity");
                     check(shrunk.read("k2").isPresent() && shrunk.read("k3").isPresent(), "newest kept on smaller capacity");

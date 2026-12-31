@@ -68,22 +68,30 @@ jobs:
             cp "candidate/$bench/$file" "base/$bench/$file"
           done
           diff -qr base/benchmark-jvm candidate/benchmark-jvm
-          # The two older baselines predate the Central opt-in and task-order fix.
-          echo '86a7179fc3c496aed2d44acb3ed4de6935a262e6565929dbd787127e7f72b23d  candidate/build.gradle.kts' | sha256sum -c -
-          if [[ "$ZERO_AB" == true ]]; then
-            cmp base/build.gradle.kts candidate/build.gradle.kts
-          else
-            echo '9c30f15b8266c98d7def0513c62d7c35db142700301649c922b23fee18fc78ef  base/build.gradle.kts' | sha256sum -c -
-            cp candidate/build.gradle.kts base/build.gradle.kts
-          fi
+          # Verify each historical build script before sharing the reviewed candidate script.
+          case "$BASE_SHA" in
+            00d4f2bf15179d9cbce1a6e4b46b61aabbd0bdfc|610c731334b8b4b8d50a7d3bf1da490e8bab2c3c)
+              base_build_sha=9c30f15b8266c98d7def0513c62d7c35db142700301649c922b23fee18fc78ef ;;
+            533e2d6783d4340672e06cd149e95cfd6369486b)
+              base_build_sha=86a7179fc3c496aed2d44acb3ed4de6935a262e6565929dbd787127e7f72b23d ;;
+            *) echo "Unreviewed benchmark baseline: $BASE_SHA" >&2; exit 1 ;;
+          esac
+          printf '%s  base/build.gradle.kts\n' "$base_build_sha" | sha256sum -c -
+          echo '5b407230c8f92c8279ea80160840a888ff44aee3bb6c03a4ab67b94242cf975f  candidate/build.gradle.kts' | sha256sum -c -
+          cp candidate/build.gradle.kts base/build.gradle.kts
           for file in build.gradle.kts settings.gradle.kts gradle.properties ref-core/build.gradle.kts gradle/wrapper/gradle-wrapper.properties gradle/wrapper/gradle-wrapper.jar; do
             cmp "base/$file" "candidate/$file"
           done
-          git -C base diff --exit-code -- ref-core/src/main
+          for arm in base candidate; do
+            git -C "$arm" diff --exit-code HEAD -- ref-core/src/main
+            extra_sources=$(git -C "$arm" ls-files --others -- ref-core/src/main)
+            test -z "$extra_sources"
+          done
           mkdir results
           {
             echo "base=$BASE_SHA"
             echo "candidate=$GITHUB_SHA"
+            echo "original_base_build_sha256=$base_build_sha"
             echo 'order=base-1,candidate-1,candidate-2,base-2'
             java -version 2>&1
             uname -sm
@@ -276,9 +284,11 @@ jobs:
           for module, publication in [('core', 'Library'), ('diagnostics', 'Library'), ('android', 'Release')]:
               write = tasks.index(f':ref-{module}:publish{publication}PublicationToCentralRepository')
               sign = tasks.index(f':ref-{module}:sign{publication}Publication')
-              if not (clean < write < bundle and sign < write):
+              pom = tasks.index(f':ref-{module}:generatePomFileFor{publication}Publication')
+              if not (clean < write < bundle and pom < sign < write):
                   raise ValueError(f'Unexpected Central task order for {module}')
           print('Dry-run graph only: all three writes follow cleanup and signing, before bundling.')
+          print('All three POM generation tasks precede their corresponding signing tasks.')
           PY
       - name: Contracts, consumers, ABI, Android lint/R8/test APK, and release package verification
         run: bash gradlew -Pmeguviz.profile=android -Pmeguviz.python=python3 packageRelease :samples:android-consumer:assembleReleaseAndroidTest --no-configuration-cache --build-cache --no-daemon --console=plain
@@ -392,6 +402,36 @@ jobs:
           cache-read-only: ${{ github.event_name == 'pull_request' }}
       - name: Host contracts, consumers, and ABI on Windows
         run: .\gradlew.bat verifyHost --build-cache --no-daemon --console=plain
+      - name: Verify reproducible POM generation with configuration cache reuse
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $modules = @('core', 'diagnostics')
+          $targets = @($modules | ForEach-Object { ":ref-${_}:generatePomFileForLibraryPublication" })
+          $options = @('--configuration-cache', '--configuration-cache-problems=fail', '--rerun-tasks', '--no-build-cache', '--no-daemon', '--console=plain')
+          $receipt = Get-Content -Raw 'verification/host-gate/receipt.json' | ConvertFrom-Json -AsHashtable
+          foreach ($round in 1, 2) {
+              $log = Join-Path $env:RUNNER_TEMP "pom-cache-$round.log"
+              & .\gradlew.bat @targets @options | Tee-Object -FilePath $log
+              if ($LASTEXITCODE -ne 0) { throw "POM generation failed in round $round" }
+              if ($round -eq 2 -and -not (Select-String -Path $log -SimpleMatch 'Reusing configuration cache.' -Quiet)) {
+                  throw 'Expected configuration cache reuse in the second invocation'
+              }
+              foreach ($module in $modules) {
+                  $task = ":ref-${module}:generatePomFileForLibraryPublication"
+                  if (-not (Select-String -Path $log -Pattern ('^> Task ' + [regex]::Escape($task) + '\s*$') -Quiet)) {
+                      throw "POM task did not execute in round ${round}: $module"
+                  }
+                  $file = "ref-$module/build/publications/library/pom-default.xml"
+                  $version = $receipt.version
+                  $artifact = "meguviz-ref-$module"
+                  $key = "build/local-maven/io/github/jichuo1/meguviz/$artifact/$version/$artifact-$version.pom"
+                  $expected = $receipt.artifacts[$key]
+                  $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
+                  if (-not $expected -or $actual -ne $expected) { throw "Generated POM differs from verified Maven POM: $module" }
+                  Write-Host "POM round=$round module=$module sha256=$actual"
+              }
+          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

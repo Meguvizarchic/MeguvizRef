@@ -44,6 +44,14 @@ Windows 下请用 `gradlew.bat` 替换 `bash gradlew`、用 `python` 替换 `pyt
 
 CI 两个平台的验证附件保留消费者报告、API 输出及两份 JVM POM 原件。跨平台对照逐项检查主 JAR、源码 JAR、POM 和 Gradle 模块元数据。POM 的内容差异与行尾差异要分别定位，保留原始文件摘要。`packageRelease` 另外核对三模块 POM 的坐标、依赖以及两份许可证的名称、URL 和发行方式。
 
+### Maven POM 跨平台行尾
+
+[CI #52927508060](https://github.com/Meguvizarchic/MeguvizRef/actions/runs/52927508060) 的两平台主 JAR、源码 JAR 与 Gradle 模块元数据共六份逐字节一致。Core POM 在 Windows 多出 39 个 CR，Diagnostics POM 多出 47 个 CR。四份原始 POM 与上一轮各自平台摘要一致，Windows 的 CRLF 转为 LF 后分别与 Linux 原件逐字节一致。
+
+构建在 `GenerateMavenPom` 的输出阶段逐字节将 CRLF 统一为 LF，保留其余字节和 Gradle 模块元数据标记。遇到孤立 CR 时，生成任务在写回及后续签名之前失败。主机验证与打包检查也拒绝仍含 CR 的 POM。核验使用实际生成文件的原始字节摘要，不对验收回执或历史原件作行尾转换。修复后的跨平台结果以新的 CI 回执为准。
+
+Windows CI 在 `verifyHost` 之后独立执行两轮 JVM POM 生成任务。两轮均要求实际执行生成动作，关闭构建缓存并严格检查配置缓存问题；第二轮还必须确认配置缓存复用。每轮生成的两份 POM 均与本次主机回执中已经验证的 Maven POM 原始摘要逐项比较。此检查不执行签名和远端发布，也不代表已验证所有构建任务的配置缓存兼容性。
+
 ## CI 与发布
 
 - `main` 分支和拉取请求的构建相关变更触发 CI；纯文档变更不触发完整构建，同一分支的新运行会自动取消过期任务。

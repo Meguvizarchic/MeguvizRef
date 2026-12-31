@@ -119,7 +119,10 @@ def artifacts(version):
             if not path.is_file():
                 raise ValueError(f"Missing current artifact {path}")
             result[path.relative_to(ROOT).as_posix()] = sha(path)
-        pom = ET.parse(published_artifact(module, version, ".pom"))
+        pom_path = published_artifact(module, version, ".pom")
+        if b"\r" in pom_path.read_bytes():
+            raise ValueError(f"Expected LF line endings in generated Maven POM: {pom_path}")
+        pom = ET.parse(pom_path)
         for dep in pom.findall("./{*}dependencies/{*}dependency"):
             group = dep.findtext("{*}groupId", "")
             artifact = dep.findtext("{*}artifactId", "")
