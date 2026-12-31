@@ -52,9 +52,12 @@ def source_digest():
         candidate = ROOT / "verification/compatibility-clients" / name
         if candidate.exists(): paths.append(candidate)
     digest = hashlib.sha256()
-    for path in sorted(set(paths)):
-        digest.update(path.relative_to(ROOT).as_posix().encode())
-        digest.update(bytes.fromhex(sha(path)))
+    # Path equality and ordering fold case on Windows. Use the original relative
+    # components for both operations, preserving POSIX ordering and exact file bytes.
+    inputs = {path.relative_to(ROOT).parts: path for path in paths}
+    for parts in sorted(inputs):
+        digest.update("/".join(parts).encode("utf-8"))
+        digest.update(bytes.fromhex(sha(inputs[parts])))
     return digest.hexdigest()
 
 

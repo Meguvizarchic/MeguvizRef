@@ -36,6 +36,8 @@ Windows 下请用 `gradlew.bat` 替换 `bash gradlew`、用 `python` 替换 `pyt
 
 `build/local-maven/` 保存本次构建的本地 Maven 仓库；`build/release/` 保存打包输出。合同测试结果位于各模块的 `build/test-results/`。独立夹具说明见 [test-fixtures](../test-fixtures/README.md)。
 
+主机验证回执的 `source_sha256` 按相对路径组件的原始大小写去重并排序，路径统一使用 `/` 和 UTF-8，文件内容按原始字节参与计算。此规则保留原有 Linux 排序顺序，消除 Windows 路径默认忽略大小写造成的排序差异。相同的输入摘要只说明纳入清单的路径与内容一致，编译制品仍须分别核对。
+
 ## CI 与发布
 
 - `main` 分支和拉取请求的构建相关变更触发 CI；纯文档变更不触发完整构建，同一分支的新运行会自动取消过期任务。
