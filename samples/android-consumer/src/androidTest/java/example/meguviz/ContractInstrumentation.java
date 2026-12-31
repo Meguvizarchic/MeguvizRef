@@ -26,6 +26,10 @@ import dalvik.system.InMemoryDexClassLoader;
 import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -156,6 +160,35 @@ public final class ContractInstrumentation extends Instrumentation {
             require(scope.resolve(QuerySpec.exactMethod(Derived.class, "inherited", int.class, int.class)).status() == ResolutionStatus.NOT_FOUND_IN_VISIBLE_UNIVERSE, "declared domain");
             var query = QuerySpec.builder(Derived.class, MemberKind.METHOD).name("inherited").returns(int.class).parameters(int.class).hierarchy(Hierarchy.SUPERCLASSES).build();
             require(Integer.valueOf(8).equals(scope.bindMethod(query).call1(new Derived(), 7)), "superclass invocation");
+        }
+        // Exercise the structural path on the test APK's own retained classes, including the covariant bridge.
+        List<Method> declared = Arrays.asList(Derived.class.getDeclaredMethods());
+        require(declared.size() >= 3 && new HashSet<>(declared).size() == declared.size(), "distinct declared methods");
+        List<Method> inherited = new ArrayList<>();
+        for (Class<?> type : new Class<?>[]{Derived.class, Base.class}) {
+            for (Method method : type.getDeclaredMethods()) {
+                if (method.getName().equals("value")) inherited.add(method);
+            }
+        }
+        require(inherited.size() == 3 && new HashSet<>(inherited).size() == inherited.size(), "distinct covariant declarations");
+        var table = QuerySpec.builder(Derived.class, MemberKind.METHOD).selection(Selection.ALL).build();
+        var values = QuerySpec.builder(Derived.class, MemberKind.METHOD).name("value")
+                .hierarchy(Hierarchy.SUPERCLASSES).selection(Selection.ALL).build();
+        try (CodeScope scope = CodeScope.open(Derived.class.getClassLoader())) {
+            for (int pass = 0; pass < 2; pass++) {
+                var actual = scope.resolveRaw(table);
+                require(actual.status() == ResolutionStatus.ALL_MATCHES && declared.equals(actual.members()), "declared method order");
+                var chain = scope.resolveRaw(values);
+                require(chain.status() == ResolutionStatus.ALL_MATCHES && inherited.equals(chain.members()), "covariant hierarchy order");
+            }
+            require(Long.valueOf(0).equals(scope.diagnostics().get("bindings")), "raw enumeration creates no bindings");
+            require(Long.valueOf(0).equals(scope.diagnostics().get("cacheHits")), "raw enumeration bypasses completed results");
+            var bound = scope.resolve(values);
+            require(bound.status() == ResolutionStatus.ALL_MATCHES && bound.receipt().coverage().complete(), "complete inherited bindings");
+            require(bound.members().size() == inherited.size(), "one binding per declaration");
+            for (int i = 0; i < inherited.size(); i++) {
+                require(inherited.get(i).equals(scope.exportRaw(bound.members().get(i))), "inherited binding order");
+            }
         }
     }
     /** The library must see exactly what platform reflection shows this app, never more. */

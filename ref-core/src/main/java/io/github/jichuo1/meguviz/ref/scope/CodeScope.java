@@ -365,7 +365,7 @@ public final class CodeScope implements AutoCloseable {
         ReflectionResolver.Outcome outcome = context.resolver.resolve(query, context.loader, context.providers, context.codeFingerprint);
         synchronized (lock) {
             if (!current(context)) return failure(query, ResolutionStatus.STALE, "scope_invalidated");
-            // Resolver outcomes are distinct by Member: structural uses visited, provider uses seen, and exact has one entry.
+            // Declared tables are disjoint by declaring class. Public and provider results are deduplicated by Member.
             int entryCount = outcome.entries.size();
             Bindings table = bindings;
             if ((long) table.size + entryCount > capacity) {

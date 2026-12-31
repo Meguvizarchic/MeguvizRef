@@ -46,9 +46,9 @@ public final class ReflectionResolver {
      * the resolver's second lookup on, so a scope that resolves once allocates nothing for it. At most
      * {@code schemaCapacity} entries; dropped with the resolver (epoch, close).
      */
-    private IdentityHashMap<ClassLoader, Map<String, Class<?>>> loaded;
-    private LinkedHashMap<LoadedKey, Boolean> loadedLru;
-    private int loadedTypes;
+    private IdentityHashMap<ClassLoader, Map<String, LoadedType>> loaded;
+    // The loader/name index owns one canonical entry per type. Reuse its identity to refresh global LRU order.
+    private LinkedHashMap<LoadedType, Boolean> loadedLru;
     /** Last coverage universe built by this resolver; immutable, so a racy read sees a complete value or another one. */
     private Universe lastUniverse;
     private final AtomicLong parameterReads = new AtomicLong(), candidateChecks = new AtomicLong(), lookups = new AtomicLong();
@@ -57,35 +57,35 @@ public final class ReflectionResolver {
     public long candidateChecks() { return candidateChecks.get(); }
     public long lookups() { return lookups.get(); }
     public synchronized int schemaSize() { return schemas.size(); }
-    public synchronized void clear() { lastUniverse = null; schemas.clear(); tables.clear(); loadedLru = null; tableMembers = 0; lastTable = null; loaded = null; loadedTypes = 0; }
+    public synchronized void clear() { lastUniverse = null; schemas.clear(); tables.clear(); loadedLru = null; tableMembers = 0; lastTable = null; loaded = null; }
     private synchronized Class<?> loadedType(ClassLoader loader, String name) {
-        Map<String, Class<?>> names = loaded == null ? null : loaded.get(loader);
-        Class<?> type = names == null ? null : names.get(name);
-        if (type != null && loadedLru != null) loadedLru.get(new LoadedKey(loader, name));
-        return type;
+        Map<String, LoadedType> names = loaded == null ? null : loaded.get(loader);
+        LoadedType entry = names == null ? null : names.get(name);
+        if (entry == null) return null;
+        loadedLru.get(entry);
+        return entry.type;
     }
     private synchronized void rememberType(ClassLoader loader, String name, Class<?> type) {
         if (schemaCapacity <= 0) return;
         if (loaded == null) { loaded = new IdentityHashMap<>(4); loadedLru = new LinkedHashMap<>(16, .75f, true); }
-        Map<String, Class<?>> names = loaded.get(loader);
+        Map<String, LoadedType> names = loaded.get(loader);
         if (names == null) loaded.put(loader, names = new HashMap<>());
-        LoadedKey key = new LoadedKey(loader, name);
-        if (names.putIfAbsent(name, type) == null) {
-            loadedTypes++;
-            loadedLru.put(key, Boolean.TRUE);
-            if (loadedTypes > schemaCapacity) {
-                Iterator<LoadedKey> eldest = loadedLru.keySet().iterator();
-                LoadedKey victim = eldest.next();
-                eldest.remove();
-                Map<String, Class<?>> victimMap = loaded.get(victim.loader);
-                if (victimMap != null) {
-                    victimMap.remove(victim.name);
-                    if (victimMap.isEmpty()) loaded.remove(victim.loader);
-                }
-                loadedTypes--;
-            }
-        } else {
-            loadedLru.get(key);
+        // Loading happens outside the monitor. A racing or reentrant lookup may already have installed the entry.
+        LoadedType existing = names.get(name);
+        if (existing != null) {
+            loadedLru.get(existing);
+            return;
+        }
+        LoadedType entry = new LoadedType(loader, name, type);
+        names.put(name, entry);
+        loadedLru.put(entry, Boolean.TRUE);
+        if (loadedLru.size() > schemaCapacity) {
+            Iterator<LoadedType> eldest = loadedLru.keySet().iterator();
+            LoadedType victim = eldest.next();
+            eldest.remove();
+            Map<String, LoadedType> victimMap = loaded.get(victim.loader);
+            victimMap.remove(victim.name);
+            if (victimMap.isEmpty()) loaded.remove(victim.loader);
         }
     }
     /** {@code Class.forName(name, false, loader)} through the per-scope cache. */
@@ -275,16 +275,16 @@ public final class ReflectionResolver {
         catch (LinkageError | IllegalArgumentException unknown) { return null; }
     }
     /**
-     * The walked domain has no equal Members: one declared table per distinct class (Member equality includes the
-     * declaring class, and a class file cannot declare the same name and descriptor twice) or a single getMethods/
-     * getFields table, which the JDK and ART deduplicate. Only accepted ALL matches keep a defensive set, created
-     * from the third match on, so the scope's one-slot-per-Member commit never sees duplicates.
+     * Declared tables are visited once per class. Member equality includes the declaring class, and a class
+     * cannot declare the same name and descriptor twice. Flattened public tables retain defensive deduplication
+     * by Member in first-occurrence order. The first two distinct matches need no set; UNIQUE stops at two.
      */
     private Outcome structural(QuerySpec query, Class<?> owner) {
         int inspected = 0;
         try {
             List<Entry> matches = null;
             Set<Member> accepted = null;
+            boolean deduplicate = query.hierarchy() == Hierarchy.JAVA_PUBLIC;
             int depth = 0;
             boolean complete = true;
             String reason = "complete_visible_universe";
@@ -318,14 +318,16 @@ public final class ReflectionResolver {
                         }
                         if (matches == null) {
                             matches = new ArrayList<>(query.selection() == Selection.UNIQUE ? 2 : query.name() != null ? 10 : Math.min(members.length, query.resultLimit()));
-                        } else if (matches.size() == 1) {
-                            if (matches.get(0).member.equals(member)) continue;
-                        } else {
-                            if (accepted == null) {
-                                accepted = query.name() != null ? new HashSet<>() : new HashSet<>(Math.min(members.length, query.resultLimit()) * 4 / 3 + 1);
-                                for (Entry match : matches) accepted.add(match.member);
+                        } else if (deduplicate) {
+                            if (matches.size() == 1) {
+                                if (matches.get(0).member.equals(member)) continue;
+                            } else {
+                                if (accepted == null) {
+                                    accepted = query.name() != null ? new HashSet<>() : new HashSet<>(Math.min(members.length, query.resultLimit()) * 4 / 3 + 1);
+                                    for (Entry match : matches) accepted.add(match.member);
+                                }
+                                if (!accepted.add(member)) continue;
                             }
-                            if (!accepted.add(member)) continue;
                         }
                         matches.add(new Entry(member, descriptor));
                     } catch (LinkageError | IllegalArgumentException e) { complete = false; reason = "candidate_signature_unknown"; cause = e; continue; }
@@ -571,22 +573,15 @@ public final class ReflectionResolver {
         final Member[] members;
         LastTable(Class<?> owner, int shape, Member[] members) { this.owner = owner; this.shape = shape; this.members = members; }
     }
-    private static final class LoadedKey {
+    private static final class LoadedType {
         final ClassLoader loader;
         final String name;
-        final int hash;
-        LoadedKey(ClassLoader loader, String name) {
+        final Class<?> type;
+        LoadedType(ClassLoader loader, String name, Class<?> type) {
             this.loader = loader;
             this.name = name;
-            this.hash = System.identityHashCode(loader) * 31 + name.hashCode();
+            this.type = type;
         }
-        @Override public boolean equals(Object other) {
-            if (this == other) return true;
-            if (!(other instanceof LoadedKey)) return false;
-            LoadedKey that = (LoadedKey) other;
-            return loader == that.loader && name.equals(that.name);
-        }
-        @Override public int hashCode() { return hash; }
     }
     private static final class TableKey {
         final Class<?> owner;

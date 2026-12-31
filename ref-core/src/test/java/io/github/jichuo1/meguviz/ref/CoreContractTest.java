@@ -466,6 +466,47 @@ public final class CoreContractTest {
                 }
             }
         });
+        test("loaded-type-cache-bootstrap-owner-and-epoch", () -> {
+            QuerySpec length = QuerySpec.exact(MemberDescriptor.method("java.lang.String", "length", "I"));
+            try (CodeScope scope = CodeScope.open(null)) {
+                eq(ResolutionStatus.RESOLVED, scope.resolveRaw(length).status());
+                eq(null, loadedTypes(scope));
+                eq(ResolutionStatus.RESOLVED, scope.resolveRaw(length).status());
+                eq(ResolutionStatus.RESOLVED, scope.resolveRaw(length).status());
+                Map<?, ?> snapshot = loadedTypes(scope);
+                eq(1, snapshot.size());
+                Map<?, ?> names = (Map<?, ?>) snapshot.get(null);
+                eq(1, names.size());
+                eq(String.class, names.get("java.lang.String"));
+                scope.advanceCodeEpoch("bootstrap");
+                eq(null, loadedTypes(scope));
+            }
+        });
+        test("loaded-type-cache-refreshes-global-lru-across-loaders", () -> {
+            QuerySpec length = QuerySpec.exact(MemberDescriptor.method("java.lang.String", "length", "I"));
+            QuerySpec substring = QuerySpec.exact(MemberDescriptor.method("java.lang.String", "substring", "Ljava/lang/String;", "I"));
+            QuerySpec intValue = QuerySpec.exact(MemberDescriptor.method("java.lang.Integer", "intValue", "I"));
+            ClassLoader defining = String.class.getClassLoader();
+            check(LOADER != defining, "test needs two distinct initiating loaders");
+            try (CodeScope scope = CodeScope.open(LOADER, AccessPolicy.PRESERVE_JAVA_ACCESS, 2)) {
+                eq(ResolutionStatus.RESOLVED, scope.resolveRaw(length).status()); // first lookup bypasses the cache
+                eq(ResolutionStatus.RESOLVED, scope.resolveRaw(substring).status());
+                Map<?, ?> filled = loadedTypes(scope);
+                eq(2, filled.size());
+                eq(String.class, ((Map<?, ?>) filled.get(LOADER)).get("java.lang.String"));
+                eq(String.class, ((Map<?, ?>) filled.get(defining)).get("Ljava/lang/String;"));
+                // Touch only the owner. The return descriptor in the other partition is now the global eldest.
+                eq(ResolutionStatus.RESOLVED, scope.resolveRaw(length).status());
+                eq(ResolutionStatus.RESOLVED, scope.resolveRaw(intValue).status());
+                Map<?, ?> after = loadedTypes(scope);
+                eq(1, after.size());
+                check(!after.containsKey(defining), "empty loader partition must be removed");
+                Map<?, ?> names = (Map<?, ?>) after.get(LOADER);
+                eq(2, names.size());
+                eq(String.class, names.get("java.lang.String"));
+                eq(Integer.class, names.get("java.lang.Integer"));
+            }
+        });
         test("exact-type-cache-has-no-negative-entries-and-is-bounded", () -> {
             try (URLClassLoader parent = isolated(fixtures); FlakyLoader flaky = new FlakyLoader(fixtures.toUri().toURL(), parent, "fixture.ShadowParam")) {
                 MemberDescriptor peerMethod = MemberDescriptor.method("fixture.ShadowPeer", "method", "Lfixture/ShadowParam;", "Lfixture/ShadowParam;");
@@ -1394,7 +1435,138 @@ public final class CoreContractTest {
             }
         });
     }
+    private static void checkRawTable(Class<?> owner, MemberKind kind, Hierarchy hierarchy,
+                                      List<? extends Member> expected, int inspected) throws Exception {
+        QuerySpec query = QuerySpec.builder(owner, kind).hierarchy(hierarchy).selection(Selection.ALL).build();
+        List<MemberDescriptor> descriptors = new ArrayList<>();
+        for (Member member : expected) descriptors.add(MemberDescriptor.from(member));
+        try (CodeScope scope = CodeScope.openWithOptions(LOADER, CodeScope.Options.defaults().withRawCache(false))) {
+            for (int pass = 0; pass < 2; pass++) {
+                RawResolution result = scope.resolveRaw(query);
+                eq(ResolutionStatus.ALL_MATCHES, result.status());
+                eq(expected, result.members());
+                eq(descriptors, result.receipt().descriptors());
+                eq(inspected, result.receipt().coverage().inspected());
+                check(result.receipt().coverage().complete(), "complete table: " + query.summary());
+            }
+            eq(0L, scope.diagnostics().get("bindings"));
+            eq(0L, scope.diagnostics().get("cachedQueries"));
+            eq(0L, scope.diagnostics().get("cacheHits"));
+        }
+    }
+    private static List<Member> inheritedMethods(Class<?> owner) {
+        List<Member> methods = new ArrayList<>();
+        for (Class<?> type = owner; type != null; type = type.getSuperclass()) {
+            methods.addAll(Arrays.asList(type.getDeclaredMethods()));
+        }
+        return methods;
+    }
+    private static QuerySpec.Builder publicDiamondQuery(Selection selection) {
+        return QuerySpec.builder(DiamondLeaf.class, MemberKind.METHOD)
+                .hierarchy(Hierarchy.JAVA_PUBLIC).selection(selection);
+    }
     private static void memberTableContracts() {
+        test("declared-and-inherited-tables-match-reflection-order", () -> {
+            List<Member> inherited = inheritedMethods(Child.class);
+            checkRawTable(Child.class, MemberKind.METHOD, Hierarchy.SUPERCLASSES, inherited, inherited.size());
+            Constructor<?>[] constructors = ArityFixture.class.getDeclaredConstructors();
+            checkRawTable(ArityFixture.class, MemberKind.CONSTRUCTOR, Hierarchy.DECLARED,
+                    Arrays.asList(constructors), constructors.length);
+            Method[] methods = Target.class.getDeclaredMethods();
+            checkRawTable(Target.class, MemberKind.METHOD, Hierarchy.DECLARED, Arrays.asList(methods), methods.length);
+        });
+        test("public-diamond-retains-first-occurrence-of-each-member", () -> {
+            Method[] methods = DiamondLeaf.class.getMethods();
+            Field[] fields = DiamondLeaf.class.getFields();
+            checkRawTable(DiamondLeaf.class, MemberKind.METHOD, Hierarchy.JAVA_PUBLIC,
+                    new ArrayList<>(new LinkedHashSet<>(Arrays.asList(methods))), methods.length);
+            checkRawTable(DiamondLeaf.class, MemberKind.FIELD, Hierarchy.JAVA_PUBLIC,
+                    new ArrayList<>(new LinkedHashSet<>(Arrays.asList(fields))), fields.length);
+        });
+        test("public-table-duplicates-preserve-selection-and-budget", () -> {
+            try (CodeScope scope = CodeScope.openWithOptions(LOADER, CodeScope.Options.defaults().withRawCache(false))) {
+                eq(ResolutionStatus.ALL_MATCHES, scope.resolveRaw(publicDiamondQuery(Selection.ALL).build()).status());
+                // Model a flattened public table with equal entries, independent of the current VM's interface traversal.
+                // Only this isolated scope's private table is changed. No production seam or shared fixture is needed.
+                Object resolver = field(CodeScope.class, "resolver").get(scope);
+                Object last = field(ReflectionResolver.class, "lastTable").get(resolver);
+                Member[] table = (Member[]) field(last.getClass(), "members").get(last);
+                check(table.length >= 4, "diamond fixture size");
+                Method root = DiamondRoot.class.getDeclaredMethod("root");
+                Method left = DiamondLeft.class.getDeclaredMethod("left");
+                Arrays.fill(table, DiamondRoot.class.getDeclaredMethod("root"));
+                table[0] = root;
+                table[2] = left;
+                RawResolution all = scope.resolveRaw(publicDiamondQuery(Selection.ALL).resultLimit(3).build());
+                eq(ResolutionStatus.ALL_MATCHES, all.status());
+                eq(Arrays.asList(root, left), all.members());
+                eq(table.length, all.receipt().coverage().inspected());
+                check(all.receipt().coverage().complete(), "duplicates do not consume result slots");
+                RawResolution unique = scope.resolveRaw(publicDiamondQuery(Selection.UNIQUE).build());
+                eq(ResolutionStatus.AMBIGUOUS, unique.status());
+                eq(Arrays.asList(root, left), unique.members());
+                eq(3, unique.receipt().coverage().inspected());
+                RawResolution limited = scope.resolveRaw(publicDiamondQuery(Selection.ALL).candidateBudget(2).build());
+                eq(ResolutionStatus.PARTIAL, limited.status());
+                eq(Collections.singletonList(root), limited.members());
+                eq(2, limited.receipt().coverage().inspected());
+                eq("candidate_budget", limited.receipt().reason());
+                RawResolution first = scope.resolveRaw(publicDiamondQuery(Selection.FIRST).build());
+                eq(ResolutionStatus.RESOLVED, first.status());
+                eq(Collections.singletonList(root), first.members());
+                eq(1, first.receipt().coverage().inspected());
+            }
+        });
+        test("superclass-candidate-budget-boundary", () -> {
+            List<Member> expected = inheritedMethods(Child.class);
+            int count = expected.size();
+            try (CodeScope scope = CodeScope.open(LOADER)) {
+                for (int budget : new int[]{count - 1, count}) {
+                    QuerySpec query = QuerySpec.builder(Child.class, MemberKind.METHOD).hierarchy(Hierarchy.SUPERCLASSES)
+                            .selection(Selection.ALL).candidateBudget(budget).build();
+                    RawResolution result = scope.resolveRaw(query);
+                    eq(budget == count ? ResolutionStatus.ALL_MATCHES : ResolutionStatus.PARTIAL, result.status());
+                    eq(budget, result.receipt().coverage().inspected());
+                    eq(budget == count, result.receipt().coverage().complete());
+                    eq(expected.subList(0, budget), result.members());
+                }
+            }
+        });
+        test("all-result-limit-exact-boundary-is-partial", () -> {
+            List<Method> expected = new ArrayList<>();
+            for (Method method : Target.class.getDeclaredMethods()) if (method.getName().equals("pick")) expected.add(method);
+            try (CodeScope scope = CodeScope.open(LOADER)) {
+                for (int limit : new int[]{1, expected.size(), expected.size() + 1}) {
+                    QuerySpec query = QuerySpec.builder(Target.class, MemberKind.METHOD).name("pick")
+                            .selection(Selection.ALL).resultLimit(limit).build();
+                    RawResolution result = scope.resolveRaw(query);
+                    eq(limit > expected.size() ? ResolutionStatus.ALL_MATCHES : ResolutionStatus.PARTIAL, result.status());
+                    eq(limit > expected.size(), result.receipt().coverage().complete());
+                    eq(expected.subList(0, Math.min(limit, expected.size())), result.members());
+                }
+            }
+        });
+        test("shadowed-fields-reuse-existing-binding-at-capacity", () -> {
+            try (CodeScope scope = CodeScope.open(LOADER, AccessPolicy.PRESERVE_JAVA_ACCESS, 2)) {
+                QuerySpec declared = QuerySpec.builder(Child.class, MemberKind.FIELD).name("shadow").build();
+                QuerySpec inherited = QuerySpec.builder(Child.class, MemberKind.FIELD).name("shadow")
+                        .hierarchy(Hierarchy.SUPERCLASSES).selection(Selection.ALL).build();
+                ResolutionResult first = scope.resolve(declared);
+                Member original = scope.exportRaw(first.requireSingle());
+                eq(1L, scope.diagnostics().get("bindings"));
+                RawResolution raw = scope.resolveRaw(inherited);
+                eq(Arrays.asList(Child.class.getDeclaredField("shadow"), Parent.class.getDeclaredField("shadow")), raw.members());
+                eq(1L, scope.diagnostics().get("bindings"));
+                ResolutionResult both = scope.resolve(inherited);
+                eq(ResolutionStatus.ALL_MATCHES, both.status());
+                eq(2, both.members().size());
+                eq(first.requireSingle().slot(), both.members().get(0).slot());
+                check(both.members().get(0).slot() != both.members().get(1).slot(), "shadowed fields have distinct slots");
+                check(original == scope.exportRaw(both.members().get(0)), "existing child slot reused");
+                eq(Parent.class.getDeclaredField("shadow"), scope.exportRaw(both.members().get(1)));
+                eq(2L, scope.diagnostics().get("bindings"));
+            }
+        });
         test("member-table-cache-structural-results-identical-to-fresh-scopes", () -> {
             List<QuerySpec> queries = new ArrayList<>();
             for (Class<?> owner : new Class<?>[]{Target.class, Child.class, ArityFixture.class})
@@ -2916,7 +3088,28 @@ public final class CoreContractTest {
     }
     private static Map<?, ?> loadedTypes(CodeScope scope) throws ReflectiveOperationException {
         Object resolver = field(CodeScope.class, "resolver").get(scope); if (resolver == null) return null;
-        synchronized (resolver) { Map<?, ?> loaded = (Map<?, ?>) field(ReflectionResolver.class, "loaded").get(resolver); return loaded == null ? null : new IdentityHashMap<>(loaded); }
+        synchronized (resolver) {
+            Map<?, ?> loaded = (Map<?, ?>) field(ReflectionResolver.class, "loaded").get(resolver);
+            Map<?, ?> lru = (Map<?, ?>) field(ReflectionResolver.class, "loadedLru").get(resolver);
+            if (loaded == null) { eq(null, lru); return null; }
+            check(lru != null, "type cache has a global LRU");
+            int entries = 0;
+            // Snapshot the cache as loader identity -> name -> Class, without refreshing the LRU.
+            Map<Object, Map<Object, Class<?>>> snapshot = new IdentityHashMap<>();
+            for (Map.Entry<?, ?> partition : loaded.entrySet()) {
+                Map<Object, Class<?>> names = new HashMap<>();
+                for (Map.Entry<?, ?> item : ((Map<?, ?>) partition.getValue()).entrySet()) {
+                    Object entry = item.getValue();
+                    check(lru.containsKey(entry), "name index entry is also present in global LRU");
+                    entries++;
+                    names.put(item.getKey(), (Class<?>) field(entry.getClass(), "type").get(entry));
+                }
+                check(!names.isEmpty(), "empty loader partition");
+                snapshot.put(partition.getKey(), names);
+            }
+            eq(entries, lru.size());
+            return snapshot;
+        }
     }
     private static final class ShadowLoader extends URLClassLoader {
         private final boolean childOwner;
@@ -2981,6 +3174,10 @@ public final class CoreContractTest {
         private int privateValue() { return 42; }
     }
     public static final class EmptyTarget { }
+    public interface DiamondRoot { int ROOT = 1; void root(); }
+    public interface DiamondLeft extends DiamondRoot { int LEFT = 2; void left(); }
+    public interface DiamondRight extends DiamondRoot { int RIGHT = 3; void right(); }
+    public interface DiamondLeaf extends DiamondLeft, DiamondRight { int LEAF = 4; void leaf(); }
     public static class Parent { public int shadow; public Object covariant() { return "parent"; } }
     public static final class EmptyChild extends Parent { }
     public static final class Child extends Parent { public String shadow; @Override public String covariant() { return "child"; } }

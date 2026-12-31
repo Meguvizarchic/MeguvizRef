@@ -46,10 +46,30 @@ bash gradlew -Pmeguviz.benchmarks=true :benchmark-jvm:jmh \
 | `InvokeBenchmark` | MethodPlan/FieldPlan/ConstructorPlan 与直接反射对比，含槽位号大于 127 的计划和 4 线程共享计划 |
 | `ResolveBenchmark` | 作用域打开关闭；精确/结构查询的缓存命中（含 4 线程）与全新作用域未命中；155 个方法的 owner 上同一作用域内 8 个不同查询；桥接式 ALL 查询加逐个 `exportRaw` |
 | `DescriptorBenchmark` | schema 快照、`MemberDescriptor.from`、描述符哈希、`summary()` 与桥接式查询构造 |
-| `RawResolveBenchmark` | 与桥接式导出对应的 `resolveRaw` 版本（1.2.0 新 API） |
+| `RawResolveBenchmark` | 桥接式 `resolveRaw` 导出，以及关闭原始结果缓存的整表首次枚举与共享作用域重复枚举 |
 | `BatchResolveBenchmark`（第 2 轮） | 桥接安装批量：`java.lang.String` 上 1 或 20 个不同名的描述符目标，每个目标构造一次桥接默认结构查询；一个作用域内 `resolve`+`exportRaw` 或 `resolveRaw`、每个目标一个作用域，以及完整精确描述符 |
 
 第 2 轮在 `InvokeBenchmark` 中增加了 2/8 线程共享计划、每线程独立作用域的 4 线程参照和"已出现过竞争的作用域上的单线程调用"，在 `ResolveBenchmark` 中增加了引用类型参数的精确未命中，在 `DescriptorBenchmark` 中增加了单个引用类型的解析。
+
+### 类型缓存与声明表枚举：同机 A/B 对照
+
+在 GitHub Actions 的 `CI` 工作流中手动开启 `ref_lookup_ab`，默认关闭。基线 A 固定为 `00d4f2bf15179d9cbce1a6e4b46b61aabbd0bdfc`，候选 B 为触发工作流的提交。两份源码分别检出，仅将候选的 `RawResolveBenchmark.java` 和 `ResolveBenchmark.java` 复制到基线的基准模块，核对整个基准模块与构建输入后再运行。基线的 `ref-core` 生产源码保持原样。
+
+同一 Linux runner、Temurin 17、JMH 1.37，执行顺序 A1、B1、B2、A2。每个负载每轮 3 个独立 JVM fork，单线程，每个 fork 预热 3 次、测量 5 次，每次 1 秒，启用 GC profiler。保留四份 JSON、版本与夹具摘要、两序对照表。7 个负载共 28 个结果格、420 次计时迭代。每个顺序分别汇报 A/B 耗时倍率和 B−A 的 B/op 差值。
+
+| 负载 | 测量范围 |
+|---|---|
+| `wholeTableRawFreshScope` | 新作用域完整声明方法表，含作用域创建和关闭 |
+| `wholeTableRawSharedScope` | 单线程在同一作用域重复枚举，已预热成员表和 schema，关闭原始结果缓存 |
+| `exactReferenceWarmTypesRaw` | 重复解析含引用类型的精确描述符，关闭原始结果缓存；公开诊断不提供类型缓存命中次数 |
+| `exactReferenceFreshTypesRaw` | 同一描述符在新作用域中解析，含创建和关闭 |
+| `bridgeAllRawFreshScope` | 具名、单参数、三个匹配的结构查询及原始成员遍历 |
+| `sessionEightQueriesRaw` | 一次作用域内执行八个不同的单匹配查询 |
+| `rawScopeOpenClose` | 单独观测作用域生命周期成本，不从其他独立测量中直接扣减 |
+
+判定口径在首次取数前固定：整表首次、重复枚举和重复引用类型解析为主要观察项；两序均降低耗时且均未增加分配时，记为同向改善。若仅分配下降，单列分配收益；两序耗时方向不一致时记为未决。任一负载两序均慢于基线超过 5% 时，列为需要调查的回退；其余负载也完整披露。该口径用于工程筛查，不把同一 fork 内的迭代当作独立实验，不宣称统计显著性。工作流验证数据完整性，通过工作流不代表性能判定自动通过。
+
+首次枚举的计时包含作用域生命周期；重复枚举不代表跨线程共享。主机 JVM 数据不外推为 Android ART、应用启动或消费方端到端收益。
 
 ### jcstress
 
@@ -115,7 +135,9 @@ HotSpot 的 `getDeclaredMethods()` 每次返回全部 Method 的新副本（[JDK
 
 Spring 的 `ReflectionUtils` 也缓存 `getDeclaredMethods()` 结果以避免新建 Method 实例（[源码](https://github.com/spring-projects/spring-framework/blob/main/spring-core/src/main/java/org/springframework/util/ReflectionUtils.java)），但它是进程级软引用缓存。这里限定在作用域内，以保留 close/epoch 释放 loader 的合同。代价：首次枚举之后才生效的隐藏 API 豁免或类结构变化不会反映到已缓存的表，调用方应推进 epoch 或换作用域，这与"代码变化后推进 epoch"的既有约定一致。
 
-去掉了对每个枚举成员的 `visited` 集合。遍历域内不存在相等的 Member：Member 相等要求声明类相同，而一个 class 文件不能声明同名同描述符的两个方法或字段（[JVMS §4.5、§4.6](https://docs.oracle.com/javase/specs/jvms/se17/html/jvms-4.html#jvms-4.6)）；`JAVA_PUBLIC` 只调用一次 `getMethods()`/`getFields()`，其结果已去重。只对已接受的匹配从第二个起保留防御性去重。`candidateChecks` 在本地累加、结束时发布一次。
+`DECLARED` 与 `SUPERCLASSES` 各自只枚举一次每个声明类的成员表。`Member` 相等要求声明类相同，同一 class 文件也不能声明同名同描述符的两个方法或字段（[JVMS §4.5、§4.6](https://docs.oracle.com/javase/specs/jvms/se17/html/jvms-4.html#jvms-4.6)）。因此这两种结构查询省去匹配结果的防御性集合，构造器同样适用。父子类遮蔽的字段、覆写方法及返回类型不同的协变桥接方法仍分别保留。
+
+`JAVA_PUBLIC` 继续对 `getMethods()`/`getFields()` 的匹配结果按 `Member` 防御性去重，保持首次出现的顺序，不依赖不同运行时对多接口继承的展平细节。第二个匹配与首项直接比较，已有两个不同匹配后才按需建立集合。Provider 候选去重与独立覆盖复核保持原有逻辑。候选预算、中断检查仍逐成员执行，`candidateChecks` 在本地累加、结束时发布一次。集合分配与耗时的实际变化需通过同环境基准测量。
 
 ### 描述符与查询
 

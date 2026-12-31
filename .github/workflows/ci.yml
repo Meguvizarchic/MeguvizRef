@@ -6,12 +6,147 @@ on:
   pull_request:
     paths-ignore: ['**/*.md']
   workflow_dispatch:
+    inputs:
+      ref_lookup_ab:
+        description: Compare scoped reflection lookup costs against the fixed pre-optimization revision
+        type: boolean
+        required: false
+        default: false
 permissions:
   contents: read
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
+  ref-lookup-ab:
+    name: JVM reflection lookup A/B (fixed baseline)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.ref_lookup_ab }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      BASE_SHA: 00d4f2bf15179d9cbce1a6e4b46b61aabbd0bdfc
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: base
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@07d1f8453baaff67fb503883367f8b13e6158a54 # v6
+        with:
+          cache-provider: basic
+          cache-read-only: true
+      - name: Verify revisions and use identical benchmark sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
+          bench=benchmark-jvm/src/main/java/io/github/jichuo1/meguviz/ref/bench
+          for file in RawResolveBenchmark.java ResolveBenchmark.java; do
+            cp "candidate/$bench/$file" "base/$bench/$file"
+          done
+          diff -qr base/benchmark-jvm candidate/benchmark-jvm
+          for file in build.gradle.kts settings.gradle.kts gradle.properties ref-core/build.gradle.kts gradle/wrapper/gradle-wrapper.properties gradle/wrapper/gradle-wrapper.jar; do
+            cmp "base/$file" "candidate/$file"
+          done
+          git -C base diff --exit-code -- ref-core/src/main
+          mkdir results
+          {
+            echo "base=$BASE_SHA"
+            echo "candidate=$GITHUB_SHA"
+            echo 'order=base-1,candidate-1,candidate-2,base-2'
+            java -version 2>&1
+            uname -sm
+            lscpu | grep -E '^(Architecture|CPU\(s\)|Model name):'
+            sha256sum candidate/"$bench"/{RawResolveBenchmark,ResolveBenchmark,WideTarget}.java
+            sha256sum candidate/benchmark-jvm/{build.gradle.kts,gradle.lockfile}
+          } | tee results/revisions.txt
+      - name: Measure identical fixtures in A-B-B-A order
+        shell: bash
+        run: |
+          set -euo pipefail
+          include='^io[.]github[.]jichuo1[.]meguviz[.]ref[.]bench[.](RawResolveBenchmark[.](wholeTableRawFreshScope|wholeTableRawSharedScope|rawScopeOpenClose|bridgeAllRawFreshScope|sessionEightQueriesRaw)|ResolveBenchmark[.](exactReferenceFreshTypesRaw|exactReferenceWarmTypesRaw))$'
+          args='-f 3 -t 1 -wi 3 -i 5 -w 1s -r 1s -prof gc -foe true'
+          printf '%s\n' "$include" "$args" >> results/revisions.txt
+          for arm in base candidate; do
+            (cd "$arm" && bash gradlew -Pmeguviz.benchmarks=true :benchmark-jvm:classes --no-configuration-cache --no-daemon --console=plain)
+          done
+          for label in base-1 candidate-1 candidate-2 base-2; do
+            arm=${label%-*}
+            (cd "$arm" && bash gradlew -Pmeguviz.benchmarks=true :benchmark-jvm:jmh "-Pjmh.include=$include" "-Pjmh.args=$args" --no-configuration-cache --no-daemon --console=plain)
+            mv "$arm/benchmark-jvm/build/reports/jmh/results.json" "results/$label.json"
+          done
+      - name: Check the complete matrix and report both orders
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, math, os, statistics
+          root = Path('results')
+          names = ('wholeTableRawFreshScope', 'wholeTableRawSharedScope', 'rawScopeOpenClose',
+                   'bridgeAllRawFreshScope', 'sessionEightQueriesRaw', 'exactReferenceFreshTypesRaw', 'exactReferenceWarmTypesRaw')
+          data = {}
+          runtime = None
+          for label in ('base-1', 'candidate-1', 'candidate-2', 'base-2'):
+              rows = json.loads((root / (label + '.json')).read_text(encoding='utf-8'))
+              cells = {}
+              for row in rows:
+                  name = row['benchmark'].rsplit('.', 1)[-1]
+                  if name in cells or name not in names or row.get('params'):
+                      raise ValueError(f'{label}: duplicate or unexpected benchmark {name}')
+                  config = (row['mode'], row['threads'], row['forks'], row['warmupIterations'], row['measurementIterations'])
+                  if config != ('avgt', 1, 3, 3, 5):
+                      raise ValueError(f'{label}: unexpected benchmark settings {config}')
+                  current = tuple(row[k] for k in ('jdkVersion', 'vmVersion', 'jmhVersion', 'jvmArgs', 'warmupTime', 'measurementTime'))
+                  if runtime is None:
+                      runtime = current
+                  if current != runtime or not str(current[0]).startswith('17.') or current[2] != '1.37':
+                      raise ValueError(f'{label}: incompatible runtime {current}')
+                  time = row['primaryMetric']
+                  alloc = row['secondaryMetrics']['gc.alloc.rate.norm']
+                  if time['scoreUnit'] != 'ns/op' or alloc['scoreUnit'] != 'B/op':
+                      raise ValueError(f'{label}/{name}: unexpected units')
+                  samples = time['rawData']
+                  if len(samples) != 3 or any(len(fork) != 5 for fork in samples):
+                      raise ValueError(f'{label}/{name}: missing fork or measurement')
+                  values = [x for fork in samples for x in fork]
+                  if not all(math.isfinite(x) and x > 0 for x in values) or not math.isclose(statistics.mean(values), time['score'], rel_tol=1e-8):
+                      raise ValueError(f'{label}/{name}: invalid timing data')
+                  if not math.isfinite(alloc['score']) or alloc['score'] < 0:
+                      raise ValueError(f'{label}/{name}: invalid allocation data')
+                  cells[name] = (time['score'], alloc['score'])
+              if set(cells) != set(names):
+                  raise ValueError(f'{label}: incomplete result matrix')
+              data[label] = cells
+          lines = ['## Scoped reflection A/B', '', 'Host JVM only. Each pair reports baseline / candidate time and candidate minus baseline allocation. No pooled speedup or ART inference.', '',
+                   '| Workload | Pair | Base ns/op | Candidate ns/op | Base / candidate | Base B/op | Candidate B/op | Delta B/op |',
+                   '|---|---:|---:|---:|---:|---:|---:|---:|']
+          for name in names:
+              for i in (1, 2):
+                  a, ab = data[f'base-{i}'][name]
+                  b, bb = data[f'candidate-{i}'][name]
+                  lines.append(f'| {name} | {i} | {a:.2f} | {b:.2f} | {a/b:.4f} | {ab:.2f} | {bb:.2f} | {bb-ab:+.2f} |')
+          report = '\n'.join(lines) + '\n'
+          (root / 'comparison.md').write_text(report, encoding='utf-8')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              summary.write(report)
+          print(report)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: ref-lookup-ab-${{ github.sha }}
+          retention-days: 7
+          if-no-files-found: error
+          path: results/
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 25

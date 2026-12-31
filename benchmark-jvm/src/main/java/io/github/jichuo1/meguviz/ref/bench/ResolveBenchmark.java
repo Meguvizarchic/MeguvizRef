@@ -41,7 +41,7 @@ public class ResolveBenchmark {
             .hierarchy(Hierarchy.SUPERCLASSES).build();
     final QuerySpec[] session = new QuerySpec[8];
     final QuerySpec[] alternating = new QuerySpec[4];
-    CodeScope shared, optionsScope;
+    CodeScope shared, optionsScope, typesOnly;
 
     @Setup
     public void setUp() throws Exception {
@@ -60,10 +60,20 @@ public class ResolveBenchmark {
         optionsScope = CodeScope.openWithOptions(LOADER, CodeScope.Options.defaults().withNegativeCache(true).withRawCache(true));
         optionsScope.resolve(directMissingMethod);
         optionsScope.resolveRaw(directExactMethod);
+        // Use a separate scope with no token results and explicitly disable the raw result cache.
+        typesOnly = CodeScope.openWithOptions(LOADER, CodeScope.Options.defaults().withRawCache(false));
+        for (int i = 0; i < 2; i++) {
+            if (typesOnly.resolveRaw(exactReference).members().size() != 1) throw new AssertionError("reference fixture");
+        }
+        var diagnostics = typesOnly.diagnostics();
+        if (diagnostics.get("lookups") != 2L || diagnostics.get("cacheHits") != 0L
+                || diagnostics.get("cachedQueries") != 0L || diagnostics.get("bindings") != 0L) {
+            throw new AssertionError("unexpected reference lookup state: " + diagnostics);
+        }
     }
 
     @TearDown
-    public void tearDown() { shared.close(); optionsScope.close(); }
+    public void tearDown() { shared.close(); optionsScope.close(); typesOnly.close(); }
 
     @Benchmark
     public CodeScope scopeOpenClose() {
@@ -98,6 +108,18 @@ public class ResolveBenchmark {
     @Benchmark
     public ResolutionResult exactReferenceMissFreshScope() {
         try (CodeScope scope = CodeScope.open(LOADER)) { return scope.resolve(exactReference); }
+    }
+
+    /** Same raw query in a fresh scope, including opening and closing the scope. */
+    @Benchmark
+    public Object exactReferenceFreshTypesRaw() throws Exception {
+        try (CodeScope scope = CodeScope.open(LOADER)) { return scope.resolveRaw(exactReference); }
+    }
+
+    /** Repeated reference query; includes reflection, coordination and the raw result. No type-hit counter is exposed. */
+    @Benchmark
+    public Object exactReferenceWarmTypesRaw() throws Exception {
+        return typesOnly.resolveRaw(exactReference);
     }
 
     @Benchmark
