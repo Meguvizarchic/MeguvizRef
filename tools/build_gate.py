@@ -198,7 +198,7 @@ def host(version):
     start = verify_inputs_unchanged(version)
     reports = [ROOT / f"ref-{m}/build/test-results/contracts/TEST-{m}.xml" for m in ("core", "diagnostics")]
     counts = {p.relative_to(ROOT).as_posix(): checked_suite(p) for p in reports}
-    if list(counts.values()) != [237, 29]:
+    if list(counts.values()) != [239, 29]:
         raise ValueError(f"Contract inventory changed; review expected counts: {counts}")
     consumer_path = ROOT / "samples/jvm-consumer/build/consumer.json"
     consumer = json.loads(consumer_path.read_text(encoding="utf-8"))

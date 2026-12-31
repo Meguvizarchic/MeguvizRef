@@ -2175,6 +2175,95 @@ public final class CoreContractTest {
                 eq(Target.class.getDeclaredMethod("zero"), first.members().get(0)); eq(0L, scope.diagnostics().get("bindings"));
             } finally { provider.exit.countDown(); scope.close(); executor.shutdownNow(); }
         });
+        test("raw-and-token-misses-use-independent-flights", () -> {
+            Provider provider = flightProvider(2);
+            AtomicReference<RawResolution> raw = new AtomicReference<>();
+            AtomicReference<ResolutionResult> tokens = new AtomicReference<>();
+            try (CodeScope scope = flightScope(provider)) {
+                QuerySpec query = providerQuery();
+                try (Workers workers = new Workers(3000, provider.exit)) {
+                    Thread rawThread = workers.start(() -> raw.set(resolveProviderRaw(scope, query)));
+                    Thread tokenThread = workers.start(() -> tokens.set(scope.resolve(query)));
+                    // Neither discovery can finish before both result shapes have entered the provider.
+                    long start = System.nanoTime();
+                    while (!provider.entered.await(10, TimeUnit.MILLISECONDS)) {
+                        if (provider.discoveries.get() == 1) {
+                            QueryCoordinator<?, ?> coordinator = (QueryCoordinator<?, ?>) field(CodeScope.class, "coordinator").get(scope);
+                            if (coordinatorWaitsFor(coordinator, rawThread, tokenThread) ||
+                                    coordinatorWaitsFor(coordinator, tokenThread, rawThread)) {
+                                throw new AssertionError("raw-token shared flight observed");
+                            }
+                        }
+                        check(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(3), "independent provider startup timeout");
+                    }
+                    eq(2, provider.discoveries.get());
+                    eq(2L, scope.diagnostics().get("inFlight"));
+                    eq(0L, scope.diagnostics().get("bindings"));
+                    provider.exit.countDown();
+                }
+                RawResolution first = raw.get();
+                ResolutionResult second = tokens.get();
+                eq(ResolutionStatus.RESOLVED, first.status());
+                eq(ResolutionStatus.RESOLVED, second.status());
+                eq(1, first.members().size());
+                eq(Target.class.getDeclaredMethod("zero"), first.members().get(0));
+                eq(first.members().get(0), scope.exportRaw(second.requireSingle()));
+                eq(first.receipt().descriptors(), second.receipt().descriptors());
+                eq(1L, scope.diagnostics().get("bindings"));
+                eq(0L, scope.diagnostics().get("inFlight"));
+                eq(2, provider.discoveries.get());
+                RawResolution cached = scope.resolveRaw(query);
+                check(cached.receipt() == second.receipt(), "completed token receipt reused by raw query");
+                eq(2, provider.discoveries.get());
+            }
+            eq(1, provider.closes.get());
+        });
+        test("raw-waiter-interrupt-preserves-owner-and-origin", () -> {
+            Provider provider = flightProvider(1);
+            AtomicReference<RawResolution> ownerResult = new AtomicReference<>();
+            AtomicReference<RawResolution> waiterResult = new AtomicReference<>();
+            AtomicBoolean waiterInterrupted = new AtomicBoolean();
+            try (CodeScope scope = flightScope(provider)) {
+                try (Workers workers = new Workers(3000, provider.exit)) {
+                    Thread owner = workers.start(() -> ownerResult.set(resolveProviderRaw(scope, providerQuery())));
+                    workers.awaitStart(provider.entered);
+                    QueryCoordinator<?, ?> coordinator = (QueryCoordinator<?, ?>) field(CodeScope.class, "coordinator").get(scope);
+                    Thread waiter = workers.start(() -> {
+                        waiterResult.set(resolveProviderRaw(scope, providerQuery()));
+                        waiterInterrupted.set(Thread.currentThread().isInterrupted());
+                    });
+                    awaitCoordinatorWait(coordinator, waiter, owner);
+                    waiter.interrupt();
+                    waiter.join(2000);
+                    check(!waiter.isAlive(), "raw waiter finished independently");
+                    synchronized (coordinator) {
+                        Map<?, ?> waits = (Map<?, ?>) field(QueryCoordinator.class, "waits").get(coordinator);
+                        check(waits == null || !waits.containsKey(waiter), "interrupted raw waiter dependency removed");
+                    }
+                    RawResolution cancelled = waiterResult.get();
+                    check(cancelled != null, "raw waiter returned a cancellation result");
+                    eq(ResolutionStatus.CANCELLED, cancelled.status());
+                    eq("wait_interrupted", cancelled.receipt().reason());
+                    check(cancelled.receipt().interruptionOrigin() == ResolutionReceipt.InterruptionOrigin.SINGLE_FLIGHT_WAITER,
+                            "raw waiter interruption origin lost");
+                    check(cancelled.members().isEmpty() && cancelled.receipt().descriptors().isEmpty(), "cancelled raw waiter has no members");
+                    check(waiterInterrupted.get(), "raw waiter interrupt retained");
+                    check(owner.isAlive() && ownerResult.get() == null, "raw owner remains blocked");
+                    eq(1L, scope.diagnostics().get("inFlight"));
+                    eq(1, provider.discoveries.get());
+                    provider.exit.countDown();
+                }
+                RawResolution completed = ownerResult.get();
+                eq(ResolutionStatus.RESOLVED, completed.status());
+                eq(ResolutionReceipt.InterruptionOrigin.UNKNOWN, completed.receipt().interruptionOrigin());
+                eq(Collections.singletonList(Target.class.getDeclaredMethod("zero")), completed.members());
+                eq(1, provider.discoveries.get());
+                eq(0L, scope.diagnostics().get("bindings"));
+                eq(0L, scope.diagnostics().get("cachedQueries"));
+                eq(0L, scope.diagnostics().get("inFlight"));
+            }
+            eq(1, provider.closes.get());
+        });
         test("final-drain-clears-late-provider-caches", () -> {
             Provider blocking = new Provider("p", ""); blocking.entered = new CountDownLatch(1); blocking.exit = new CountDownLatch(1);
             CodeScope closing = providerScope(blocking); ExecutorService single = Executors.newSingleThreadExecutor();
@@ -3326,16 +3415,19 @@ public final class CoreContractTest {
         field(QuerySpec.class, "candidateBudget").setInt(query, budget);
         return query;
     }
+    private static boolean coordinatorWaitsFor(QueryCoordinator<?, ?> coordinator, Thread waiter, Thread target)
+            throws ReflectiveOperationException {
+        synchronized (coordinator) {
+            Map<?, ?> waits = (Map<?, ?>) field(QueryCoordinator.class, "waits").get(coordinator);
+            Object flight = waits == null ? null : waits.get(waiter);
+            return flight != null && field(flight.getClass(), "owner").get(flight) == target;
+        }
+    }
     private static void awaitCoordinatorWait(QueryCoordinator<?, ?> coordinator, Thread waiter, Thread target) {
         try {
-            Field waitsField = field(QueryCoordinator.class, "waits");
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-            while (System.nanoTime() < deadline) {
-                synchronized (coordinator) {
-                    Map<?, ?> waits = (Map<?, ?>) waitsField.get(coordinator);
-                    Object flight = waits == null ? null : waits.get(waiter);
-                    if (flight != null && field(flight.getClass(), "owner").get(flight) == target) return;
-                }
+            long start = System.nanoTime();
+            while (System.nanoTime() - start < TimeUnit.SECONDS.toNanos(2)) {
+                if (coordinatorWaitsFor(coordinator, waiter, target)) return;
                 Thread.yield();
             }
             throw new AssertionError("waiter did not register dependency");
@@ -3391,6 +3483,24 @@ public final class CoreContractTest {
         try { barrier.await(2,TimeUnit.SECONDS); return coordinator.execute(dependency, () -> 0,1000); } catch (InterruptedException | TimeoutException | BrokenBarrierException e) { throw new AssertionError(e); }
     }
     private static QuerySpec providerQuery() { return QuerySpec.builder(Target.class,MemberKind.METHOD).name("zero").provider("p").build(); }
+    private static Provider flightProvider(int expectedDiscoveries) {
+        Provider provider = new Provider("p", "");
+        provider.entered = new CountDownLatch(expectedDiscoveries);
+        provider.exit = new CountDownLatch(1);
+        // Allow the controller to observe the dependency and join the interrupted waiter before releasing the owner.
+        provider.exitTimeoutSeconds = 10;
+        return provider;
+    }
+    private static CodeScope flightScope(Provider provider) {
+        // Keep the test's two-second observation window separate from the waiter's own timeout.
+        CodeScope scope = CodeScope.openWithOptions(LOADER, CodeScope.Options.defaults().withSingleFlightTimeoutMillis(10_000));
+        scope.installProviders(ProviderRegistry.create(Collections.singletonList(provider)), IDENTITY);
+        return scope;
+    }
+    private static RawResolution resolveProviderRaw(CodeScope scope, QuerySpec query) {
+        try { return scope.resolveRaw(query); }
+        catch (IllegalAccessException failure) { throw new AssertionError("unexpected fixture access failure", failure); }
+    }
     private static CodeScope providerScope(Provider provider) { CodeScope scope = CodeScope.open(LOADER); scope.installProviders(ProviderRegistry.create(Collections.singletonList(provider)), IDENTITY); return scope; }
     private static MemberDescriptor descriptor(String name, String returns, String... parameters) { return MemberDescriptor.method(Target.class.getName(), name, returns, parameters); }
     private static void verifyShadowMembers(ClassLoader loader, Class<?> owner, Class<?> signatureType) throws Exception {
@@ -3646,9 +3756,18 @@ public final class CoreContractTest {
         final String id, capability; int major=1; List<String> dependencies=Collections.emptyList(); List<MemberDescriptor> candidates=Collections.singletonList(CoreContractTest.descriptor("zero","I")); boolean complete=true; String fingerprint=IDENTITY.fingerprint();
         final AtomicInteger discoveries=new AtomicInteger(),closes=new AtomicInteger(); CountDownLatch entered,exit; boolean failClose, cancel, interruptAfterWait, interruptDescriptorAfterDiscovery, interruptBeforeReturn, interruptFlagDescriptorAfterDiscovery;
         Throwable closeFailure; List<String> closeOrder; boolean clearInterruptOnClose; final AtomicBoolean closeSawInterrupt = new AtomicBoolean();
+        int exitTimeoutSeconds = 3;
         Provider(String id,String capability) { this.id=id; this.capability=capability; }
         public ProviderDescriptor descriptor() { if (interruptDescriptorAfterDiscovery && discoveries.get() > 0) CoreContractTest.<RuntimeException>sneakyThrow(new InterruptedException("descriptor")); if (interruptFlagDescriptorAfterDiscovery && discoveries.get() > 0) Thread.currentThread().interrupt(); return new ProviderDescriptor(id,"fixture-1",major,0,capability,dependencies); }
-        public CandidateBatch discover(CandidateRequest request) throws InterruptedException { discoveries.incrementAndGet(); if (cancel) throw new CancellationException("fixture"); if (entered!=null) entered.countDown(); if (exit!=null) await(exit); if (interruptAfterWait) throw new InterruptedException("provider"); if (interruptBeforeReturn) Thread.currentThread().interrupt(); return new CandidateBatch(candidates,fingerprint,"finite-handwritten-fixture",complete); }
+        public CandidateBatch discover(CandidateRequest request) throws InterruptedException {
+            discoveries.incrementAndGet();
+            if (cancel) throw new CancellationException("fixture");
+            if (entered != null) entered.countDown();
+            if (exit != null) check(exit.await(exitTimeoutSeconds, TimeUnit.SECONDS), "latch timeout");
+            if (interruptAfterWait) throw new InterruptedException("provider");
+            if (interruptBeforeReturn) Thread.currentThread().interrupt();
+            return new CandidateBatch(candidates, fingerprint, "finite-handwritten-fixture", complete);
+        }
         Runnable onClose;
         public void close() { closes.incrementAndGet(); if (onClose != null) onClose.run(); if (closeOrder != null) closeOrder.add(id); if (clearInterruptOnClose) closeSawInterrupt.set(Thread.interrupted()); if (closeFailure != null) CoreContractTest.<RuntimeException>sneakyThrow(closeFailure); if (failClose) throw new IllegalStateException("provider close"); }
     }

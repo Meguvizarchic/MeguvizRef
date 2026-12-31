@@ -252,7 +252,41 @@ Linux 和 Windows 主机分别通过 272 项，旧 ABI 客户端另计 15 项。
 
 只有满足全部条件才保留本轮生产改动。分配下降单独报告，不据此推算耗时、Android ART、BIL 端到端或三库整体倍率。
 
-实验状态：待测。
+#### 实测结果：拒绝，撤回生产改动
+
+[CI #52944617689](https://github.com/Meguvizarchic/MeguvizRef/actions/runs/52944617689)，实验提交 `eef88cf6d704e798834c3d75d4deac4d7791821b`。Linux x86-64、AMD EPYC 7763、Temurin 17.0.21.1+2。六个功能任务成功，性能任务完成全部测量后按预设判据拒绝候选。独立复算核对了七份基准及构建输入摘要、四份原始 JSON、76 个结果格、228 个独立 JVM fork、1140 次耗时与 1140 次分配测量，以及远端两张各 38 行的结果表。
+
+下表按 A1/B1、A2/B2 分别列出，耗时变化为候选相对基线的百分比，分配变化为候选减基线的 B/op。判定使用未舍入的十进制数。
+
+| 负载 | 耗时均值变化 % | 分配均值变化 B/op |
+|---|---:|---:|
+| `descriptorFromZero` | -0.916 / +0.509 | 约 0 / 约 0 |
+| `descriptorFromZeroConstructor` | -3.128 / -8.833 | 约 0 / 约 0 |
+| `methodSchemaZero` | +2.298 / +2.546 | 约 0 / 约 0 |
+| `descriptorFromOneString` | +4.870 / -6.829 | 约 0 / 约 0 |
+| `descriptorFromMixedFour` | +1.460 / +0.228 | 约 0 / 约 0 |
+| `descriptorFromMixedPair` | -1.159 / -5.248 | -24.000 / -24.000 |
+| `descriptorFromMixedTriple` | -7.146 / -4.049 | -24.000 / -24.000 |
+| `descriptorCreateMixedTriple` | -2.222 / -13.755 | -24.000 / -24.000 |
+| `methodSchemaThreeInts` | -3.588 / +0.128 | -24.000 / -24.000 |
+| `methodSchemaMixedTriple` | -13.649 / -8.775 | -24.000 / -24.000 |
+| `descriptorMixedEquals` | -49.603 / -49.611 | -32.000 / -32.000 |
+| `descriptorMixedLastMismatch` | -45.161 / -43.789 | -32.000 / -32.000 |
+| `descriptorMixedMapHit` | -36.450 / -36.008 | -32.000 / -32.000 |
+| `descriptorMixedSignature` | -11.502 / -11.983 | 约 0 / 约 0 |
+| `descriptorMixedFirstHash` | -4.569 / +0.413 | -24.000 / -24.000 |
+| `wholeTableRawFreshScope` | +5.959 / +2.906 | -6151.989 / -6151.995 |
+| `wholeTableRawFirstTwoReads` | +6.031 / +3.115 | -12303.977 / -12303.988 |
+| `wholeTableRawSharedScope` | -0.276 / +1.750 | -8.000 / +0.001 |
+| `wholeTableMixedFreshScope` | +18.587 / +16.502 | -71.999 / -71.999 |
+
+八项指定分配下限在两个顺序的均值与 fork 中位数上均满足。首次整表和连续两次整表的第一序耗时均值超过 5% 上限，对应 fork 中位数分别增加 3.598% 和 3.173%。混合整表两个顺序的耗时均值均超过上限，fork 中位数分别增加 17.287% 和 21.069%，且每序候选最快的 fork 均慢于同序基线最慢的 fork。四项均按取数前固定的均值门槛拒绝，未改变统计口径。
+
+双参与三参描述符的单次分配下降约 24 B。首次整表实际减少约 6152 B，超过 76 个双三参方法按固定字段模型估算的 1824 B。连续两次的节省接近首次的两倍。测量没有分别隔离列表表示、校验遍历、迭代器及编译优化的贡献，额外分配下降的原因未确定。共享作用域第一序的约 8 B 降幅来自一个 fork，第二序没有复现。
+
+实验提交在 Linux 和 Windows 各通过 282 项主机合同及消费者检查，冻结 ABI 另计 15 项；变异检查 37/37、jcstress 48/48、API 27 和 37.2 模拟器各 15/15。两平台 JVM 制品摘要 8/8 一致。以上功能结果属于实验提交，回退后及后续新增并发合同需另行验收。
+
+撤回本轮 `MemberDescriptor` 生产改动，保留原有零参数优化、混合夹具、不可修改视图回归测试和失败记录。本轮局部收益不计入保留方案；未测量 Android ART 或真实消费端的端到端收益。
 
 ### jcstress
 

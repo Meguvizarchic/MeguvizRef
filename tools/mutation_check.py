@@ -132,6 +132,12 @@ MUTATIONS = [
     ("flight-unmapped-before-completion", "a flight is unmapped before its waiters are completed",
      "            flight.done = true;\n            if (flight.future != null) {",
      "            flight.done = true;\n            if (flights.get(key) == flight) flights.remove(key);\n            if (flight.future != null) {", COORDINATOR, None),
+    ("raw-token-shared-flight", "raw and token misses incorrectly share a coordination key",
+     "coordinate(miss, new RawKey(query), query, singleFlightTimeoutMillis,",
+     "coordinate(miss, query, query, singleFlightTimeoutMillis,", SCOPE, None),
+    ("raw-waiter-origin-lost", "raw waiter cancellation loses its interruption origin",
+     "RawResolution.failed((ResolutionResult) value);",
+     "RawResolution.failed(failure(query, ((ResolutionResult) value).status(), ((ResolutionResult) value).receipt().reason()));", SCOPE, None),
     ("receipt-wraps-caller-list", "a receipt keeps the caller's mutable descriptor list",
      "this.descriptors = Collections.unmodifiableList(copy);", "this.descriptors = Collections.unmodifiableList(descriptors);", RECEIPT, None),
     ("result-wraps-caller-list", "a result keeps the caller's mutable member list",
@@ -143,6 +149,25 @@ GROUPS = {"pending-after-closing": ["pending-after-closing", "pending-after-clos
           "type-cache-ignores-loader": ["type-cache-ignores-loader", "type-cache-ignores-loader-put"],
           "inflate-without-lock": ["inflate-without-lock", "inflate-without-lock-unlocked"]}
 HIDDEN = {"pending-after-closing-placed", "type-cache-ignores-loader-put", "inflate-without-lock-unlocked"}
+
+# An unrelated failing contract must not count as evidence for these regressions.
+REQUIRED_FAILURES = {
+    "skip-final-resolver-clear": ("final-drain-clears-late-provider-caches", None),
+    "raw-token-shared-flight": ("raw-and-token-misses-use-independent-flights", "raw-token shared flight observed"),
+    "raw-waiter-origin-lost": ("raw-waiter-interrupt-preserves-owner-and-origin", "raw waiter interruption origin lost"),
+}
+
+
+def required_failure_confirmed(name, log):
+    contract, reason = REQUIRED_FAILURES[name]
+    lines = log.splitlines()
+    matches = [i for i, line in enumerate(lines) if line == 'FAIL ' + contract]
+    if len(matches) != 1:
+        return False
+    if reason is None:
+        return True
+    index = matches[0] + 1
+    return index < len(lines) and lines[index] == 'java.lang.AssertionError: ' + reason
 
 
 def _decode(value):
@@ -304,8 +329,12 @@ def main():
             if reported != control_tests:
                 print(f"    Contract count differs from control: {reported} != {control_tests}")
                 detected = False
-        if name == "skip-final-resolver-clear" and not args.jcstress:
-            detected &= "final-drain-clears-late-provider-caches" in failed
+        if not args.jcstress and name in REQUIRED_FAILURES:
+            if not required_failure_confirmed(name, log):
+                print(f"    Missing expected contract failure evidence: {REQUIRED_FAILURES[name]}")
+                detected = False
+            elif detected:
+                print(f"    Confirmed failure evidence: {REQUIRED_FAILURES[name]}")
         if not detected:
             print(f"    NOT CONFIRMED: {name} ({status})")
         caught &= detected
