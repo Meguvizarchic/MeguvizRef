@@ -12,6 +12,11 @@ on:
         type: boolean
         required: false
         default: false
+      ref_receipt_ab:
+        description: Compare the same lookup workloads against the pre-receipt snapshot revision
+        type: boolean
+        required: false
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -20,12 +25,15 @@ concurrency:
 jobs:
   ref-lookup-ab:
     name: JVM reflection lookup A/B (fixed baseline)
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.ref_lookup_ab }}
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.ref_lookup_ab || inputs.ref_receipt_ab) }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      BASE_SHA: 00d4f2bf15179d9cbce1a6e4b46b61aabbd0bdfc
+      BASE_SHA: ${{ inputs.ref_receipt_ab && '610c731334b8b4b8d50a7d3bf1da490e8bab2c3c' || '00d4f2bf15179d9cbce1a6e4b46b61aabbd0bdfc' }}
     steps:
+      - name: Require a single comparison baseline
+        if: ${{ inputs.ref_lookup_ab && inputs.ref_receipt_ab }}
+        run: exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: candidate

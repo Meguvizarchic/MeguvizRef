@@ -1466,6 +1466,76 @@ public final class CoreContractTest {
                 .hierarchy(Hierarchy.JAVA_PUBLIC).selection(selection);
     }
     private static void memberTableContracts() {
+        test("receipt-snapshot-distinct-ordered-descriptors", () -> {
+            List<MemberDescriptor> expected = Arrays.asList(descriptor("zero", "I"), descriptor("one", "I", "I"),
+                    descriptor("four", "I", "I", "I", "I", "I"));
+            List<MemberDescriptor> source = new LinkedList<>(expected);
+            Coverage coverage = new Coverage("fixture", true, 3, "ok");
+            ResolutionReceipt receipt = new ResolutionReceipt("q", Selection.ALL, ResolutionStatus.ALL_MATCHES,
+                    coverage, source, "ok", null);
+            Collections.reverse(source);
+            source.set(1, null);
+            source.clear();
+            List<MemberDescriptor> snapshot = receipt.descriptors();
+            eq(expected, snapshot);
+            expect(UnsupportedOperationException.class, () -> snapshot.set(0, expected.get(2)));
+            Iterator<MemberDescriptor> cursor = snapshot.iterator();
+            eq(expected.get(0), cursor.next());
+            expect(UnsupportedOperationException.class, cursor::remove);
+            expect(UnsupportedOperationException.class, () -> snapshot.subList(1, 3).clear());
+            eq(expected, snapshot);
+        });
+        test("partial-receipts-retain-ordered-prefix-after-close", () -> {
+            QuerySpec limited = QuerySpec.builder(Target.class, MemberKind.METHOD).selection(Selection.ALL).resultLimit(3).build();
+            RawResolution raw;
+            ResolutionResult bound;
+            List<MemberDescriptor> expected = new ArrayList<>();
+            try (CodeScope scope = CodeScope.open(LOADER)) {
+                RawResolution full = scope.resolveRaw(QuerySpec.builder(Target.class, MemberKind.METHOD).selection(Selection.ALL).build());
+                eq(ResolutionStatus.ALL_MATCHES, full.status());
+                check(full.members().size() > 3, "fixture must exceed the limit");
+                for (Member member : full.members().subList(0, 3)) expected.add(MemberDescriptor.from(member));
+                raw = scope.resolveRaw(limited);
+                eq(0L, scope.diagnostics().get("bindings"));
+                bound = scope.resolve(limited);
+                eq(ResolutionStatus.PARTIAL, raw.status());
+                eq(ResolutionStatus.PARTIAL, bound.status());
+                eq(3, raw.members().size());
+                eq(3, bound.members().size());
+                for (int i = 0; i < 3; i++) {
+                    eq(full.members().get(i), raw.members().get(i));
+                    eq(raw.members().get(i), scope.exportRaw(bound.members().get(i)));
+                }
+                scope.advanceCodeEpoch("receipt snapshot");
+            }
+            for (ResolutionReceipt receipt : Arrays.asList(raw.receipt(), bound.receipt())) {
+                eq(ResolutionStatus.PARTIAL, receipt.status());
+                eq("result_limit", receipt.reason());
+                eq(3, receipt.coverage().inspected());
+                check(!receipt.coverage().complete(), "truncated coverage");
+                eq(expected, receipt.descriptors());
+                expect(UnsupportedOperationException.class, () -> receipt.descriptors().set(0, expected.get(2)));
+            }
+            eq(expected.get(2), MemberDescriptor.from(raw.members().get(2)));
+        });
+        test("empty-partial-receipt-does-not-invent-descriptors", () -> {
+            QuerySpec query = QuerySpec.builder(Target.class, MemberKind.METHOD).name("noSuchMethod")
+                    .selection(Selection.ALL).candidateBudget(1).build();
+            try (CodeScope scope = CodeScope.open(LOADER)) {
+                RawResolution raw = scope.resolveRaw(query);
+                ResolutionResult bound = scope.resolve(query);
+                eq(0, raw.members().size());
+                eq(0, bound.members().size());
+                for (ResolutionReceipt receipt : Arrays.asList(raw.receipt(), bound.receipt())) {
+                    eq(ResolutionStatus.PARTIAL, receipt.status());
+                    eq("candidate_budget", receipt.reason());
+                    eq(1, receipt.coverage().inspected());
+                    check(!receipt.coverage().complete(), "candidate budget");
+                    eq(Collections.emptyList(), receipt.descriptors());
+                    expect(UnsupportedOperationException.class, () -> receipt.descriptors().clear());
+                }
+            }
+        });
         test("declared-and-inherited-tables-match-reflection-order", () -> {
             List<Member> inherited = inheritedMethods(Child.class);
             checkRawTable(Child.class, MemberKind.METHOD, Hierarchy.SUPERCLASSES, inherited, inherited.size());

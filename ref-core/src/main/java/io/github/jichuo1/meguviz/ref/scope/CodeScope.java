@@ -324,6 +324,21 @@ public final class CodeScope implements AutoCloseable {
             throw e;
         }
     }
+    /** Temporary projection for the receipt constructor. Only its descriptor snapshot may escape. */
+    private static final class EntryDescriptors extends AbstractList<MemberDescriptor> implements RandomAccess {
+        private final List<ReflectionResolver.Entry> entries;
+        EntryDescriptors(List<ReflectionResolver.Entry> entries) { this.entries = entries; }
+        @Override public int size() { return entries.size(); }
+        @Override public MemberDescriptor get(int index) { return entries.get(index).descriptor; }
+    }
+    private static ResolutionReceipt receipt(QuerySpec query, ReflectionResolver.Outcome outcome) {
+        List<ReflectionResolver.Entry> entries = outcome.entries;
+        List<MemberDescriptor> descriptors = entries.isEmpty() ? Collections.emptyList()
+                : entries.size() == 1 ? Collections.singletonList(entries.get(0).descriptor)
+                : new EntryDescriptors(entries);
+        return new ResolutionReceipt(query.summary(), query.selection(), outcome.status, outcome.coverage,
+                descriptors, outcome.reason, outcome.cause);
+    }
     private RawResolution resolveUncachedRaw(QuerySpec query, Context context) {
         synchronized (lock) {
             if (!current(context)) return RawResolution.failed(failure(query, ResolutionStatus.STALE, "scope_invalidated"));
@@ -340,20 +355,13 @@ public final class CodeScope implements AutoCloseable {
             if (!current(context)) return RawResolution.failed(failure(query, ResolutionStatus.STALE, "scope_invalidated"));
             int entryCount = outcome.entries.size();
             List<Member> members;
-            List<MemberDescriptor> descriptors;
-            if (entryCount == 0) {
-                members = Collections.emptyList();
-                descriptors = Collections.emptyList();
-            } else if (entryCount == 1) {
-                ReflectionResolver.Entry entry = outcome.entries.get(0);
-                members = Collections.singletonList(entry.member);
-                descriptors = Collections.singletonList(entry.descriptor);
-            } else {
+            if (entryCount == 0) members = Collections.emptyList();
+            else if (entryCount == 1) members = Collections.singletonList(outcome.entries.get(0).member);
+            else {
                 members = new ArrayList<>(entryCount);
-                descriptors = new ArrayList<>(entryCount);
-                for (ReflectionResolver.Entry entry : outcome.entries) { members.add(entry.member); descriptors.add(entry.descriptor); }
+                for (ReflectionResolver.Entry entry : outcome.entries) members.add(entry.member);
             }
-            return new RawResolution(outcome.status, members, new ResolutionReceipt(query.summary(), query.selection(), outcome.status, outcome.coverage, descriptors, outcome.reason, outcome.cause));
+            return new RawResolution(outcome.status, members, receipt(query, outcome));
         }
     }
     private ResolutionResult resolveUncached(QuerySpec query, Context context) {
@@ -384,24 +392,16 @@ public final class CodeScope implements AutoCloseable {
                 }
             }
             List<ResolvedMember> members;
-            List<MemberDescriptor> descriptors;
-            if (entryCount == 0) {
-                members = Collections.emptyList();
-                descriptors = Collections.emptyList();
-            } else {
+            if (entryCount == 0) members = Collections.emptyList();
+            else {
                 if (memberSlots == null) memberSlots = new HashMap<>();
-                if (entryCount == 1) {
-                    ReflectionResolver.Entry entry = outcome.entries.get(0);
-                    members = Collections.singletonList(token(entry));
-                    descriptors = Collections.singletonList(entry.descriptor);
-                } else {
+                if (entryCount == 1) members = Collections.singletonList(token(outcome.entries.get(0)));
+                else {
                     members = new ArrayList<>(entryCount);
-                    descriptors = new ArrayList<>(entryCount);
-                    for (ReflectionResolver.Entry entry : outcome.entries) { members.add(token(entry)); descriptors.add(entry.descriptor); }
+                    for (ReflectionResolver.Entry entry : outcome.entries) members.add(token(entry));
                 }
             }
-            ResolutionReceipt receipt = new ResolutionReceipt(query.summary(), query.selection(), outcome.status, outcome.coverage, descriptors, outcome.reason, outcome.cause);
-            ResolutionResult result = new ResolutionResult(outcome.status, members, receipt);
+            ResolutionResult result = new ResolutionResult(outcome.status, members, receipt(query, outcome));
             if (isCacheable(outcome.status, outcome.coverage, outcome.reason)) {
                 if (cache == null) cache = new LinkedHashMap<>(16, .75f, true);
                 if (recentTable != null && cache.size() + 1 >= capacity) flushAndClearRecentTable();

@@ -93,6 +93,14 @@ bash gradlew -Pmeguviz.benchmarks=true :benchmark-jvm:jmh \
 
 同一次 CI 的主机合同及消费者检查汇总为 268 项通过，核心合同输出 `TESTS=233 FAILURES=0`。36 组变异全部由合同失败捕获，无超时；其中跳过全局 LRU 命中刷新及取消公共成员表去重的变异均被对应新增用例捕获。jcstress 快速模式 48 项全部通过。Android API 27 与 37.2 模拟器分别通过 14 个测试组，Windows 主机验证通过。上述设备合同只验证行为，未测量本次优化的 ART 性能。
 
+### 描述符回执快照：增量对照判据
+
+手动 CI 单独开启 `ref_receipt_ab`，以 `610c731334b8b4b8d50a7d3bf1da490e8bab2c3c` 为基线。与 `ref_lookup_ab` 互斥，沿用上面的七个负载、同机 A1/B1/B2/A2 顺序和采样参数。两轮类型缓存、成员表去重已包含在此基线内，不重复计入。
+
+主要判据在取数前确定：首次与重复整表枚举两个负载，在两个顺序中均须每次至少少分配 512 B，且每序耗时增加均不超过 5%。其余五项作为对照，任一项两序均变慢超过 5% 或两序均增加超过 16 B/op 的分配时须调查，未查明前不接受改动。功能合同、ABI、变异检查和 Android 合同须通过。保留所有顺序与未达标项。
+
+此次对照测量完整 `resolveRaw` 路径，不把结果解释为单独复制耗时、令牌路径收益、ART 或消费方端到端收益。
+
 ### jcstress
 
 `stress-jvm/` 是可选的 [jcstress](https://github.com/openjdk/jcstress) 0.16 模块（Maven Central 上的最新版本），同样只在显式开启时纳入构建，不参与 `verifyHost`；CI 以独立任务运行下面的快速模式：

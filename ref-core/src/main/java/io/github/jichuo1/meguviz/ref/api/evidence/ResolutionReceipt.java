@@ -27,8 +27,9 @@ public final class ResolutionReceipt {
         if (count == 0) this.descriptors = EMPTY_DESCRIPTORS;
         else if (count == 1) this.descriptors = Collections.singletonList(Objects.requireNonNull(descriptors.get(0)));
         else {
-            ArrayList<MemberDescriptor> copy = new ArrayList<>(descriptors);
-            for (MemberDescriptor descriptor : copy) Objects.requireNonNull(descriptor);
+            // Snapshot and validate in one pass. A projected source need not materialize a temporary array.
+            ArrayList<MemberDescriptor> copy = new ArrayList<>(count);
+            for (MemberDescriptor descriptor : descriptors) copy.add(Objects.requireNonNull(descriptor));
             this.descriptors = Collections.unmodifiableList(copy);
         }
         this.reason = Objects.requireNonNull(reason); this.causeType = causeType;
