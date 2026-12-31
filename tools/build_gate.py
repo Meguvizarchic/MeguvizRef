@@ -206,7 +206,7 @@ def host(version):
         raise ValueError("Independent Java17 consumer did not pass")
     kotlin_path = ROOT / "samples/kotlin-consumer/build/kotlin-consumer.json"
     kotlin = json.loads(kotlin_path.read_text(encoding="utf-8"))
-    if kotlin.get("tests") != 2 or kotlin.get("java") != 17 or kotlin.get("status") != "passed":
+    if kotlin.get("tests") != 10 or kotlin.get("java") != 17 or kotlin.get("status") != "passed":
         raise ValueError("Independent Kotlin consumer did not pass on Java17")
     expected_sha = sha(published_artifact("core", version))
     check_origin("Java", consumer["origin"], expected_sha)

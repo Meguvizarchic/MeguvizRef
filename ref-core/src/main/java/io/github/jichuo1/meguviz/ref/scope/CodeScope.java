@@ -23,9 +23,14 @@ import java.util.concurrent.atomic.*;
 /** Synchronous code lifetime. close rejects new work without waiting for in-flight target methods. */
 public final class CodeScope implements AutoCloseable {
     public enum State { OPEN, RETIRING, CLOSED }
+    private static final int DEFAULT_CAPACITY = 4096;
+    private static final int DEFAULT_SINGLE_FLIGHT_TIMEOUT_MILLIS = 2000;
+    private static final boolean DEFAULT_NEGATIVE_CACHE = false;
+    private static final boolean DEFAULT_RAW_CACHE = false;
     /** Immutable configuration for {@link #openWithOptions(ClassLoader, Options)}. */
     public static final class Options {
-        private static final Options DEFAULTS = new Options(AccessPolicy.PRESERVE_JAVA_ACCESS, 4096, 2000, false, false);
+        private static final Options DEFAULTS = new Options(AccessPolicy.PRESERVE_JAVA_ACCESS, DEFAULT_CAPACITY,
+                DEFAULT_SINGLE_FLIGHT_TIMEOUT_MILLIS, DEFAULT_NEGATIVE_CACHE, DEFAULT_RAW_CACHE);
         private final AccessPolicy accessPolicy;
         private final int capacity;
         private final long singleFlightTimeoutMillis;
@@ -167,10 +172,19 @@ public final class CodeScope implements AutoCloseable {
         }
         return new String(text);
     }
-    public static CodeScope open(ClassLoader loader) { return new CodeScope(loader, AccessPolicy.PRESERVE_JAVA_ACCESS, 4096, 2000, false, false); }
-    /** Default capacity 4096 with an explicit access policy. */
-    public static CodeScope open(ClassLoader loader, AccessPolicy accessPolicy) { return new CodeScope(loader, accessPolicy, 4096, 2000, false, false); }
-    public static CodeScope open(ClassLoader loader, AccessPolicy accessPolicy, int capacity) { return new CodeScope(loader, accessPolicy, capacity, 2000, false, false); }
+    public static CodeScope open(ClassLoader loader) {
+        return new CodeScope(loader, AccessPolicy.PRESERVE_JAVA_ACCESS, DEFAULT_CAPACITY,
+                DEFAULT_SINGLE_FLIGHT_TIMEOUT_MILLIS, DEFAULT_NEGATIVE_CACHE, DEFAULT_RAW_CACHE);
+    }
+    /** Default capacity {@value #DEFAULT_CAPACITY} with an explicit access policy. */
+    public static CodeScope open(ClassLoader loader, AccessPolicy accessPolicy) {
+        return new CodeScope(loader, accessPolicy, DEFAULT_CAPACITY,
+                DEFAULT_SINGLE_FLIGHT_TIMEOUT_MILLIS, DEFAULT_NEGATIVE_CACHE, DEFAULT_RAW_CACHE);
+    }
+    public static CodeScope open(ClassLoader loader, AccessPolicy accessPolicy, int capacity) {
+        return new CodeScope(loader, accessPolicy, capacity,
+                DEFAULT_SINGLE_FLIGHT_TIMEOUT_MILLIS, DEFAULT_NEGATIVE_CACHE, DEFAULT_RAW_CACHE);
+    }
     public static CodeScope openWithOptions(ClassLoader loader, Options options) {
         Objects.requireNonNull(options, "options");
         return new CodeScope(loader, options.accessPolicy(), options.capacity(), (int) options.singleFlightTimeoutMillis(), options.negativeCache(), options.rawCache());

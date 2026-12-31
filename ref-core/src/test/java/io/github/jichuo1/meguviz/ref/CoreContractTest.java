@@ -2659,10 +2659,31 @@ public final class CoreContractTest {
             eq(AccessPolicy.PRESERVE_JAVA_ACCESS, defaults.accessPolicy());
             eq(4096, defaults.capacity()); eq(2000L, defaults.singleFlightTimeoutMillis());
             check(!defaults.negativeCache() && !defaults.rawCache(), "defaults false");
-            expect(IllegalArgumentException.class, () -> defaults.withCapacity(0));
-            expect(IllegalArgumentException.class, () -> defaults.withSingleFlightTimeoutMillis(0));
-            expect(IllegalArgumentException.class, () -> defaults.withSingleFlightTimeoutMillis(600001));
+            for (int capacity : new int[]{1, 1_000_000}) {
+                eq(capacity, defaults.withCapacity(capacity).capacity());
+                try (CodeScope scope = CodeScope.open(LOADER, AccessPolicy.PRESERVE_JAVA_ACCESS, capacity)) {
+                    eq(CodeScope.State.OPEN, scope.state());
+                }
+            }
+            for (int capacity : new int[]{Integer.MIN_VALUE, -1, 0, 1_000_001, Integer.MAX_VALUE}) {
+                expect(IllegalArgumentException.class, () -> defaults.withCapacity(capacity));
+                expect(IllegalArgumentException.class, () -> CodeScope.open(LOADER, AccessPolicy.PRESERVE_JAVA_ACCESS, capacity));
+            }
+            for (long millis : new long[]{1L, 600_000L}) {
+                CodeScope.Options boundary = defaults.withSingleFlightTimeoutMillis(millis);
+                eq(millis, boundary.singleFlightTimeoutMillis());
+                try (CodeScope scope = CodeScope.openWithOptions(LOADER, boundary)) {
+                    eq(CodeScope.State.OPEN, scope.state());
+                }
+            }
+            for (long millis : new long[]{Long.MIN_VALUE, -1L, 0L, 600_001L, 4_294_967_297L, Long.MAX_VALUE}) {
+                expect(IllegalArgumentException.class, () -> defaults.withSingleFlightTimeoutMillis(millis));
+            }
+            expect(NullPointerException.class, () -> defaults.withAccessPolicy(null));
+            expect(NullPointerException.class, () -> CodeScope.open(LOADER, null, 1));
+            expect(IllegalArgumentException.class, () -> CodeScope.open(LOADER, null, 0));
             expect(NullPointerException.class, () -> CodeScope.openWithOptions(LOADER, null));
+            eq(4096, defaults.capacity()); eq(2000L, defaults.singleFlightTimeoutMillis());
 
             CodeScope.Options opts = defaults.withNegativeCache(true).withRawCache(true).withSingleFlightTimeoutMillis(150);
             try (CodeScope scope = CodeScope.openWithOptions(LOADER, opts)) {
@@ -2854,12 +2875,26 @@ public final class CoreContractTest {
             }
             try (CodeScope wrongKindScope = CodeScope.open(LOADER)) {
                 ResolvedMember methodToken = wrongKindScope.resolve(QuerySpec.exactMethod(Target.class, "zero", int.class)).requireSingle();
-                expect(IllegalArgumentException.class, () -> wrongKindScope.getBooleanField(methodToken, new Target()));
-                expect(IllegalArgumentException.class, () -> wrongKindScope.setBooleanField(methodToken, new Target(), true));
-                expect(IllegalArgumentException.class, () -> wrongKindScope.getIntField(methodToken, new Target()));
-                expect(IllegalArgumentException.class, () -> wrongKindScope.setIntField(methodToken, new Target(), 1));
-                expect(IllegalArgumentException.class, () -> wrongKindScope.getDoubleField(methodToken, new Target()));
-                expect(IllegalArgumentException.class, () -> wrongKindScope.setDoubleField(methodToken, new Target(), 1.0));
+                ResolvedMember constructorToken = wrongKindScope.resolve(QuerySpec.constructor(Target.class, int.class)).requireSingle();
+                Target receiver = new Target();
+                for (ResolvedMember token : new ResolvedMember[]{methodToken, constructorToken}) {
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.getBooleanField(token, receiver));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.setBooleanField(token, receiver, true));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.getByteField(token, receiver));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.setByteField(token, receiver, (byte) 1));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.getCharField(token, receiver));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.setCharField(token, receiver, 'A'));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.getShortField(token, receiver));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.setShortField(token, receiver, (short) 1));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.getIntField(token, receiver));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.setIntField(token, receiver, 1));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.getLongField(token, receiver));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.setLongField(token, receiver, 1L));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.getFloatField(token, receiver));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.setFloatField(token, receiver, 1.0f));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.getDoubleField(token, receiver));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.setDoubleField(token, receiver, 1.0));
+                }
             }
         });
         test("v123-review-hardening-contracts", () -> {
