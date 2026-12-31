@@ -4,7 +4,6 @@
 
 | 文档 | 内容 |
 | --- | --- |
-| [AI 接入与迁移 Skill](../.agents/skills/meguviz-ref/SKILL.md) | 工程盘点、模块选型、迁移范式与验证清单 |
 | [安装](installation.md) | 模块选择、Gradle、Maven XML 与 JitPack 坐标，以及各来源的可用版本 |
 | [核心 API](api/core-contracts.md) | 描述符、查询、缓存、访问策略与作用域生命周期 |
 | [解析证据与代码身份](api/evidence-schema.md) | 诊断收据、代码摘要和独立复验 |
