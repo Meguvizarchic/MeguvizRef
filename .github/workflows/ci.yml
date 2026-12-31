@@ -62,6 +62,11 @@ jobs:
             cp "candidate/$bench/$file" "base/$bench/$file"
           done
           diff -qr base/benchmark-jvm candidate/benchmark-jvm
+          # Both historical revisions predate the Central opt-in and task-order fix.
+          # Pin both scripts before sharing the reviewed build logic across the two checkouts.
+          echo '9c30f15b8266c98d7def0513c62d7c35db142700301649c922b23fee18fc78ef  base/build.gradle.kts' | sha256sum -c -
+          echo '86a7179fc3c496aed2d44acb3ed4de6935a262e6565929dbd787127e7f72b23d  candidate/build.gradle.kts' | sha256sum -c -
+          cp candidate/build.gradle.kts base/build.gradle.kts
           for file in build.gradle.kts settings.gradle.kts gradle.properties ref-core/build.gradle.kts gradle/wrapper/gradle-wrapper.properties gradle/wrapper/gradle-wrapper.jar; do
             cmp "base/$file" "candidate/$file"
           done
@@ -76,6 +81,7 @@ jobs:
             lscpu | grep -E '^(Architecture|CPU\(s\)|Model name):'
             sha256sum candidate/"$bench"/{RawResolveBenchmark,ResolveBenchmark,WideTarget}.java
             sha256sum candidate/benchmark-jvm/{build.gradle.kts,gradle.lockfile}
+            sha256sum candidate/build.gradle.kts
           } | tee results/revisions.txt
       - name: Measure identical fixtures in A-B-B-A order
         shell: bash
@@ -173,6 +179,48 @@ jobs:
           cmdline-tools-version: '16111833'
           packages: 'platforms;android-37.2 build-tools;37.0.0'
           log-accepted-android-sdk-licenses: false
+      - name: Check Central opt-in and preview staging order without signing or publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(-Pmeguviz.profile=android --no-configuration-cache --console=plain)
+          for flag in default false; do
+            opts=()
+            if [[ "$flag" == false ]]; then opts+=(-Pmeguviz.central=false); fi
+            bash gradlew "${args[@]}" "${opts[@]}" tasks --all > "$RUNNER_TEMP/ref-tasks-$flag.txt"
+            for module in core diagnostics android; do
+              publication=Library
+              if [[ "$module" == android ]]; then publication=Release; fi
+              grep -Eq "^:?ref-$module:publish${publication}PublicationToLocalRepository([[:space:]]|$)" "$RUNNER_TEMP/ref-tasks-$flag.txt"
+            done
+            if grep -Eq '^:?ref-(core|diagnostics|android):(sign(Library|Release)Publication|publish[^ ]*ToCentralRepository)([[:space:]]|$)' "$RUNNER_TEMP/ref-tasks-$flag.txt"; then
+              echo "Unexpected Central tasks for $flag" >&2
+              exit 1
+            fi
+          done
+          for value in '' invalid; do
+            if bash gradlew "${args[@]}" "-Pmeguviz.central=$value" help > "$RUNNER_TEMP/ref-invalid.txt" 2>&1; then
+              echo 'Invalid Central property accepted' >&2
+              exit 1
+            fi
+            grep -F 'meguviz.central must be true or false' "$RUNNER_TEMP/ref-invalid.txt"
+          done
+          bash gradlew "${args[@]}" -Pmeguviz.central=true --dry-run centralBundle | tee "$RUNNER_TEMP/ref-central-graph.txt"
+          python3 - "$RUNNER_TEMP/ref-central-graph.txt" <<'PY'
+          from pathlib import Path
+          import sys
+          tasks = [line.split()[0] for line in Path(sys.argv[1]).read_text().splitlines() if line.startswith(':') and line.endswith(' SKIPPED')]
+          if len(tasks) != len(set(tasks)):
+              raise ValueError('Duplicate task paths in Central dry-run plan')
+          clean = tasks.index(':centralClean')
+          bundle = tasks.index(':centralBundle')
+          for module, publication in [('core', 'Library'), ('diagnostics', 'Library'), ('android', 'Release')]:
+              write = tasks.index(f':ref-{module}:publish{publication}PublicationToCentralRepository')
+              sign = tasks.index(f':ref-{module}:sign{publication}Publication')
+              if not (clean < write < bundle and sign < write):
+                  raise ValueError(f'Unexpected Central task order for {module}')
+          print('Dry-run graph only: all three writes follow cleanup and signing, before bundling.')
+          PY
       - name: Contracts, consumers, ABI, Android lint/R8/test APK, and release package verification
         run: bash gradlew -Pmeguviz.profile=android -Pmeguviz.python=python3 packageRelease :samples:android-consumer:assembleReleaseAndroidTest --no-configuration-cache --build-cache --no-daemon --console=plain
       - name: Compile optional benchmark and jcstress modules
