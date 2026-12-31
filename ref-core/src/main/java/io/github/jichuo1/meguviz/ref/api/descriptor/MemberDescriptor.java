@@ -26,7 +26,9 @@ public final class MemberDescriptor {
      */
     private MemberDescriptor(MemberKind kind, String owner, String name, TypeDescriptor type, List<TypeDescriptor> parameters) {
         this.kind = Objects.requireNonNull(kind);
-        this.owner = TypeDescriptor.normalizeOwner(Objects.requireNonNull(owner));
+        TypeDescriptor.validateOwner(Objects.requireNonNull(owner)); // same checks as of("L" + owner.replace('.', '/') + ";")
+        // Equals the old substring/replace round trip: every '/' becomes '.', and '.' stays.
+        this.owner = owner.replace('/', '.');
         this.name = Objects.requireNonNull(name);
         if (name.isEmpty() || name.length() > 1024) throw new IllegalArgumentException("member name");
         if (!(kind == MemberKind.CONSTRUCTOR && name.equals("<init>"))) {
