@@ -85,6 +85,27 @@ public final class CoreContractTest {
         test("query-snapshot-arrays", () -> {
             Class<?>[] values = {int.class}; QuerySpec query = QuerySpec.builder(Target.class, MemberKind.METHOD).parameters(values).build();
             values[0] = String.class; Class<?>[] read = query.parameterClasses(); read[0] = long.class; eq(int.class, query.parameterClasses()[0]);
+            QuerySpec.Builder builder = QuerySpec.builder(Target.class, MemberKind.METHOD).name("pick");
+            QuerySpec unspecified = builder.build();
+            eq(null, unspecified.argumentClasses()); eq(null, unspecified.compatibility());
+            QuerySpec empty = builder.arguments(CompatibilityPolicy.JAVA_INVOCATION).build();
+            eq(0, empty.argumentClasses().length); eq(0, empty.parameterCount());
+            eq(CompatibilityPolicy.JAVA_INVOCATION, empty.compatibility());
+            Object[] arguments = {"text", null};
+            QuerySpec original = builder.arguments(CompatibilityPolicy.LEGACY_BIL, arguments).build();
+            String summary = original.summary(); int hash = original.hashCode();
+            arguments[0] = 123; arguments[1] = new Object();
+            Class<?>[] returned = original.argumentClasses();
+            returned[0] = Object.class; returned[1] = int.class;
+            QuerySpec reused = builder.arguments(CompatibilityPolicy.JAVA_INVOCATION, 123).build();
+            eq(2, original.parameterCount()); eq(String.class, original.argumentClasses()[0]);
+            eq(null, original.argumentClasses()[1]); eq(CompatibilityPolicy.LEGACY_BIL, original.compatibility());
+            eq(summary, original.summary()); eq(hash, original.hashCode());
+            eq(original, QuerySpec.builder(Target.class, MemberKind.METHOD).name("pick")
+                    .arguments(CompatibilityPolicy.LEGACY_BIL, "other", null).build());
+            eq(1, reused.parameterCount()); eq(Integer.class, reused.argumentClasses()[0]);
+            eq(CompatibilityPolicy.JAVA_INVOCATION, reused.compatibility());
+            eq(0, empty.argumentClasses().length); eq(null, unspecified.argumentClasses());
         });
         test("constructors-not-inherited", () -> expect(IllegalArgumentException.class, () -> QuerySpec.builder(Target.class, MemberKind.CONSTRUCTOR).hierarchy(Hierarchy.SUPERCLASSES).build()));
         test("incomplete-exact-rejected", () -> expect(IllegalArgumentException.class, () -> QuerySpec.builder(Target.class, MemberKind.METHOD).selection(Selection.EXACT).build()));
@@ -2146,6 +2167,8 @@ public final class CoreContractTest {
                     expect(NullPointerException.class, () -> scope.invokeMethod(null, target, new Object[0]));
                     expect(NullPointerException.class, () -> scope.getField(null, target));
                     expect(NullPointerException.class, () -> scope.setField(null, target, 1));
+                    expect(NullPointerException.class, () -> scope.getByteField(null, target));
+                    expect(NullPointerException.class, () -> scope.setFloatField(null, target, 1f));
                     expect(NullPointerException.class, () -> scope.construct(null, new Object[0]));
                     expect(NullPointerException.class, () -> scope.exportRaw(null));
                     expect(NullPointerException.class, () -> scope.bindMethod((ResolvedMember) null));
@@ -2861,6 +2884,50 @@ public final class CoreContractTest {
                 ff.setFloat(h0, 1.5f); eq(1.5f, ff.getFloat(h0));
                 fd.setDouble(h0, 2.25d); eq(2.25d, fd.getDouble(h0));
 
+                Object wrong = new Object();
+                expect(IllegalArgumentException.class, () -> fb.getByte(wrong));
+                expect(IllegalArgumentException.class, () -> fb.setByte(wrong, (byte) 1));
+                expect(IllegalArgumentException.class, () -> fc.getChar(wrong));
+                expect(IllegalArgumentException.class, () -> fc.setChar(wrong, 'x'));
+                expect(IllegalArgumentException.class, () -> fs.getShort(wrong));
+                expect(IllegalArgumentException.class, () -> fs.setShort(wrong, (short) 1));
+                expect(IllegalArgumentException.class, () -> fj.getLong(wrong));
+                expect(IllegalArgumentException.class, () -> fj.setLong(wrong, 1L));
+                expect(IllegalArgumentException.class, () -> ff.getFloat(wrong));
+                expect(IllegalArgumentException.class, () -> ff.setFloat(wrong, 1f));
+                expect(NullPointerException.class, () -> fb.getByte(null));
+                expect(NullPointerException.class, () -> ff.setFloat(null, 1f));
+                // Preserve reflection's widening conversions and reject narrowing without changing the field.
+                eq((short) 12, fb.getShort(h0));
+                eq(90L, fc.getLong(h0));
+                eq(321.0f, fs.getFloat(h0));
+                eq(123456L, fi.getLong(h0));
+                eq(1.5d, ff.getDouble(h0));
+                fs.setByte(h0, (byte) -7); eq((short) -7, fs.getShort(h0));
+                fj.setShort(h0, (short) 42); eq(42L, fj.getLong(h0));
+                ff.setInt(h0, 17); eq(17f, ff.getFloat(h0));
+                fd.setFloat(h0, 2.5f); eq(2.5d, fd.getDouble(h0));
+                expect(IllegalArgumentException.class, () -> fi.getByte(h0));
+                expect(IllegalArgumentException.class, () -> fc.getShort(h0));
+                expect(IllegalArgumentException.class, () -> ff.getLong(h0));
+                expect(IllegalArgumentException.class, () -> fz.getInt(h0));
+                expect(IllegalArgumentException.class, () -> fb.setInt(h0, 1));
+                expect(IllegalArgumentException.class, () -> fs.setChar(h0, 'A'));
+                expect(IllegalArgumentException.class, () -> fi.setLong(h0, 1L));
+                expect(IllegalArgumentException.class, () -> ff.setDouble(h0, 1d));
+                expect(IllegalArgumentException.class, () -> fz.setByte(h0, (byte) 1));
+                eq((byte) 12, fb.getByte(h0)); eq((short) -7, fs.getShort(h0));
+                eq(123456, fi.getInt(h0)); eq(17f, ff.getFloat(h0)); eq(true, fz.getBoolean(h0));
+                for (FieldPlan field : new FieldPlan[]{fz, fb, fc, fs, fi, fj, ff, fd}) {
+                    Object previous = field.get(h0);
+                    expect(IllegalArgumentException.class, () -> field.set(h0, "wrong"));
+                    expect(IllegalArgumentException.class, () -> field.set(h0, null));
+                    eq(previous, field.get(h0));
+                }
+                FieldPlan privateField = scope.bindField(QuerySpec.exactField(PrimitiveHolder.class, "secretFinal", String.class));
+                expect(IllegalAccessException.class, () -> privateField.get(h0));
+                eq(0L, scope.diagnostics().get("inFlight"));
+
                 scope.close();
                 expect(StalePlanException.class, () -> fz.getBoolean(h0)); expect(StalePlanException.class, () -> fz.setBoolean(h0, false));
                 expect(StalePlanException.class, () -> fb.getByte(h0)); expect(StalePlanException.class, () -> fb.setByte(h0, (byte) 0));
@@ -2872,6 +2939,21 @@ public final class CoreContractTest {
                 expect(StalePlanException.class, () -> fd.getDouble(h0)); expect(StalePlanException.class, () -> fd.setDouble(h0, 1d));
                 expect(StalePlanException.class, () -> m0.call0(new Target()));
                 expect(StalePlanException.class, () -> ctor0.create0());
+            }
+            try (CodeScope epochScope = CodeScope.open(LOADER)) {
+                PrimitiveHolder holder = new PrimitiveHolder();
+                QuerySpec byteField = QuerySpec.exactField(PrimitiveHolder.class, "b", byte.class);
+                FieldPlan previous = epochScope.bindField(byteField);
+                previous.setByte(holder, (byte) 7);
+                epochScope.advanceCodeEpoch("typed field invalidation");
+                expect(StalePlanException.class, () -> previous.getByte(holder));
+                expect(StalePlanException.class, () -> previous.setByte(holder, (byte) 9));
+                FieldPlan current = epochScope.bindField(byteField);
+                eq((byte) 7, current.getByte(holder));
+                current.setByte(holder, (byte) 11);
+                eq((byte) 11, current.getByte(holder));
+                expect(StalePlanException.class, () -> previous.getByte(holder));
+                eq(0L, epochScope.diagnostics().get("inFlight"));
             }
             try (CodeScope wrongKindScope = CodeScope.open(LOADER)) {
                 ResolvedMember methodToken = wrongKindScope.resolve(QuerySpec.exactMethod(Target.class, "zero", int.class)).requireSingle();

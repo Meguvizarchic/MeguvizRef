@@ -13,18 +13,22 @@ import io.github.jichuo1.meguviz.ref.scope.CodeScope;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.io.UncheckedIOException;
 import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.AbstractMap;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -714,6 +718,68 @@ public final class DiagnosticsContractTest {
                 check(Arrays.equals(new byte[]{7}, legacy.read("prefix").get()), "default writeAll retains written prefix");
                 check(!legacy.read("fail").isPresent() && !legacy.read("suffix").isPresent(), "default writeAll stops at failure");
                 check(legacy.read("a").isPresent() && legacy.read("b").isPresent(), "default writeAll preserves previous records");
+            });
+            run("file_store_batch_failure_keeps_prefix_and_recovers_capacity", () -> {
+                try (TempPath temp = tempDirectory(output, "file-batch-failure-")) {
+                    Path dir = temp.path;
+                    FileReceiptStore store = new FileReceiptStore(dir, 4);
+                    store.write("keep", new byte[]{9});
+                    Path blocked = dir.resolve(CodeIdentities.sha256("blocked".getBytes(StandardCharsets.UTF_8)) + ".json");
+                    // Change the second target after its validation, while the last value is copied.
+                    // This test-only fixture deliberately violates directory exclusivity without a timing race.
+                    Set<Map.Entry<String, byte[]>> ordered = new LinkedHashSet<>();
+                    ordered.add(new AbstractMap.SimpleImmutableEntry<>("prefix", new byte[]{1}));
+                    ordered.add(new AbstractMap.SimpleImmutableEntry<>("blocked", new byte[]{2}));
+                    ordered.add(new AbstractMap.SimpleImmutableEntry<String, byte[]>("suffix", new byte[]{3}) {
+                        @Override public byte[] getValue() {
+                            try { Files.createDirectory(blocked); }
+                            catch (IOException failure) { throw new UncheckedIOException(failure); }
+                            return super.getValue();
+                        }
+                    });
+                    Map<String, byte[]> batch = new AbstractMap<String, byte[]>() {
+                        @Override public Set<Map.Entry<String, byte[]>> entrySet() { return ordered; }
+                    };
+                    IOException failure = reject(IOException.class, () -> store.writeAll(batch));
+                    check("Non-regular record rejected".equals(failure.getMessage()), "second target rejected during write");
+                    check(Files.isDirectory(blocked, LinkOption.NOFOLLOW_LINKS), "fault target preserved");
+                    check(Arrays.equals(new byte[]{9}, store.read("keep").get()), "existing record preserved");
+                    check(Arrays.equals(new byte[]{1}, store.read("prefix").get()), "successful prefix persisted");
+                    check(!store.read("suffix").isPresent(), "later record not written");
+                    Files.delete(blocked);
+                    check(!store.read("blocked").isPresent(), "failed record absent");
+                    store.write("blocked", new byte[]{2});
+                    store.write("suffix", new byte[]{3});
+                    IOException full = reject(IOException.class, () -> store.write("overflow", new byte[]{4}));
+                    check("store capacity reached".equals(full.getMessage()), "capacity after partial batch and retry");
+                    FileReceiptStore reopened = new FileReceiptStore(dir, 4);
+                    check(Arrays.equals(new byte[]{9}, reopened.read("keep").get()), "existing record survives reopen");
+                    check(Arrays.equals(new byte[]{1}, reopened.read("prefix").get()), "prefix survives reopen");
+                    check(Arrays.equals(new byte[]{2}, reopened.read("blocked").get()), "retry survives reopen");
+                    check(Arrays.equals(new byte[]{3}, reopened.read("suffix").get()), "suffix survives reopen");
+                    check(!reopened.read("overflow").isPresent(), "overflow absent after reopen");
+                }
+            });
+            run("receipt_files_failed_atomic_move_cleans_temporary_file", () -> {
+                try (TempPath temp = tempDirectory(output, "receipt-move-failure-")) {
+                    Path dir = temp.path;
+                    Path target = Files.createDirectory(dir.resolve("occupied"));
+                    Path marker = Files.write(target.resolve("marker"), new byte[]{7, 8});
+                    // Use the shared replacement primitive directly so the store's preflight cannot reject first.
+                    reject(IOException.class, () -> ReceiptFiles.replace(dir, target, new byte[]{1, 2}, ".receipt-"));
+                    check(Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS), "occupied directory preserved");
+                    check(Arrays.equals(new byte[]{7, 8}, Files.readAllBytes(marker)), "marker preserved");
+                    try (Stream<Path> files = Files.list(dir)) {
+                        check(files.allMatch(target::equals), "temporary file removed after failed replacement");
+                    }
+                    Files.delete(marker);
+                    Files.delete(target);
+                    ReceiptFiles.replace(dir, target, new byte[]{3}, ".receipt-");
+                    check(Arrays.equals(new byte[]{3}, Files.readAllBytes(target)), "replacement succeeds after recovery");
+                    try (Stream<Path> files = Files.list(dir)) {
+                        check(files.allMatch(target::equals), "no temporary file after successful retry");
+                    }
+                }
             });
             run("compact_file_receipt_store_batch_lru_reopen_and_corruption", () -> {
                 try (TempPath temp = tempDirectory(output, "compact-store-")) {
