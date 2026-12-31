@@ -1794,6 +1794,39 @@ public final class CoreContractTest {
             }
             eq(outcome(() -> previousOwner(null)), outcome(() -> MemberDescriptor.field(null, "f", "I").owner()));
             eq(outcome(() -> previousOwner(null)), outcome(() -> QuerySpec.builder((String) null, MemberKind.FIELD).build().owner()));
+            // These stricter Unicode rules are intentionally checked independently of the historical oracle.
+            String emoji = new String(Character.toChars(0x1f600));
+            for (String valid : Arrays.asList("a.b", "a/b", "a.b/c", "\u4e2d\u6587.\u7c7b", "a\u00a0b", "a." + emoji,
+                    "x".repeat(4094), "x".repeat(4092) + emoji, "x".repeat(4092) + "/y")) {
+                String expected = valid.replace('/', '.');
+                for (String input : Arrays.asList(valid, new String(valid))) {
+                    MemberDescriptor field = MemberDescriptor.field(input, "f", "I");
+                    MemberDescriptor method = MemberDescriptor.method(input, "m", "V");
+                    MemberDescriptor constructor = MemberDescriptor.constructor(input);
+                    QuerySpec query = QuerySpec.builder(input, MemberKind.FIELD).build();
+                    eq(expected, field.owner()); eq(expected, method.owner());
+                    eq(expected, constructor.owner()); eq(expected, query.owner());
+                    if (input.indexOf('/') < 0) {
+                        check(field.owner() == input && method.owner() == input && constructor.owner() == input && query.owner() == input,
+                                "already normalized owner retains its input");
+                    }
+                }
+            }
+            for (String invalid : Arrays.asList("a\0b", "a\uD800b", "a\uDC00b", "a\u2003b", "a./b", "a/.b", ".a", "a/",
+                    "x".repeat(4093) + emoji, "\0" + "x".repeat(4094))) {
+                String message = invalid.length() > 4094 ? "descriptor length" : "reference name";
+                eq(message, expect(IllegalArgumentException.class, () -> MemberDescriptor.field(invalid, "f", "I")).getMessage());
+                eq(message, expect(IllegalArgumentException.class, () -> MemberDescriptor.method(invalid, "m", "V")).getMessage());
+                eq(message, expect(IllegalArgumentException.class, () -> MemberDescriptor.constructor(invalid)).getMessage());
+                eq(message, expect(IllegalArgumentException.class, () -> QuerySpec.builder(invalid, MemberKind.FIELD)).getMessage());
+            }
+            eq("invalid descriptor: X", expect(IllegalArgumentException.class,
+                    () -> MemberDescriptor.method("a..b", "m", "I", "X")).getMessage());
+            eq("invalid descriptor: X", expect(IllegalArgumentException.class,
+                    () -> MemberDescriptor.method("a..b", "m", "X")).getMessage());
+            expect(NullPointerException.class, () -> MemberDescriptor.create(null, "a..b", "m", "I"));
+            eq("reference name", expect(IllegalArgumentException.class,
+                    () -> QuerySpec.builder("a..b", null)).getMessage());
             Method run = lambda.getClass().getDeclaredMethod("run");
             eq(previousOwner(hidden), MemberDescriptor.from(run).owner()); eq(MemberDescriptor.from(run), new MethodSchema(run).descriptor());
         });

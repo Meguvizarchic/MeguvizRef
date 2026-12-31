@@ -64,10 +64,11 @@ public final class TypeDescriptor {
      * name is non-empty, at most 4094 characters, has no leading, trailing or doubled separator ('.' or '/'), and no
      * NUL, unpaired UTF-16 surrogate, ';', '[', '(', ')' or whitespace.
      */
-    static void validateOwner(String owner) {
+    static String normalizeOwner(String owner) {
         int length = owner.length();
         if (length > 4094) throw new IllegalArgumentException("descriptor length");
         if (length == 0) throw new IllegalArgumentException("invalid descriptor: L;");
+        boolean hasSlash = false;
         boolean previousSeparator = true; // a leading separator is rejected like a doubled one
         for (int i = 0; i < length; i++) {
             char c = owner.charAt(i);
@@ -79,11 +80,18 @@ public final class TypeDescriptor {
                 previousSeparator = false;
                 continue;
             }
-            boolean separator = c == '.' || c == '/';
-            if ((separator && previousSeparator) || c == '\0' || Character.isLowSurrogate(c) || c == ';' || c == '[' || c == '(' || c == ')' || Character.isWhitespace(c)) throw new IllegalArgumentException("reference name");
-            previousSeparator = separator;
+            if (c == '.' || c == '/') {
+                if (previousSeparator) throw new IllegalArgumentException("reference name");
+                if (c == '/') hasSlash = true;
+                previousSeparator = true;
+                continue;
+            }
+            if (c == '\0' || Character.isLowSurrogate(c) || c == ';' || c == '[' || c == '(' || c == ')' || Character.isWhitespace(c)) throw new IllegalArgumentException("reference name");
+            previousSeparator = false;
         }
         if (previousSeparator) throw new IllegalArgumentException("reference name");
+        // Dotted binary names need no second scan for a slash after validation.
+        return hasSlash ? owner.replace('/', '.') : owner;
     }
     public static TypeDescriptor fromClass(Class<?> type) {
         if (!type.isPrimitive()) {

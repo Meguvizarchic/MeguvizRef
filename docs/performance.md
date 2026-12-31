@@ -178,6 +178,22 @@ Linux 与 Windows 主机各通过 272 项合同及消费者检查；冻结 ABI �
 
 本轮保留零参描述符复用不可变空参数列表的实现。新增收益以降低分配为主，不承诺所有路径的耗时改善。尚未测量本轮候选的 Android ART 性能和 BIL 端到端收益。
 
+### 成员描述符类名校验与规范化：独立增量实验
+
+手动开启 `ref_owner_ab`，与其余三种性能实验互斥。固定基线 `e6336daed23ed7a12c01e6343eb0307ad3f54ffc`，已包含零参优化和 POM 行尾统一。候选在 `MemberDescriptor` 的类名校验中识别分隔符，并记录是否需要将 `/` 换成 `.`。每个输入仍完整校验，无共享缓存。点分类名省去一次替换前的查找，含斜杠输入沿用原替换逻辑。本实验同时调整分隔符分支，不能分别归因两项改动。`QuerySpec.Builder` 保持基线行为。
+
+沿用 JDK 17、JMH 1.37、单线程 A1/B1/B2/A2，每臂每负载三个独立 fork，每个 fork 预热三次、测量五次，每次一秒，记录耗时与分配。七项构造负载分别为 `ownerDotted`（同一引用）、`ownerDistinct`（内容相同的三个不同实例）、`ownerRotating`（三个不同类名）、`ownerSlash`、`ownerShort`、`ownerUnicode` 和 `ownerLong`。字符串在计时前准备，轮换成本包含在对应负载内。三个整表负载沿用 `wholeTableRawFreshScope`、`wholeTableRawFirstTwoReads` 和 `wholeTableRawSharedScope`。新作用域不代表进程冷启动。
+
+七项 `owner*` 负载均测量完整字段描述符的构造，使用测试状态中预先准备的字符串。`ownerDistinct` 的三个实例内容相同、引用不同；`ownerRotating` 的三个字符串内容互异。`ownerLong` 长度为 256 个 UTF-16 单元，`ownerUnicode` 覆盖基本多文种平面字符。补充平面的代理对及 4094 单元极限由功能合同检查。`wholeTableRawSharedScope` 已预热 schema，作为回退对照，不用于证明类名规范化的直接收益。工作流逐项核对预热和测量时长均为一秒。
+
+首次取数前固定验收要求：
+
+1. `wholeTableRawFreshScope` 为主要消费路径代理负载。两个顺序中，耗时均值和三个 fork 均值的中位数都须降低至少 5%。`ownerDotted` 在两个顺序中也须满足相同要求。
+2. 全部十项负载在任一顺序的耗时均值增加超过 5% 即拒绝；分配均值或 fork 中位数增加超过 0.5 B/op 也拒绝。0.5 B/op 仅作为采样噪声容限，不接受新增对象分配。比较使用未舍入十进制数。
+3. 必须通过原有功能与兼容性检查及新增 Unicode、长度、规范化、异常优先级合同。保留未通过的实验结果，不将主机测量外推为 ART、BIL 端到端或并发收益。
+
+实验状态：待测。
+
 ### jcstress
 
 `stress-jvm/` 是可选的 [jcstress](https://github.com/openjdk/jcstress) 0.16 模块（Maven Central 上的最新版本），同样只在显式开启时纳入构建，不参与 `verifyHost`；CI 以独立任务运行下面的快速模式：

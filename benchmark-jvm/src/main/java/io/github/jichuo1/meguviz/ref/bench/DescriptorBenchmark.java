@@ -31,6 +31,67 @@ public class DescriptorBenchmark {
     final TypeDescriptor stringType = TypeDescriptor.of("Ljava/lang/String;");
     final ClassLoader appLoader = WideTarget.class.getClassLoader();
 
+    @State(Scope.Thread)
+    public static class Owners {
+        // Prepare inputs outside the measured operation and read them from mutable benchmark state.
+        String dotted, slash, shortName, unicode, longName;
+        String[] distinct, rotating;
+        int cursor;
+
+        String next(String[] names) {
+            int index = cursor;
+            cursor = index + 1 == names.length ? 0 : index + 1;
+            return names[index];
+        }
+
+        @Setup
+        public void verify() {
+            dotted = WideTarget.class.getName();
+            slash = dotted.replace('.', '/');
+            shortName = "a.B";
+            unicode = "example.\u4e2d\u6587.\u7c7b";
+            longName = "longpackage.".repeat(21) + "Type";
+            distinct = new String[]{new String(dotted), new String(dotted), new String(dotted)};
+            rotating = new String[]{dotted, DescriptorBenchmark.class.getName(), RawResolveBenchmark.class.getName()};
+            cursor = 0;
+            for (int i = 0; i < distinct.length; i++) {
+                if (!dotted.equals(distinct[i]) || dotted == distinct[i]) throw new AssertionError("owner copy fixture");
+                for (int j = 0; j < i; j++) {
+                    if (distinct[i] == distinct[j] || rotating[i].equals(rotating[j])) {
+                        throw new AssertionError("owner rotation fixture");
+                    }
+                }
+            }
+            if (slash.equals(dotted) || longName.length() != 256) throw new AssertionError("owner shape fixture");
+            for (String input : new String[]{dotted, slash, shortName, unicode, longName, rotating[1], rotating[2]}) {
+                if (!MemberDescriptor.field(input, "f", "I").owner().equals(input.replace('/', '.'))) {
+                    throw new AssertionError("unexpected normalized owner");
+                }
+            }
+        }
+    }
+
+    @Benchmark
+    public MemberDescriptor ownerDotted(Owners state) { return MemberDescriptor.field(state.dotted, "f", "I"); }
+
+    @Benchmark
+    public MemberDescriptor ownerDistinct(Owners state) { return MemberDescriptor.field(state.next(state.distinct), "f", "I"); }
+
+    @Benchmark
+    public MemberDescriptor ownerRotating(Owners state) { return MemberDescriptor.field(state.next(state.rotating), "f", "I"); }
+
+    @Benchmark
+    public MemberDescriptor ownerSlash(Owners state) { return MemberDescriptor.field(state.slash, "f", "I"); }
+
+    @Benchmark
+    public MemberDescriptor ownerShort(Owners state) { return MemberDescriptor.field(state.shortName, "f", "I"); }
+
+    @Benchmark
+    public MemberDescriptor ownerUnicode(Owners state) { return MemberDescriptor.field(state.unicode, "f", "I"); }
+
+    @Benchmark
+    public MemberDescriptor ownerLong(Owners state) { return MemberDescriptor.field(state.longName, "f", "I"); }
+
     @Setup
     public void setUp() throws Exception {
         threeInts = WideTarget.class.getMethod("m003", int.class, int.class, int.class);
