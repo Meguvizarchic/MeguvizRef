@@ -19,6 +19,29 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
+LICENSE_BASE = "https://github.com/Meguvizarchic/MeguvizRef/blob/main/"
+EXPECTED_LICENSES = {
+    ("AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict)", LICENSE_BASE + "LICENSE", "repo"),
+    ("Apache 2.0-NC License", LICENSE_BASE + "LICENSE-APACHENC", "repo"),
+}
+
+
+def check_pom(pom, artifact, version):
+    group = "io.github.jichuo1.meguviz"
+    coordinates = tuple(pom.findtext("{*}" + field) for field in ("groupId", "artifactId", "version"))
+    if coordinates != (group, artifact, version):
+        raise ValueError(f"Invalid POM coordinates for {artifact}: {coordinates}")
+    expected = [] if artifact == "meguviz-ref-core" else [(group, "meguviz-ref-core", version)]
+    actual = [(d.findtext("{*}groupId"), d.findtext("{*}artifactId"), d.findtext("{*}version"))
+              for d in pom.findall("./{*}dependencies/{*}dependency")]
+    if actual != expected:
+        raise ValueError(f"Invalid POM dependencies for {artifact}: {actual}")
+    licenses = [tuple(entry.findtext("{*}" + field) for field in ("name", "url", "distribution"))
+                for entry in pom.findall("./{*}licenses/{*}license")]
+    if len(licenses) != len(EXPECTED_LICENSES) or set(licenses) != EXPECTED_LICENSES:
+        raise ValueError(f"Invalid dual-license POM metadata for {artifact}: {licenses}")
+
+
 def package(version):
     if version != (ROOT / "gradle.properties").read_text(encoding="utf-8").split("meguviz.version=", 1)[1].splitlines()[0]:
         raise ValueError("Release version differs from source")
@@ -41,11 +64,7 @@ def package(version):
         files = [base / f"{artifact}-{version}{suffix}" for suffix in (f".{extension}", "-sources.jar", ".pom", ".module")]
         if not all(p.is_file() for p in files):
             raise ValueError(f"Missing publication: {artifact}")
-        pom = ET.parse(files[2])
-        expected = [] if module == "core" else [("io.github.jichuo1.meguviz", "meguviz-ref-core", version)]
-        actual = [(d.findtext("{*}groupId"), d.findtext("{*}artifactId"), d.findtext("{*}version")) for d in pom.findall("./{*}dependencies/{*}dependency")]
-        if actual != expected or not pom.findtext(".//{*}license/{*}name"):
-            raise ValueError(f"Invalid POM metadata/dependencies: {artifact}: {actual}")
+        check_pom(ET.parse(files[2]).getroot(), artifact, version)
         expected_notices = {
             "META-INF/LICENSE": (ROOT / "LICENSE").read_bytes(),
             f"META-INF/licenses/{artifact}/LICENSE-APACHENC": (ROOT / "LICENSE-APACHENC").read_bytes(),

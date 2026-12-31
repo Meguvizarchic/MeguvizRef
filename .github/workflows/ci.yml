@@ -128,14 +128,16 @@ jobs:
                   alloc = row['secondaryMetrics']['gc.alloc.rate.norm']
                   if time['scoreUnit'] != 'ns/op' or alloc['scoreUnit'] != 'B/op':
                       raise ValueError(f'{label}/{name}: unexpected units')
-                  samples = time['rawData']
-                  if len(samples) != 3 or any(len(fork) != 5 for fork in samples):
-                      raise ValueError(f'{label}/{name}: missing fork or measurement')
-                  values = [x for fork in samples for x in fork]
-                  if not all(math.isfinite(x) and x > 0 for x in values) or not math.isclose(statistics.mean(values), time['score'], rel_tol=1e-8):
-                      raise ValueError(f'{label}/{name}: invalid timing data')
-                  if not math.isfinite(alloc['score']) or alloc['score'] < 0:
-                      raise ValueError(f'{label}/{name}: invalid allocation data')
+                  for metric, kind in ((time, 'time'), (alloc, 'allocation')):
+                      samples = metric['rawData']
+                      if len(samples) != 3 or any(len(fork) != 5 for fork in samples):
+                          raise ValueError(f'{label}/{name}: incomplete {kind} samples')
+                      values = [x for fork in samples for x in fork]
+                      if not all(type(x) in (float, int) and math.isfinite(x) and (x > 0 if kind == 'time' else x >= 0) for x in values):
+                          raise ValueError(f'{label}/{name}: invalid {kind} sample')
+                      score = metric['score']
+                      if type(score) not in (float, int) or not math.isfinite(score) or not math.isclose(statistics.mean(values), score, rel_tol=1e-8):
+                          raise ValueError(f'{label}/{name}: inconsistent {kind} score')
                   cells[name] = (time['score'], alloc['score'])
               if set(cells) != set(names):
                   raise ValueError(f'{label}: incomplete result matrix')
@@ -233,6 +235,11 @@ jobs:
           path: |
             verification/host-gate/
             verification/compatibility-clients/receipt.json
+            samples/jvm-consumer/build/consumer.json
+            samples/kotlin-consumer/build/kotlin-consumer.json
+            build/api/ref-*.txt
+            build/local-maven/io/github/jichuo1/meguviz/meguviz-ref-core/*/*.pom
+            build/local-maven/io/github/jichuo1/meguviz/meguviz-ref-diagnostics/*/*.pom
             ref-*/build/test-results/
             ref-android/build/reports/lint-results-release.*
             samples/android-consumer/build/outputs/mapping/release/
@@ -336,4 +343,9 @@ jobs:
           path: |
             verification/host-gate/
             verification/compatibility-clients/receipt.json
+            samples/jvm-consumer/build/consumer.json
+            samples/kotlin-consumer/build/kotlin-consumer.json
+            build/api/ref-*.txt
+            build/local-maven/io/github/jichuo1/meguviz/meguviz-ref-core/*/*.pom
+            build/local-maven/io/github/jichuo1/meguviz/meguviz-ref-diagnostics/*/*.pom
             ref-*/build/test-results/

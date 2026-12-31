@@ -15,7 +15,7 @@ import re
 import shutil
 import subprocess
 import urllib.parse
-from build_gate import ROOT, save, sha, published_artifact
+from build_gate import ABI_TEST_COUNTS, ROOT, save, sha, published_artifact
 
 
 def main():
@@ -77,8 +77,8 @@ def main():
         logs.append({"client": label, "exit_code": run.returncode, "stdout": run.stdout, "stderr": run.stderr})
         if run.returncode: raise ValueError(f"Old client {label} failed: {run.stdout} {run.stderr}")
         matches = re.findall(r"TESTS=(\d+)", run.stdout)
-        if len(matches) != 1 or int(matches[0]) <= 0:
-            raise ValueError(f"Expected exactly one positive TESTS=<n> match from {label} client; got {matches!r}")
+        if len(matches) != 1 or int(matches[0]) != ABI_TEST_COUNTS[label]:
+            raise ValueError(f"Expected TESTS={ABI_TEST_COUNTS[label]} from {label}; got {matches!r}")
         total_tests += int(matches[0])
     if not old_java_json.is_file():
         raise ValueError("Frozen java-0.1 client did not write old-java.json")

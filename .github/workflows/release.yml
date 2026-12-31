@@ -51,4 +51,7 @@ jobs:
             build/release/
             verification/host-gate/
             verification/compatibility-clients/receipt.json
+            samples/jvm-consumer/build/consumer.json
+            samples/kotlin-consumer/build/kotlin-consumer.json
+            build/api/ref-*.txt
             ref-*/build/test-results/

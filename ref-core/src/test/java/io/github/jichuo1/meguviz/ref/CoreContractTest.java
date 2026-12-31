@@ -229,13 +229,16 @@ public final class CoreContractTest {
         } });
         test("identity-first-use-takes-scope-lock", () -> { try (CodeScope scope = CodeScope.open(LOADER)) {
             Field lock = CodeScope.class.getDeclaredField("lock"); lock.setAccessible(true);
-            Thread reader = new Thread(scope::identity);
-            synchronized (lock.get(scope)) {
-                reader.start(); long deadline = System.nanoTime() + 5_000_000_000L;
-                while (reader.getState() != Thread.State.BLOCKED && reader.isAlive() && System.nanoTime() < deadline) Thread.onSpinWait();
-                check(reader.getState() == Thread.State.BLOCKED, "identity() skipped the scope lock");
+            boolean blocked;
+            try (Workers workers = new Workers(5000, null)) {
+                synchronized (lock.get(scope)) {
+                    Thread reader = workers.start(scope::identity);
+                    long deadline = System.nanoTime() + 5_000_000_000L;
+                    while (reader.getState() != Thread.State.BLOCKED && reader.isAlive() && System.nanoTime() < deadline) Thread.onSpinWait();
+                    blocked = reader.getState() == Thread.State.BLOCKED;
+                }
             }
-            reader.join(5000); check(!reader.isAlive(), "reader finished");
+            check(blocked, "identity() skipped the scope lock");
         } });
         test("resolution-racing-a-wrapped-epoch-is-stale", () -> {
             AtomicReference<CodeScope> ref = new AtomicReference<>();
@@ -2636,12 +2639,12 @@ public final class CoreContractTest {
                 check(scope.resolve(miss) != first, "epoch cleared negative cache");
                 check(scope.resolveRaw(rawQuery) != r1, "epoch cleared raw cache");
             }
-            // Configurable singleFlightTimeoutMillis actually applies (100ms instead of 2000ms).
+            // Configurable singleFlightTimeoutMillis actually applies (80ms instead of 2000ms).
             CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
             CandidateProvider slow = new CandidateProvider() {
                 @Override public ProviderDescriptor descriptor() { return new ProviderDescriptor("p", "1", 1, 0, "", Collections.emptyList()); }
                 @Override public CandidateBatch discover(CandidateRequest req) throws Exception {
-                    entered.countDown(); release.await(5, TimeUnit.SECONDS);
+                    entered.countDown(); awaitProviderRelease(release);
                     return new CandidateBatch(Collections.singletonList(CoreContractTest.descriptor("zero", "I")), req.codeFingerprint(), "slow", true);
                 }
                 @Override public void close() { }
@@ -2649,15 +2652,16 @@ public final class CoreContractTest {
             try (CodeScope scope = CodeScope.openWithOptions(LOADER, defaults.withSingleFlightTimeoutMillis(80))) {
                 scope.installProviders(ProviderRegistry.create(Collections.singletonList(slow)), IDENTITY);
                 QuerySpec q = QuerySpec.builder(Target.class, MemberKind.METHOD).name("zero").provider("p").build();
-                Thread owner = new Thread(() -> scope.resolve(q));
-                owner.setDaemon(true); owner.start();
-                await(entered);
-                long startNanos = System.nanoTime();
-                ResolutionResult timedOut = scope.resolve(q);
-                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-                eq(ResolutionStatus.PARTIAL, timedOut.status()); eq("single_flight_timeout", timedOut.receipt().reason());
-                check(elapsedMs < 1500, "custom timeout fired well before 2000ms default: " + elapsedMs + "ms");
-                release.countDown(); owner.join(3000);
+                try (Workers workers = new Workers(3000, release)) {
+                    workers.start(() -> eq(ResolutionStatus.RESOLVED, scope.resolve(q).status()));
+                    workers.awaitStart(entered);
+                    long startNanos = System.nanoTime();
+                    ResolutionResult timedOut = scope.resolve(q);
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                    eq(ResolutionStatus.PARTIAL, timedOut.status()); eq("single_flight_timeout", timedOut.receipt().reason());
+                    check(elapsedMs < 1500, "custom timeout fired well before 2000ms default: " + elapsedMs + "ms");
+                }
+                eq(0L, scope.diagnostics().get("inFlight"));
             }
         });
         test("multi-slot-recent-table-serves-alternating-queries-and-preserves-lru-and-close", () -> {
@@ -2856,26 +2860,28 @@ public final class CoreContractTest {
                 ResolutionResult r1 = scope.resolve(q1), r2 = scope.resolve(q2);
                 scope.resolve(q1); scope.resolve(q2);
                 AtomicBoolean closed = new AtomicBoolean(); AtomicInteger violations = new AtomicInteger();
-                CountDownLatch started = new CountDownLatch(4); List<Thread> workers = new ArrayList<>();
-                for (int w = 0; w < 4; w++) {
-                    final int id = w;
-                    Thread t = new Thread(() -> {
-                        boolean first = true;
-                        for (int step = 0; step < 50000; step++) {
-                            boolean late = closed.get();
-                            QuerySpec q = ((step + id) & 1) == 0 ? q1 : q2;
-                            ResolutionResult res = scope.resolve(q);
-                            if (res == r1 || res == r2) { if (late) violations.incrementAndGet(); }
-                            else if (res.status() == ResolutionStatus.STALE) { if (first) started.countDown(); return; }
-                            else violations.incrementAndGet();
-                            if (first) { first = false; started.countDown(); }
-                        }
-                    });
-                    t.setDaemon(true); workers.add(t); t.start();
+                CountDownLatch started = new CountDownLatch(4);
+                try (Workers workers = new Workers(3000, null); scope) {
+                    for (int w = 0; w < 4; w++) {
+                        final int id = w;
+                        workers.start(() -> {
+                            boolean first = true;
+                            try {
+                                for (int step = 0; step < 50000; step++) {
+                                    boolean late = closed.get();
+                                    QuerySpec q = ((step + id) & 1) == 0 ? q1 : q2;
+                                    ResolutionResult res = scope.resolve(q);
+                                    if (res == r1 || res == r2) { if (late) violations.incrementAndGet(); }
+                                    else if (res.status() == ResolutionStatus.STALE) return;
+                                    else violations.incrementAndGet();
+                                    if (first) { first = false; started.countDown(); }
+                                }
+                            } finally { if (first) started.countDown(); }
+                        });
+                    }
+                    workers.awaitStart(started); scope.close(); closed.set(true);
                 }
-                await(started); scope.close(); closed.set(true);
-                for (Thread t : workers) { t.join(3000); check(!t.isAlive(), "recentTable worker stopped"); }
-                eq(0, violations.get());
+                eq(0, violations.get()); eq(CodeScope.State.CLOSED, scope.state()); eq(0L, scope.diagnostics().get("inFlight"));
             }
             // 6. Deterministic guard against increment-then-check on closed admission cells (no rejected-caller drain).
             CountDownLatch inFlight = new CountDownLatch(1), finishInFlight = new CountDownLatch(1);
@@ -2883,7 +2889,7 @@ public final class CoreContractTest {
             CandidateProvider blockingProvider = new CandidateProvider() {
                 @Override public ProviderDescriptor descriptor() { return new ProviderDescriptor("p", "1", 1, 0, "", Collections.emptyList()); }
                 @Override public CandidateBatch discover(CandidateRequest req) throws Exception {
-                    inFlight.countDown(); finishInFlight.await(5, TimeUnit.SECONDS);
+                    inFlight.countDown(); awaitProviderRelease(finishInFlight);
                     return new CandidateBatch(Collections.singletonList(CoreContractTest.descriptor("zero", "I")), req.codeFingerprint(), "block", true);
                 }
                 @Override public void close() { providerCloses.incrementAndGet(); }
@@ -2891,23 +2897,20 @@ public final class CoreContractTest {
             CodeScope draining = CodeScope.open(LOADER);
             draining.installProviders(ProviderRegistry.create(Collections.singletonList(blockingProvider)), IDENTITY);
             inflate(draining);
-            Thread baseWork = new Thread(() -> draining.resolve(QuerySpec.builder(Target.class, MemberKind.METHOD).name("zero").provider("p").build()));
-            baseWork.setDaemon(true); baseWork.start();
-            try {
-                await(inFlight);
+            try (draining; Workers workers = new Workers(5000, finishInFlight)) {
+                QuerySpec query = QuerySpec.builder(Target.class, MemberKind.METHOD).name("zero").provider("p").build();
+                workers.start(() -> eq(ResolutionStatus.STALE, draining.resolve(query).status()));
+                workers.awaitStart(inFlight);
                 draining.close();
-                eq(0, providerCloses.get());
+                eq(0, providerCloses.get()); eq(CodeScope.State.RETIRING, draining.state()); eq(1L, draining.diagnostics().get("inFlight"));
                 AtomicInteger[] cellTable = (AtomicInteger[]) field(CodeScope.class, "cells").get(draining);
                 Method admitCell = CodeScope.class.getDeclaredMethod("admitCell", AtomicInteger[].class);
                 admitCell.setAccessible(true);
                 InvocationTargetException rejected = expect(InvocationTargetException.class, () -> admitCell.invoke(draining, (Object) cellTable));
                 check(rejected.getCause() instanceof StalePlanException, "closed cell rejects with StalePlanException");
                 eq(0, providerCloses.get()); // rejected caller must never decrement PENDING or drain providers early
-            } finally {
-                finishInFlight.countDown();
-                baseWork.join(5000);
             }
-            eq(1, providerCloses.get());
+            eq(1, providerCloses.get()); eq(CodeScope.State.CLOSED, draining.state()); eq(0L, draining.diagnostics().get("inFlight"));
         });
         test("candidate-budget-counts-members-once-on-direct-and-structural-paths", () -> {
             QuerySpec inherited = QuerySpec.builder(EmptyChild.class, MemberKind.METHOD).name("covariant").parameters()
@@ -3232,6 +3235,62 @@ public final class CoreContractTest {
     private static void eq(Object expected, Object actual) { if (!Objects.equals(expected, actual)) throw new AssertionError("expected="+expected+" actual="+actual); }
     private static <T extends Throwable> T expect(Class<T> type, Checked action) throws Exception { try { action.run(); } catch (Throwable failure) { if (type.isInstance(failure)) return type.cast(failure); throw new AssertionError("expected "+type+", got "+failure, failure); } throw new AssertionError("expected "+type.getName()); }
     private static void await(CountDownLatch latch) throws InterruptedException { check(latch.await(3,TimeUnit.SECONDS), "latch timeout"); }
+    private static void awaitProviderRelease(CountDownLatch latch) {
+        try { check(latch.await(5, TimeUnit.SECONDS), "provider release timeout"); }
+        catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new AssertionError(e); }
+    }
+    // Close after releasing any monitor. Try-with-resources keeps a test failure primary if cleanup also fails.
+    private static final class Workers implements AutoCloseable {
+        private final List<Thread> threads = new ArrayList<>();
+        private final AtomicReference<Throwable> failure = new AtomicReference<>();
+        private final long joinMillis;
+        private final CountDownLatch release;
+        private InterruptedException interrupted;
+        Workers(long joinMillis, CountDownLatch release) { this.joinMillis = joinMillis; this.release = release; }
+        Thread start(Runnable task) {
+            Thread thread = new Thread(() -> {
+                try { task.run(); } catch (Throwable error) { failure.compareAndSet(null, error); }
+            });
+            thread.setDaemon(true); threads.add(thread); thread.start(); return thread;
+        }
+        void awaitStart(CountDownLatch started) {
+            try { blockingAwait(started); }
+            catch (AssertionError error) {
+                // An owner can fail before reaching discover(). Keep that cause on the startup timeout.
+                if (error.getCause() == null) error.initCause(failure.getAndSet(null));
+                throw error;
+            }
+        }
+        private void joinFor(Thread thread, long millis) {
+            long remaining = TimeUnit.MILLISECONDS.toNanos(millis), deadline = System.nanoTime() + remaining;
+            while (thread.isAlive() && remaining > 0) {
+                try { TimeUnit.NANOSECONDS.timedJoin(thread, remaining); }
+                catch (InterruptedException e) { if (interrupted == null) interrupted = e; }
+                remaining = deadline - System.nanoTime();
+            }
+        }
+        @Override public void close() {
+            if (release != null) release.countDown();
+            AssertionError timeout = null;
+            try {
+                for (Thread thread : threads) {
+                    joinFor(thread, joinMillis);
+                    if (!thread.isAlive()) continue;
+                    thread.interrupt(); joinFor(thread, 1000);
+                    AssertionError late = new AssertionError(thread.getName() + " join timeout; alive after interrupt=" + thread.isAlive());
+                    if (timeout == null) timeout = late; else timeout.addSuppressed(late);
+                }
+            } finally { if (interrupted != null) Thread.currentThread().interrupt(); }
+            Throwable cause = failure.get();
+            AssertionError error = cause == null ? timeout : new AssertionError("worker failed", cause);
+            if (cause != null && timeout != null) error.addSuppressed(timeout);
+            if (interrupted != null) {
+                if (error == null) throw new AssertionError(interrupted);
+                error.addSuppressed(interrupted);
+            }
+            if (error != null) throw error;
+        }
+    }
     private static void awaitScopeWaiter(CodeScope scope, Thread waiter) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
         while (System.nanoTime() < deadline && (scope.diagnostics().get("inFlight") < 2 || waiter.getState() != Thread.State.TIMED_WAITING)) Thread.yield();

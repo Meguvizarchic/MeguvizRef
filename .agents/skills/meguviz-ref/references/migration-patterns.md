@@ -92,10 +92,15 @@ ReceiptStore store = new FileReceiptStore(cacheDir, 256);
 try (CodeScope scope = CodeScope.open(appLoader, AccessPolicy.PRESERVE_JAVA_ACCESS)) {
     PersistentResolutions.LoadResult loaded = PersistentResolutions.restore(
             store, "feature.parse", currentId, AccessPolicy.PRESERVE_JAVA_ACCESS, appLoader, scope);
-    if (loaded.status() == PersistentResolutions.Status.REBOUND) {
+    if (loaded.status() == PersistentResolutions.Status.CANCELLED) {
+        // 向上层传递取消，保留已有中断标志和存储记录，不自动重查。
+        throw new java.util.concurrent.CancellationException(loaded.reason());
+    } else if (loaded.status() == PersistentResolutions.Status.REBOUND) {
         MethodPlan plan = scope.bindMethod(loaded.resolution().get().requireSingle());
+    } else if (loaded.status() == PersistentResolutions.Status.MISS) {
+        // 确认任务仍有效后，可按原查询条件重新发现成员。
     } else {
-        // STALE_IDENTITY / MISS / UNAVAILABLE / CANCELLED 等均安全回退为重新结构化解析
+        // 按 status() 和 reason() 排查身份、策略、记录或 I/O 问题，按业务策略降级。
     }
 }
 ```
@@ -116,13 +121,13 @@ try (CodeScope scope = CodeScope.open(appLoader, AccessPolicy.PRESERVE_JAVA_ACCE
 | `UNAVAILABLE` | 类缺失、链接失败或被系统隐藏 API 过滤 | 不区分“不存在”与“被系统过滤”；检查 `receipt().reason()` 与 `causeType()`，走功能降级分支 |
 | `PARTIAL`（`binding_capacity`） | 同一 `CodeScope` 绑定成员数超过容量上限 | 仅导出原始成员时改用 `resolveRaw`；或增大 `open` 容量 / 按生命周期拆分作用域 |
 | `PARTIAL`（`single_flight_timeout`） | 并发同键查询等待超过配置的超时（默认 2000 ms） | 排查慢 I/O 或锁争用，或通过 `CodeScope.Options.withSingleFlightTimeoutMillis(...)` 放宽超时 |
-| `CANCELLED` | 线程进入前已中断或等待期间被中断 | 检查 `receipt().interruptionOrigin()`，按中断协议清理并重试或放弃 |
+| `CANCELLED` | 线程已中断、读取或等待时中断，或 Provider 取消 | 终止本次操作并向上层传递取消，保留已有中断标志和存储记录，不自动重查。仅在有解析回执时用 `receipt().interruptionOrigin()` 辅助判断单飞等待中断 |
 | `ACCESS_DENIED` / `IllegalAccessException` | `TRY_SUPPRESS_JAVA_CHECKS` 下 `setAccessible(true)` 被模块封装或安全策略拒绝 | 检查 `cause`；确认模块导出配置或改走公开接口 |
 | `StalePlanException` | 计划所在 `CodeScope` 已 `close()` 或已调用 `advanceCodeEpoch` | 在当前有效 `CodeScope` 重新解析并绑定新计划 |
 | R8 构建后反射探测 `interruptionOrigin()` 返回 `UNKNOWN` | 消费方 R8 删除或重命名了 `ResolutionReceipt.interruptionOrigin()` 或内部枚举 | 在消费方 `proguard-rules.pro` 显式保留该方法及 `ResolutionReceipt$InterruptionOrigin` 枚举成员 |
 
 ## 4. 安全回退原则
 
-1. 任何非 `RESOLVED` / `ALL_MATCHES` 的结果一律按“当前不可用”处理，走业务兜底逻辑，不得强制解包 `members().get(0)`。
+1. 解析返回 `CANCELLED` 时优先结束本次操作并传递取消。其他非 `RESOLVED` / `ALL_MATCHES` 的结果按“当前不可用”处理，走业务兜底逻辑，不得强制解包 `members().get(0)`。
 2. 遇到 `StalePlanException` 时重新进入最新 `CodeScope` 初始化流程，不缓存异常前的 `ResolvedMember` 令牌。
-3. 持久化恢复 `PersistentResolutions.restore` 返回非 `REBOUND` 时，丢弃旧缓存记录，回退至在线 `QuerySpec` 发现路径。
+3. `PersistentResolutions.restore` 仅在 `REBOUND` 时使用恢复结果。`CANCELLED` 时保留线程已有的中断标志，不删除或覆盖原记录，不自动发起 `QuerySpec` 查询。`MISS` 时可按需重新发现；其他状态先核对失败原因，再决定是否重建记录。

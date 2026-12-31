@@ -10,6 +10,7 @@ import io.github.jichuo1.meguviz.ref.api.query.Selection;
 import io.github.jichuo1.meguviz.ref.api.result.Coverage;
 import io.github.jichuo1.meguviz.ref.api.result.ResolutionStatus;
 import io.github.jichuo1.meguviz.ref.scope.CodeScope;
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.lang.reflect.Modifier;
@@ -24,6 +25,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -47,6 +49,7 @@ public final class DiagnosticsContractTest {
     private static final CodeIdentity IDENTITY = CodeIdentity.strong(Collections.singletonMap("fixture.jar", DIGEST), "parent-first:fixture", QuerySpec.RULE_VERSION);
     private static final AccessPolicy POLICY = AccessPolicy.PRESERVE_JAVA_ACCESS;
     private static int tests;
+    private static String currentTest;
     private static final StringBuilder cases = new StringBuilder();
     private interface Checked { void run() throws Exception; }
 
@@ -125,8 +128,8 @@ public final class DiagnosticsContractTest {
                 }
             });
             run("file_store_atomic_replace_capacity_and_interruption", () -> {
-                Path directory = Files.createTempDirectory(output.toAbsolutePath().getParent(), "file-store-");
-                try {
+                try (TempPath temp = tempDirectory(output, "file-store-")) {
+                    Path directory = temp.path;
                     FileReceiptStore store = new FileReceiptStore(directory, 1);
                     store.write("../../outside", ReceiptJson.encode(record()));
                     store.write("../../outside", ReceiptJson.encode(record()));
@@ -139,8 +142,6 @@ public final class DiagnosticsContractTest {
                     } finally { Thread.interrupted(); }
                     ReceiptJson.decode(store.read("../../outside").get());
                     try (java.util.stream.Stream<Path> files = Files.list(directory)) { check(files.noneMatch(p -> p.toString().endsWith(".tmp")), "temporary leak"); }
-                } finally {
-                    deleteRecursively(directory);
                 }
             });
             run("restore_binds_actual_scope_policy_and_loader", () -> {
@@ -157,24 +158,16 @@ public final class DiagnosticsContractTest {
                         == PersistentResolutions.Status.STALE_IDENTITY, "closed scope");
             });
             run("hash_content_and_restore_in_separate_process", () -> {
-                Path directory = Files.createTempDirectory(output.toAbsolutePath().getParent(), "process-store-");
-                try {
+                try (TempPath temp = tempDirectory(output, "process-store-")) {
+                    Path directory = temp.path;
                     Path artifact = directory.resolve("code.bin"); Files.write(artifact, new byte[]{1, 2, 3});
                     CodeIdentity original = CodeIdentities.hashFiles(Collections.singletonMap("code", artifact), "config", QuerySpec.RULE_VERSION);
                     Files.write(artifact, new byte[]{1, 2, 4});
                     check(!original.matchesStrong(CodeIdentities.hashFiles(Collections.singletonMap("code", artifact), "config", QuerySpec.RULE_VERSION)), "content changes");
                     new FileReceiptStore(directory, 2).write("echo", ReceiptJson.encode(record()));
                     String javaCommand = Paths.get(System.getProperty("java.home"), "bin", System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java").toString();
-                    Process child = new ProcessBuilder(javaCommand, "-cp", System.getProperty("java.class.path"), DiagnosticsContractTest.class.getName(),
-                            "--child", directory.toString(), "echo").redirectErrorStream(true).redirectOutput(directory.resolve("child.log").toFile()).start();
-                    if (!child.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
-                        child.destroyForcibly();
-                        child.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
-                        throw new AssertionError("child timeout");
-                    }
-                    check(child.exitValue() == 0, "child exit " + child.exitValue());
-                } finally {
-                    deleteRecursively(directory);
+                    temp.runChild(new ProcessBuilder(javaCommand, "-cp", System.getProperty("java.class.path"), DiagnosticsContractTest.class.getName(),
+                            "--child", directory.toString(), "echo").redirectErrorStream(true).redirectOutput(directory.resolve("child.log").toFile()));
                 }
             });
             run("receipt_json_explain_normal_and_lone_surrogate", () -> {
@@ -372,8 +365,8 @@ public final class DiagnosticsContractTest {
                 reject(NullPointerException.class, () -> memory.write("ok", null));
                 reject(() -> memory.write("big", new byte[BoundedJson.MAX_BYTES + 1]));
 
-                Path directory = Files.createTempDirectory(output.toAbsolutePath().getParent(), "store-bounds-");
-                try {
+                try (TempPath temp = tempDirectory(output, "store-bounds-")) {
+                    Path directory = temp.path;
                     reject(() -> new FileReceiptStore(directory, 0));
                     reject(() -> new FileReceiptStore(directory, 10001));
                     FileReceiptStore file = new FileReceiptStore(directory, 2);
@@ -388,13 +381,11 @@ public final class DiagnosticsContractTest {
                     check(Arrays.equals(new byte[]{3, 4}, file.read("?").get()), "file question value");
                     reject(NullPointerException.class, () -> file.write("ok", null));
                     reject(IOException.class, () -> file.write("big", new byte[BoundedJson.MAX_BYTES + 1]));
-                } finally {
-                    deleteRecursively(directory);
                 }
             });
             run("file_store_exact_limit_corrupt_oversize_rescan_and_symlink", () -> {
-                Path root = Files.createTempDirectory(output.toAbsolutePath().getParent(), "file-store-edge-");
-                try {
+                try (TempPath temp = tempDirectory(output, "file-store-edge-")) {
+                    Path root = temp.path;
                     Path exactDir = root.resolve("exact");
                     FileReceiptStore exactStore = new FileReceiptStore(exactDir, 2);
                     byte[] small = "{}".getBytes(StandardCharsets.UTF_8);
@@ -452,35 +443,33 @@ public final class DiagnosticsContractTest {
                     if (dirLinked) {
                         reject(IOException.class, () -> new FileReceiptStore(dirLink, 1));
                     }
-                } finally {
-                    deleteRecursively(root);
                 }
             });
             run("restore_maps_channel_interrupt_to_cancelled", () -> {
-                Path file = Files.createTempFile(output.toAbsolutePath().getParent(), "interrupt-", ".bin");
-                io.github.jichuo1.meguviz.ref.spi.ReceiptStore store = new io.github.jichuo1.meguviz.ref.spi.ReceiptStore() {
-                    @Override public java.util.Optional<byte[]> read(String key) throws IOException {
-                        try (java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(file)) {
-                            Thread.currentThread().interrupt();
-                            channel.size();
-                            return java.util.Optional.empty();
+                try (TempPath temp = new TempPath(Files.createTempFile(output.toAbsolutePath().getParent(), "interrupt-", ".bin"))) {
+                    io.github.jichuo1.meguviz.ref.spi.ReceiptStore store = new io.github.jichuo1.meguviz.ref.spi.ReceiptStore() {
+                        @Override public java.util.Optional<byte[]> read(String key) throws IOException {
+                            try (java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(temp.path)) {
+                                Thread.currentThread().interrupt();
+                                channel.size();
+                                return java.util.Optional.empty();
+                            }
                         }
+                        @Override public void write(String key, byte[] record) { }
+                    };
+                    try (CodeScope scope = CodeScope.open(Target.class.getClassLoader())) {
+                        PersistentResolutions.LoadResult result = PersistentResolutions.restore(store, "k", IDENTITY, POLICY, Target.class.getClassLoader(), scope);
+                        check(result.status() == PersistentResolutions.Status.CANCELLED, "channel interrupt cancelled");
+                        check("interrupted".equals(result.reason()), "channel interrupt reason");
+                        check(Thread.currentThread().isInterrupted(), "channel interrupt retained");
+                    } finally {
+                        Thread.interrupted();
                     }
-                    @Override public void write(String key, byte[] record) { }
-                };
-                try (CodeScope scope = CodeScope.open(Target.class.getClassLoader())) {
-                    PersistentResolutions.LoadResult result = PersistentResolutions.restore(store, "k", IDENTITY, POLICY, Target.class.getClassLoader(), scope);
-                    check(result.status() == PersistentResolutions.Status.CANCELLED, "channel interrupt cancelled");
-                    check("interrupted".equals(result.reason()), "channel interrupt reason");
-                    check(Thread.currentThread().isInterrupted(), "channel interrupt retained");
-                } finally {
-                    Thread.interrupted();
-                    Files.delete(file);
                 }
             });
             run("compact_store_lru_evicts_by_snapshot_size", () -> {
-                Path directory = Files.createTempDirectory(output.toAbsolutePath().getParent(), "compact-size-");
-                try {
+                try (TempPath temp = tempDirectory(output, "compact-size-")) {
+                    Path directory = temp.path;
                     byte[] value = new byte[BoundedJson.MAX_BYTES];
                     Map<String, byte[]> batch = new LinkedHashMap<>();
                     for (int i = 0; i < 511; i++) batch.put("k" + i, value);
@@ -494,13 +483,11 @@ public final class DiagnosticsContractTest {
                     IOException full = reject(IOException.class, () -> strict.write("another", value));
                     check("snapshot too large".equals(full.getMessage()), "fail-closed store still rejects");
                     check(strict.size() == 511 && !strict.read("another").isPresent(), "rejected write leaves entries");
-                } finally {
-                    deleteRecursively(directory);
                 }
             });
             run("code_identities_hash_files_interruption_prevalidation_and_reuse", () -> {
-                Path directory = Files.createTempDirectory(output.toAbsolutePath().getParent(), "hash-files-");
-                try {
+                try (TempPath temp = tempDirectory(output, "hash-files-")) {
+                    Path directory = temp.path;
                     Path missing = directory.resolve("does-not-exist.bin");
                     Map<String, Path> singleMissing = Collections.singletonMap("a", missing);
                     reject(NullPointerException.class, () -> CodeIdentities.hashFiles(null, "cfg", QuerySpec.RULE_VERSION));
@@ -559,8 +546,6 @@ public final class DiagnosticsContractTest {
                     check(multi1.artifacts().get("c").equals(CodeIdentities.sha256(new byte[0])), "sha256 c");
                     check(multi1.matchesStrong(multi2), "multi-file order independent");
                     check(multi1.fingerprint().equals(multi2.fingerprint()), "multi-file fingerprint deterministic");
-                } finally {
-                    deleteRecursively(directory);
                 }
             });
             run("independent_verifier_kinds_modifiers_and_finite_universe", () -> {
@@ -654,8 +639,8 @@ public final class DiagnosticsContractTest {
                 reject(() -> mem.writeAll(invalidBatch));
                 check(mem.read("keep").isPresent() && !mem.read("good").isPresent(), "mem atomic validation");
 
-                Path dir = Files.createTempDirectory(output.toAbsolutePath().getParent(), "file-store-ops-");
-                try {
+                try (TempPath temp = tempDirectory(output, "file-store-ops-")) {
+                    Path dir = temp.path;
                     FileReceiptStore fs = new FileReceiptStore(dir, 2);
                     Map<String, byte[]> fsBatch = new LinkedHashMap<>();
                     fsBatch.put("a", new byte[]{1, 2}); fsBatch.put("b", new byte[]{3, 4});
@@ -682,8 +667,6 @@ public final class DiagnosticsContractTest {
                     reject(IOException.class, () -> fs.writeAll(mixedDir));
                     check(!fs.read("good-key").isPresent(), "upfront non-regular check avoids partial writes");
                     Files.delete(fakeDir);
-                } finally {
-                    deleteRecursively(dir);
                 }
                 // Legacy custom ReceiptStore implementing only read/write inherits compatible default methods.
                 Map<String, byte[]> backing = new LinkedHashMap<>();
@@ -700,8 +683,8 @@ public final class DiagnosticsContractTest {
                 check(legacy.read("a").isPresent() && legacy.read("b").isPresent(), "default writeAll delegates to write");
             });
             run("compact_file_receipt_store_batch_lru_reopen_and_corruption", () -> {
-                Path dir = Files.createTempDirectory(output.toAbsolutePath().getParent(), "compact-store-");
-                try {
+                try (TempPath temp = tempDirectory(output, "compact-store-")) {
+                    Path dir = temp.path;
                     CompactFileReceiptStore store = new CompactFileReceiptStore(dir, 3);
                     Map<String, byte[]> batch = new LinkedHashMap<>();
                     byte[] encoded = ReceiptJson.encode(record());
@@ -739,13 +722,11 @@ public final class DiagnosticsContractTest {
                     raw[raw.length - 1] ^= 0x55;
                     Files.write(snap, raw);
                     reject(IOException.class, () -> new CompactFileReceiptStore(dir, 1));
-                } finally {
-                    deleteRecursively(dir);
                 }
             });
             run("file_stores_smaller_capacity_leftovers_and_non_regular_read", () -> {
-                Path root = Files.createTempDirectory(output.toAbsolutePath().getParent(), "store-reopen-");
-                try {
+                try (TempPath temp = tempDirectory(output, "store-reopen-")) {
+                    Path root = temp.path;
                     Path fileDir = root.resolve("file");
                     FileReceiptStore larger = new FileReceiptStore(fileDir, 3);
                     for (String key : Arrays.asList("k1", "k2", "k3")) larger.write(key, new byte[]{1});
@@ -774,8 +755,6 @@ public final class DiagnosticsContractTest {
                     shrunk.write("k4", new byte[]{4});
                     CompactFileReceiptStore strict = new CompactFileReceiptStore(compactDir, 2, false);
                     check(strict.size() == 2 && strict.read("k3").isPresent() && strict.read("k4").isPresent(), "shrunk snapshot persisted");
-                } finally {
-                    deleteRecursively(root);
                 }
             });
             run("independent_verifier_direct_exact_and_missing_param_fallback", () -> {
@@ -784,12 +763,21 @@ public final class DiagnosticsContractTest {
                 check(IndependentVerifier.verify(loader, missingParam, 0, 0) == IndependentVerifier.Status.MISMATCH, "missing param class falls back cleanly to MISMATCH");
                 reject(NullPointerException.class, () -> IndependentVerifier.verify(loader, null, 0, 0));
             });
-            Files.write(output, ("<testsuite name=\"DiagnosticsContractTest\" tests=\"" + tests + "\" failures=\"0\" errors=\"0\" skipped=\"0\">" + cases + "</testsuite>\n").getBytes(StandardCharsets.UTF_8));
-            System.out.println("DiagnosticsContractTest: " + tests + " tests passed");
         } catch (Throwable failure) {
-            Files.write(output, ("<testsuite name=\"DiagnosticsContractTest\" tests=\"" + (tests + 1) + "\" failures=\"1\"><testcase name=\"failure\"><failure>" + escape(failure.toString()) + "</failure></testcase>" + cases + "</testsuite>").getBytes(StandardCharsets.UTF_8));
+            boolean interrupted = Thread.interrupted();
+            try {
+                Files.write(output, ("<testsuite name=\"DiagnosticsContractTest\" tests=\"" + (tests + 1) + "\" failures=\"1\">" + cases
+                        + "<testcase name=\"" + escape(currentTest) + "\"><failure>" + escape(failure.toString())
+                        + "</failure></testcase></testsuite>").getBytes(StandardCharsets.UTF_8));
+            } catch (Throwable reportFailure) {
+                if (reportFailure != failure) failure.addSuppressed(reportFailure);
+            } finally {
+                if (interrupted || failure instanceof InterruptedException) Thread.currentThread().interrupt();
+            }
             throw failure;
         }
+        Files.write(output, ("<testsuite name=\"DiagnosticsContractTest\" tests=\"" + tests + "\" failures=\"0\" errors=\"0\" skipped=\"0\">" + cases + "</testsuite>\n").getBytes(StandardCharsets.UTF_8));
+        System.out.println("DiagnosticsContractTest: " + tests + " tests passed");
     }
     private static void child(Path directory, String key) throws Exception {
         try (CodeScope scope = CodeScope.open(Target.class.getClassLoader())) {
@@ -800,7 +788,12 @@ public final class DiagnosticsContractTest {
         }
     }
     private static StoredResolution record() { return new StoredResolution(IDENTITY, ECHO, POLICY, java.lang.reflect.Modifier.PUBLIC, java.lang.reflect.Modifier.STATIC); }
-    private static void run(String name, Checked action) throws Exception { action.run(); tests++; cases.append("<testcase name=\"").append(name).append("\"/>"); }
+    private static void run(String name, Checked action) throws Exception {
+        currentTest = name;
+        action.run();
+        cases.append("<testcase name=\"").append(escape(name)).append("\"/>");
+        tests++;
+    }
     private static void check(boolean condition, String detail) { if (!condition) throw new AssertionError(detail); }
     private static void reject(Checked action) throws Exception { try { action.run(); throw new AssertionError("expected rejection"); } catch (IllegalArgumentException expected) { } }
     private static <T extends Throwable> T reject(Class<T> type, Checked action) throws Exception {
@@ -817,21 +810,79 @@ public final class DiagnosticsContractTest {
         Arrays.fill(chars, c);
         return new String(chars);
     }
-    private static void deleteRecursively(Path directory) throws IOException {
-        if (directory == null || !Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) return;
-        try (Stream<Path> walk = Files.walk(directory)) {
-            List<Path> paths = walk.sorted(Comparator.reverseOrder()).collect(Collectors.toList());
-            IOException failure = null;
-            for (Path path : paths) {
-                try {
-                    Files.deleteIfExists(path);
-                } catch (IOException e) {
-                    if (failure == null) failure = e;
-                    else failure.addSuppressed(e);
+    private static TempPath tempDirectory(Path output, String prefix) throws IOException {
+        return new TempPath(Files.createTempDirectory(output.toAbsolutePath().getParent(), prefix));
+    }
+    private static final class TempPath implements Closeable {
+        final Path path;
+        private Process child;
+
+        TempPath(Path path) { this.path = path; }
+
+        void runChild(ProcessBuilder builder) throws IOException, InterruptedException {
+            child = builder.start();
+            check(child.waitFor(30, TimeUnit.SECONDS), "child timeout");
+            check(child.exitValue() == 0, "child exit " + child.exitValue());
+        }
+
+        @Override public void close() throws IOException {
+            boolean interrupted = Thread.interrupted();
+            try {
+                if (child != null && child.isAlive()) {
+                    child.destroyForcibly();
+                    // Repeated interrupts must not restart the termination budget.
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (child.isAlive()) {
+                        long remaining = deadline - System.nanoTime();
+                        if (remaining <= 0) throw new IOException("child still alive; retained " + path);
+                        try {
+                            if (child.waitFor(remaining, TimeUnit.NANOSECONDS)) break;
+                        } catch (InterruptedException retry) {
+                            interrupted = true;
+                        }
+                    }
                 }
+                deleteRecursively(path);
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt();
             }
-            if (failure != null) throw failure;
         }
     }
-    private static String escape(String value) { return value.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;"); }
+    private static void deleteRecursively(Path directory) throws IOException {
+        if (directory == null || !Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) return;
+        List<Path> paths;
+        try (Stream<Path> walk = Files.walk(directory)) {
+            paths = walk.sorted(Comparator.reverseOrder()).collect(Collectors.toList());
+        }
+        IOException failure = null;
+        for (Path path : paths) {
+            try {
+                Files.deleteIfExists(path);
+            } catch (IOException e) {
+                if (failure == null) failure = e;
+                else failure.addSuppressed(e);
+            }
+        }
+        if (failure != null) throw failure;
+    }
+    private static String escape(String value) {
+        StringBuilder xml = new StringBuilder(value.length());
+        for (int i = 0; i < value.length();) {
+            int c = value.codePointAt(i);
+            i += Character.charCount(c);
+            switch (c) {
+                case '&': xml.append("&amp;"); break;
+                case '<': xml.append("&lt;"); break;
+                case '>': xml.append("&gt;"); break;
+                case '"': xml.append("&quot;"); break;
+                case '\'': xml.append("&apos;"); break;
+                case '\t': case '\n': case '\r': xml.append("&#").append(c).append(';'); break;
+                default:
+                    // XML 1.0 excludes control characters and unpaired surrogates.
+                    if ((c >= 0x20 && c <= 0xd7ff) || (c >= 0xe000 && c <= 0xfffd) || c >= 0x10000) xml.appendCodePoint(c);
+                    else xml.append('\ufffd');
+            }
+        }
+        return xml.toString();
+    }
 }

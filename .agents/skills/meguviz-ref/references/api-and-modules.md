@@ -4,7 +4,7 @@
 
 ## 1. 制品与工具链要求
 
-统一 groupId：`io.github.jichuo1.meguviz`，当前源码版本 `1.2.3`（尚未发布；对 `1.0.0` / `1.2.0` 完全二进制兼容）。
+统一 groupId：`io.github.jichuo1.meguviz`，当前源码版本 `1.2.3`（尚未发布）。公开签名按三模块 API 基线核对；二进制兼容性验证限于 `0.1.0-SNAPSHOT` 与 `1.2.0` 冻结客户端覆盖的调用，未单独验证 `1.0.0` 客户端。
 
 | 制品 `artifactId` | 核心能力 | 编译/运行要求 | 第三方生产依赖 |
 | --- | --- | --- | --- |
@@ -35,7 +35,7 @@
   - `String closeFailureType()`（仅在排空后 Provider 关闭失败时记录异常类名）
 - **查询、绑定与导出**
   - `ResolutionResult resolve(QuerySpec query)`
-  - `RawResolution resolveRaw(QuerySpec query) throws IllegalAccessException`（不创建 binding、不写入 `resolve` 令牌缓存；开启 `Options.rawCache(true)` 时写入独立 `rawCacheMap`）
+  - `RawResolution resolveRaw(QuerySpec query) throws IllegalAccessException`（不创建 binding、不写入 `resolve` 令牌缓存；独立缓存默认关闭，1.2.3 起可用 `CodeScope.openWithOptions(loader, CodeScope.Options.defaults().withRawCache(true))` 开启，`rawCache()` 仅读取配置）
   - `MethodPlan bindMethod(ResolvedMember member) throws IllegalAccessException`
   - `MethodPlan bindMethod(QuerySpec query) throws IllegalAccessException`（等价于 `bindMethod(resolve(query).requireSingle())`）
   - `FieldPlan bindField(ResolvedMember member) throws IllegalAccessException` / `bindField(QuerySpec query)`
