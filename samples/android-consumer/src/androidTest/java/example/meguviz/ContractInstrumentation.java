@@ -97,6 +97,7 @@ public final class ContractInstrumentation extends Instrumentation {
             accessPolicies(); count++;
             bridgeMethods(); count++;
             inheritedMembers(); count++;
+            receiptSnapshots(); count++;
             hiddenApiParity(); count++;
             concurrentClose(); count++;
             result.putString("stream", "\nOK (" + count + " tests)\n");
@@ -189,6 +190,46 @@ public final class ContractInstrumentation extends Instrumentation {
             for (int i = 0; i < inherited.size(); i++) {
                 require(inherited.get(i).equals(scope.exportRaw(bound.members().get(i))), "inherited binding order");
             }
+        }
+    }
+    /** Exercise both result shapes against the retained fixture on the device's actual reflection order. */
+    private static void receiptSnapshots() throws Exception {
+        var fullQuery = QuerySpec.builder(Derived.class, MemberKind.METHOD).selection(Selection.ALL).build();
+        var limited = QuerySpec.builder(Derived.class, MemberKind.METHOD).selection(Selection.ALL).resultLimit(2).build();
+        List<MemberDescriptor> expected = new ArrayList<>();
+        List<MemberDescriptor> rawSnapshot;
+        List<MemberDescriptor> boundSnapshot;
+        try (CodeScope scope = CodeScope.open(Derived.class.getClassLoader())) {
+            var full = scope.resolveRaw(fullQuery);
+            require(full.status() == ResolutionStatus.ALL_MATCHES && full.members().size() > 2, "receipt fixture size");
+            for (int i = 0; i < 2; i++) expected.add(MemberDescriptor.from(full.members().get(i)));
+            require(!expected.get(0).equals(expected.get(1)), "distinct receipt descriptors");
+            var raw = scope.resolveRaw(limited);
+            require(raw.status() == ResolutionStatus.PARTIAL && !raw.receipt().coverage().complete(), "raw partial coverage");
+            require(raw.members().size() == 2 && Long.valueOf(0).equals(scope.diagnostics().get("bindings")), "raw partial ownership");
+            var bound = scope.resolve(limited);
+            require(bound.status() == ResolutionStatus.PARTIAL && !bound.receipt().coverage().complete(), "bound partial coverage");
+            require(bound.members().size() == 2, "bound partial member count");
+            for (int i = 0; i < 2; i++) {
+                require(full.members().get(i).equals(raw.members().get(i)), "raw partial order");
+                require(raw.members().get(i).equals(scope.exportRaw(bound.members().get(i))), "bound partial order");
+            }
+            rawSnapshot = raw.receipt().descriptors();
+            boundSnapshot = bound.receipt().descriptors();
+            require(expected.equals(rawSnapshot) && expected.equals(boundSnapshot), "ordered receipt descriptors");
+            scope.advanceCodeEpoch("receipt fixture reset");
+            require(expected.equals(rawSnapshot) && expected.equals(boundSnapshot), "receipt survives epoch change");
+        }
+        for (List<MemberDescriptor> snapshot : Arrays.asList(rawSnapshot, boundSnapshot)) {
+            require(expected.equals(snapshot), "receipt survives close");
+            boolean rejected = false;
+            try { snapshot.set(0, expected.get(1)); }
+            catch (UnsupportedOperationException immutable) { rejected = true; }
+            require(rejected && expected.equals(snapshot), "receipt rejects replacement");
+            rejected = false;
+            try { snapshot.subList(0, 1).clear(); }
+            catch (UnsupportedOperationException immutable) { rejected = true; }
+            require(rejected && expected.equals(snapshot), "receipt rejects sublist mutation");
         }
     }
     /** The library must see exactly what platform reflection shows this app, never more. */

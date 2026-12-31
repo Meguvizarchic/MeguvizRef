@@ -312,7 +312,7 @@ jobs:
             adb install -r -t samples/android-consumer/build/outputs/apk/androidTest/release/android-consumer-release-androidTest.apk
             adb shell getprop ro.build.fingerprint
             adb shell am instrument -w -r example.meguviz.test/example.meguviz.ContractInstrumentation | tee device-contracts.log
-            grep -E '^OK \([0-9]+ tests\)' device-contracts.log
+            grep -E '^OK \(15 tests\)[[:space:]]*$' device-contracts.log
   verify-windows:
     runs-on: windows-latest
     timeout-minutes: 20
