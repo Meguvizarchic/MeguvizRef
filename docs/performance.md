@@ -103,6 +103,28 @@ bash gradlew -Pmeguviz.benchmarks=true :benchmark-jvm:jmh \
 
 此次对照测量完整 `resolveRaw` 路径，不把结果解释为单独复制耗时、令牌路径收益、ART 或消费方端到端收益。
 
+#### 2026-12-31 实测结果：未通过，撤回生产改动
+
+[CI #52916689313](https://github.com/Meguvizarchic/MeguvizRef/actions/runs/52916689313)，候选为 `e67151aa633f4c400455433c2102706d34d43811`。Linux x86-64，AMD EPYC 7763，Temurin 17.0.21.1+2。五份基准输入摘要一致，四份原始 JSON 共 28 格、84 个独立 JVM fork、420 次计时和 420 次分配测量。重新计算的 14 行结果与远端报告一致。
+
+下表保留两个执行顺序，耗时为 ns/op，分配变化为候选减基线的 B/op。百分比按原始未舍入数据计算。
+
+| 负载 | 基线耗时 | 候选耗时 | 耗时变化 | 分配变化 | 判定 |
+|---|---:|---:|---:|---:|---|
+| `wholeTableRawFreshScope` | 30226.80 / 30199.10 | 29001.43 / 29643.49 | −4.054% / −1.840% | −640.01 / −640.00 | 满足 |
+| `wholeTableRawSharedScope` | 5543.03 / 5591.71 | 6229.00 / 6016.32 | +12.375% / +7.594% | −640.00 / −640.00 | 未满足 |
+| `rawScopeOpenClose` | 24.79 / 24.60 | 24.19 / 24.25 | −2.422% / −1.429% | 约 0 / 约 0 | 对照 |
+| `bridgeAllRawFreshScope` | 4900.99 / 5051.32 | 4927.30 / 4971.47 | +0.537% / −1.581% | −32.00 / −32.00 | 耗时方向不一致 |
+| `sessionEightQueriesRaw` | 12181.45 / 12105.23 | 12156.60 / 12075.64 | −0.204% / −0.245% | 约 0 / +37.33 | 单序分配增加 |
+| `exactReferenceFreshTypesRaw` | 1836.99 / 1893.23 | 1783.27 / 1845.14 | −2.925% / −2.540% | 约 0 / 约 0 | 对照 |
+| `exactReferenceWarmTypesRaw` | 731.20 / 740.22 | 705.58 / 730.20 | −3.504% / −1.353% | 约 0 / 约 0 | 对照 |
+
+描述符投影视图减少了中间列表分配。两种整表负载均达到每次至少减少 512 B 的要求，但重复枚举两序耗时分别增加约 12.38% 和 7.59%，超过预设的 5% 上限。两个顺序中候选各 fork 的最低平均耗时均高于同序基线各 fork 的最高平均耗时。现有测量没有独立分离迭代器、索引访问、快照写入及编译优化的贡献，不对具体原因作确定性归因。
+
+该次 CI 的七个任务均成功。Linux 与 Windows 主机分别记录核心合同 236 项、合同及消费者汇总 271 项；36 组变异出现明确合同失败，无超时和编译错误；jcstress 48/48，Android API 27 和 37.2 各 14 组通过。这些功能性结果未改变性能判定。
+
+撤回 `CodeScope` 与 `ResolutionReceipt` 的本轮生产改动，保留新增的三项 JVM 回归合同及测量记录。生产源码恢复到 `610c731`，继续保留此前通过的类型缓存和成员表去重优化。本次实验的分配收益不计入最终版本。两次远端实验使用不同处理器，不能跨实验直接比较绝对耗时或相乘局部倍率。
+
 ### jcstress
 
 `stress-jvm/` 是可选的 [jcstress](https://github.com/openjdk/jcstress) 0.16 模块（Maven Central 上的最新版本），同样只在显式开启时纳入构建，不参与 `verifyHost`；CI 以独立任务运行下面的快速模式：
@@ -128,7 +150,9 @@ bash gradlew -Pmeguviz.jcstress=true :stress-jvm:jcstress "-Pjcstress.args=-m qu
 
 ### 变异检查
 
-`tools/mutation_check.py` 把 ref-core 源码复制到 `build/mutation/<变体>/`，逐个应用一个"看起来合理但错误"的实现变体，再运行合同测试（默认）或 jcstress（`--jcstress`，需先执行 `bash gradlew -Pmeguviz.jcstress=true :stress-jvm:jcstressClasspath`）。未改动的对照必须通过，每个变体都必须失败：
+默认合同模式要求每个变体的测试总数与未修改的对照组一致。jcstress 模式按变体选择不同的测试集合，分别核对各自的计划数与完成数；存在 soft errs 或 hard errs 时判为无效结果。
+
+`tools/mutation_check.py` 把 ref-core 源码复制到 `build/mutation/<变体>/`，逐个应用一个"看起来合理但错误"的实现变体，再运行合同测试（默认）或 jcstress（`--jcstress`，需先执行 `bash gradlew -Pmeguviz.jcstress=true :stress-jvm:jcstressClasspath`）。未改动的对照必须通过，每个变体都必须有明确的测试失败证据。超时、编译失败、报告缺失、计数不一致或无测试失败记录的进程异常均不能计为捕获。`skip-final-resolver-clear` 还要求对应的末次排空清理合同失败。历史测量按当时的脚本记录，未据新规则重新运行的结果不作追认。
 
 ```sh
 python3 tools/mutation_check.py

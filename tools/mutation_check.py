@@ -10,7 +10,8 @@
 
 Each mutation is a plausible broken variant of ref-core's CodeScope, ReflectionResolver or TypeDescriptor. The script copies ref-core sources and the test
 fixtures to build/mutation/<id>/, applies one textual mutation, compiles with javac --release 17 and runs
-CoreContractTest. A mutation is "caught" when the contract run fails. The unmutated control must pass.
+CoreContractTest. A mutation is caught only by a reported test failure. Timeouts, incomplete reports and
+failed processes without test evidence do not qualify. The unmutated control must pass.
 
     python3 tools/mutation_check.py [--only id,id] [--timeout seconds]
 
@@ -119,6 +120,9 @@ MUTATIONS = [
      "public String identity() { synchronized (lock) { return currentIdentity(); } }", "public String identity() { return currentIdentity(); }", SCOPE, None),
     ("current-ignores-resolver", "a resolution that raced a wrapped epoch is still published",
      " && resolver == context.resolver; }", "; }", SCOPE, None),
+    ("skip-final-resolver-clear", "the last in-flight release leaves caches repopulated after close",
+     "                state = State.CLOSED; retired = providers; providers = null;\n                if (resolver != null) resolver.clear();",
+     "                state = State.CLOSED; retired = providers; providers = null;", SCOPE, None),
     ("abandoned-flight-kept", "a flight whose cleanup failed keeps blocking its key",
      "if (flight != null && flight.discard()) { flights.remove(key); flight = null; }", "", COORDINATOR, None),
     ("abandoned-flight-fills-capacity", "abandoned flights keep counting against the capacity",
@@ -175,6 +179,40 @@ def prepare(name, edits):
     return target
 
 
+def contract_status(code, log):
+    if code is None:
+        return "timeout"
+    totals = re.findall(r"^TESTS=(\d+) FAILURES=(\d+)\s*$", log, re.M)
+    if len(totals) != 1:
+        return "no-results"
+    tests, failures = map(int, totals[0])
+    passed = len(re.findall(r"^PASS \S+", log, re.M))
+    failed = len(re.findall(r"^FAIL \S+", log, re.M))
+    if tests <= 0 or tests != passed + failed or failures != failed:
+        return "incomplete-results"
+    if code == 0 and failures == 0:
+        return "passed"
+    if code == 1 and failures > 0:
+        return "failed"
+    return "process-error"
+
+
+def jcstress_status(code, log):
+    if code is None:
+        return "timeout"
+    totals = re.findall(r"Results: (\d+) planned; (\d+) passed, (\d+) failed, (\d+) soft errs, (\d+) hard errs", log)
+    if not totals:
+        return "no-results"
+    planned, passed, failed, soft, hard = map(int, totals[-1])
+    if planned <= 0 or soft or hard or passed + failed != planned:
+        return "incomplete-results"
+    if code not in (0, 1):
+        return "process-error"
+    if failed > 0:
+        return "failed"
+    return "passed" if code == 0 else "process-error"
+
+
 def check_jcstress(name, edits, timeout, extra, tests):
     root = prepare(name, edits)
     classpath_file = ROOT / "stress-jvm/build/jcstress-classpath.txt"
@@ -186,12 +224,7 @@ def check_jcstress(name, edits, timeout, extra, tests):
     classpath = os.pathsep.join([str(out / "main"), classpath_file.read_text(encoding="utf-8").strip()])
     work = root / "jcstress"; work.mkdir()
     code, log, seconds = run(["java", "-cp", classpath, "org.openjdk.jcstress.Main", "-r", str(work / "report"), *shlex.split(extra), "-t", tests], work, timeout)
-    if code is None: return "timeout", log, seconds
-    totals = re.findall(r"Results: (\d+) planned; (\d+) passed, (\d+) failed", log)
-    if not totals or int(totals[-1][0]) <= 0:
-        return "no-results", log, seconds
-    failed = int(totals[-1][2])
-    return ("failed" if code != 0 or failed else "passed"), log, seconds
+    return jcstress_status(code, log), log, seconds
 
 
 def check(name, edits, timeout):
@@ -205,8 +238,7 @@ def check(name, edits, timeout):
     if code != 0: return "compile-error", log, 0.0
     code, log, seconds = run(["java", "-cp", os.pathsep.join([str(out / "main"), str(out / "test")]),
                               "io.github.jichuo1.meguviz.ref.CoreContractTest"], root, timeout)
-    if code is None: return "timeout", log, seconds
-    return ("passed" if code == 0 else "failed"), log, seconds
+    return contract_status(code, log), log, seconds
 
 
 def has_jcstress_target(entry):
@@ -223,6 +255,8 @@ def main():
     parser.add_argument("--jcstress", action="store_true")
     parser.add_argument("--jcstress-args", default="-m quick -jvmArgs -Xmx1g -sc false")
     args = parser.parse_args()
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
     def runner(name, edits, timeout, tests="AdmissionStress|MemoStress"):
         return check_jcstress(name, edits, timeout, args.jcstress_args, tests) if args.jcstress else check(name, edits, timeout)
     by_id = {m[0]: m for m in MUTATIONS}
@@ -251,6 +285,8 @@ def main():
     print(f"control: {status} ({seconds:.0f}s)")
     if status != "passed":
         print(log[-4000:]); return 1
+    # Contract variants run the same suite. jcstress variants select different test filters.
+    control_tests = None if args.jcstress else int(re.search(r"^TESTS=(\d+) FAILURES=", log, re.M).group(1))
     caught = True
     for name in selected:
         parts = [by_id[part] for part in GROUPS.get(name, [name])]
@@ -262,8 +298,18 @@ def main():
         summary = re.findall(r"TESTS=\d+ FAILURES=\d+|Results: \d+ planned; \d+ passed, \d+ failed", log)
         print(f"{name}: {status} ({seconds:.0f}s) {summary[-1] if summary else ''} {by_id[name][1]}")
         for test in failed: print(f"    FAIL {test}")
-        caught &= status in ("failed", "timeout")
-    print("all mutations caught" if caught else "some mutations survived")
+        detected = status == "failed"
+        if detected and control_tests is not None:
+            reported = int(re.search(r"^TESTS=(\d+) FAILURES=", log, re.M).group(1))
+            if reported != control_tests:
+                print(f"    Contract count differs from control: {reported} != {control_tests}")
+                detected = False
+        if name == "skip-final-resolver-clear" and not args.jcstress:
+            detected &= "final-drain-clears-late-provider-caches" in failed
+        if not detected:
+            print(f"    NOT CONFIRMED: {name} ({status})")
+        caught &= detected
+    print("all mutations caught" if caught else "some mutations survived or lack valid failure evidence")
     return 0 if caught else 1
 
 

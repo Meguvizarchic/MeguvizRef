@@ -1023,9 +1023,10 @@ public final class CoreContractTest {
             Provider provider = new Provider("p", ""); provider.entered = new CountDownLatch(1); provider.exit = new CountDownLatch(1); CodeScope scope = providerScope(provider); ExecutorService executor = Executors.newFixedThreadPool(2);
             try {
                 Future<ResolutionResult> owner = executor.submit(() -> scope.resolve(providerQuery())); await(provider.entered);
+                Thread waiterThread = executor.submit(Thread::currentThread).get(2, TimeUnit.SECONDS);
                 Future<ResolutionResult> waiter = executor.submit(() -> scope.resolve(providerQuery()));
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2); while (scope.diagnostics().get("inFlight") < 2 && System.nanoTime() < deadline) Thread.yield();
-                check(scope.diagnostics().get("inFlight") == 2, "waiter entered"); scope.close(); eq(ResolutionStatus.STALE, waiter.get(1,TimeUnit.SECONDS).status()); eq(0,provider.closes.get());
+                awaitScopeWaiter(scope, waiterThread);
+                scope.close(); eq(ResolutionStatus.STALE, waiter.get(1,TimeUnit.SECONDS).status()); eq(0,provider.closes.get());
                 provider.exit.countDown(); eq(ResolutionStatus.STALE,owner.get(3,TimeUnit.SECONDS).status()); eq(1,provider.closes.get());
             } finally { provider.exit.countDown(); scope.close(); executor.shutdownNow(); }
         });
@@ -1960,26 +1961,38 @@ public final class CoreContractTest {
             RawResolution stale = scope.resolveRaw(QuerySpec.method(Target.class, "zero"));
             eq(ResolutionStatus.STALE, stale.status()); eq("scope_closed", stale.receipt().reason()); check(stale.members().isEmpty(), "no members");
         });
-        test("resolve-raw-provider-single-flight-and-drain", () -> {
+        test("resolve-raw-provider-single-flight", () -> {
             Provider provider = new Provider("p", ""); provider.entered = new CountDownLatch(1); provider.exit = new CountDownLatch(1);
             CodeScope scope = providerScope(provider); ExecutorService executor = Executors.newFixedThreadPool(2);
             try {
                 Future<RawResolution> owner = executor.submit(() -> scope.resolveRaw(providerQuery())); await(provider.entered);
+                Thread waiterThread = executor.submit(Thread::currentThread).get(2, TimeUnit.SECONDS);
                 Future<RawResolution> waiter = executor.submit(() -> scope.resolveRaw(providerQuery()));
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2); while (scope.diagnostics().get("inFlight") < 2 && System.nanoTime() < deadline) Thread.yield();
-                eq(2L, scope.diagnostics().get("inFlight")); provider.exit.countDown();
+                awaitScopeWaiter(scope, waiterThread);
+                provider.exit.countDown();
                 RawResolution first = owner.get(3, TimeUnit.SECONDS), second = waiter.get(3, TimeUnit.SECONDS);
                 eq(ResolutionStatus.RESOLVED, first.status()); check(first == second, "shared flight"); eq(1, provider.discoveries.get());
                 eq(Target.class.getDeclaredMethod("zero"), first.members().get(0)); eq(0L, scope.diagnostics().get("bindings"));
             } finally { provider.exit.countDown(); scope.close(); executor.shutdownNow(); }
+        });
+        test("final-drain-clears-late-provider-caches", () -> {
             Provider blocking = new Provider("p", ""); blocking.entered = new CountDownLatch(1); blocking.exit = new CountDownLatch(1);
             CodeScope closing = providerScope(blocking); ExecutorService single = Executors.newSingleThreadExecutor();
             try {
                 Future<RawResolution> inFlight = single.submit(() -> closing.resolveRaw(providerQuery())); await(blocking.entered);
                 closing.close(); eq(CodeScope.State.RETIRING, closing.state()); eq(0, blocking.closes.get());
+                eq(0L, closing.diagnostics().get("parameterReads"));
+                eq(null, loadedTypes(closing));
                 blocking.exit.countDown(); RawResolution late = inFlight.get(3, TimeUnit.SECONDS);
                 eq(ResolutionStatus.STALE, late.status()); eq("scope_invalidated", late.receipt().reason()); check(late.members().isEmpty(), "no members after close");
                 eq(1, blocking.closes.get()); eq(CodeScope.State.CLOSED, closing.state());
+                // The provider resumed after close's initial clear. Its candidate was actually inspected,
+                // but the final release must clear the schema and type caches it populated again.
+                Map<String, Long> drained = closing.diagnostics();
+                check(drained.get("parameterReads") > 0, "late provider candidate reached schema creation");
+                eq(0L, drained.get("inFlight"));
+                eq(0L, drained.get("schemas"));
+                eq(null, loadedTypes(closing));
             } finally { blocking.exit.countDown(); closing.close(); single.shutdownNow(); }
         });
     }
