@@ -96,6 +96,15 @@ public class RawResolveBenchmark {
         return state.scope.resolveRaw(WHOLE_TABLE);
     }
 
+    /** Combined cost of first enumeration and schema construction on the second read, including scope lifetime. */
+    @Benchmark
+    public int wholeTableRawFirstTwoReads() throws Exception {
+        try (CodeScope scope = CodeScope.openWithOptions(LOADER, NO_RAW_CACHE)) {
+            int first = scope.resolveRaw(WHOLE_TABLE).members().size();
+            return first + scope.resolveRaw(WHOLE_TABLE).members().size();
+        }
+    }
+
     @Benchmark
     public int bridgeAllRawFreshScope() throws Exception {
         int total = 0;

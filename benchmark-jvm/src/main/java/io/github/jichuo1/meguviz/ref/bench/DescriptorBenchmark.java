@@ -14,6 +14,7 @@ import io.github.jichuo1.meguviz.ref.api.descriptor.TypeDescriptor;
 import io.github.jichuo1.meguviz.ref.api.query.QuerySpec;
 import io.github.jichuo1.meguviz.ref.api.query.Selection;
 import io.github.jichuo1.meguviz.ref.runtime.resolve.MethodSchema;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.concurrent.TimeUnit;
 import org.openjdk.jmh.annotations.*;
@@ -23,7 +24,8 @@ import org.openjdk.jmh.annotations.*;
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
 @State(Scope.Benchmark)
 public class DescriptorBenchmark {
-    Method threeInts, oneString;
+    Method threeInts, oneString, zero;
+    Constructor<WideTarget> zeroConstructor;
     MemberDescriptor descriptor;
     QuerySpec query;
     final TypeDescriptor stringType = TypeDescriptor.of("Ljava/lang/String;");
@@ -33,6 +35,14 @@ public class DescriptorBenchmark {
     public void setUp() throws Exception {
         threeInts = WideTarget.class.getMethod("m003", int.class, int.class, int.class);
         oneString = WideTarget.class.getMethod("pick", String.class);
+        zero = WideTarget.class.getDeclaredMethod("m000");
+        zeroConstructor = WideTarget.class.getDeclaredConstructor();
+        String owner = WideTarget.class.getName();
+        if (!MemberDescriptor.method(owner, "m000", "I").equals(MemberDescriptor.from(zero))
+                || !MemberDescriptor.constructor(owner).equals(MemberDescriptor.from(zeroConstructor))
+                || !MemberDescriptor.from(zero).equals(new MethodSchema(zero).descriptor())) {
+            throw new AssertionError("zero-parameter descriptor fixture");
+        }
         descriptor = MemberDescriptor.from(oneString);
         query = QuerySpec.builder(WideTarget.class, MemberKind.METHOD).name("pick").selection(Selection.ALL)
                 .resultLimit(4096).bridge(false).synthetic(false).parameterCount(1).build();
@@ -40,6 +50,15 @@ public class DescriptorBenchmark {
 
     @Benchmark
     public MethodSchema methodSchemaThreeInts() { return new MethodSchema(threeInts); }
+
+    @Benchmark
+    public MethodSchema methodSchemaZero() { return new MethodSchema(zero); }
+
+    @Benchmark
+    public MemberDescriptor descriptorFromZero() { return MemberDescriptor.from(zero); }
+
+    @Benchmark
+    public MemberDescriptor descriptorFromZeroConstructor() { return MemberDescriptor.from(zeroConstructor); }
 
     @Benchmark
     public MethodSchema methodSchemaOneString() { return new MethodSchema(oneString); }

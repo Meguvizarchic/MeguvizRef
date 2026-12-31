@@ -53,7 +53,7 @@ bash gradlew -Pmeguviz.benchmarks=true :benchmark-jvm:jmh \
 
 ### 类型缓存与声明表枚举：同机 A/B 对照
 
-在 GitHub Actions 的 `CI` 工作流中手动开启 `ref_lookup_ab`，默认关闭。基线 A 固定为 `00d4f2bf15179d9cbce1a6e4b46b61aabbd0bdfc`，候选 B 为触发工作流的提交。两份源码分别检出，仅将候选的 `RawResolveBenchmark.java` 和 `ResolveBenchmark.java` 复制到基线的基准模块，核对整个基准模块与构建输入后再运行。基线的 `ref-core` 生产源码保持原样。
+在 GitHub Actions 的 `CI` 工作流中手动开启 `ref_lookup_ab`，默认关闭。基线 A 固定为 `00d4f2bf15179d9cbce1a6e4b46b61aabbd0bdfc`，候选 B 为触发工作流的提交。两份源码分别检出，原实验同步候选的 `RawResolveBenchmark.java` 和 `ResolveBenchmark.java`；加入零参数实验后，工作流还同步 `DescriptorBenchmark.java`。运行前核对整个基准模块与构建输入。基线的 `ref-core` 生产源码保持原样。
 
 同一 Linux runner、Temurin 17、JMH 1.37，执行顺序 A1、B1、B2、A2。每个负载每轮 3 个独立 JVM fork，单线程，每个 fork 预热 3 次、测量 5 次，每次 1 秒，启用 GC profiler。保留四份 JSON、版本与夹具摘要、两序对照表。7 个负载共 28 个结果格、420 次计时迭代。每个顺序分别汇报 A/B 耗时倍率和 B−A 的 B/op 差值。
 
@@ -124,6 +124,34 @@ bash gradlew -Pmeguviz.benchmarks=true :benchmark-jvm:jmh \
 该次 CI 的七个任务均成功。Linux 与 Windows 主机分别记录核心合同 236 项、合同及消费者汇总 271 项；36 组变异出现明确合同失败，无超时和编译错误；jcstress 48/48，Android API 27 和 37.2 各 14 组通过。这些功能性结果未改变性能判定。
 
 撤回 `CodeScope` 与 `ResolutionReceipt` 的本轮生产改动，保留新增的三项 JVM 回归合同及测量记录。生产源码恢复到 `610c731`，继续保留此前通过的类型缓存和成员表去重优化。本次实验的分配收益不计入最终版本。两次远端实验使用不同处理器，不能跨实验直接比较绝对耗时或相乘局部倍率。
+
+### 零参数描述符：独立增量实验
+
+手动开启 `ref_zero_ab`，与 `ref_lookup_ab`、`ref_receipt_ab` 互斥。基线固定为 `533e2d6783d4340672e06cd149e95cfd6369486b`。本实验只评估零参数成员描述符的构造成本，不计入此前的类型缓存、成员表去重或消费侧作用域复用收益。基线和候选使用完全相同的基准夹具，生产源码分别保留。沿用同机 A1/B1/B2/A2、JDK 17、JMH 1.37、3 个 fork、3 次预热、5 次测量及 GC profiler。
+
+| 负载 | 测量边界 |
+|---|---|
+| `descriptorFromZero` | 已取得的零参方法构造描述符 |
+| `descriptorFromZeroConstructor` | 已取得的零参构造器构造描述符 |
+| `methodSchemaZero` | 零参方法的完整 schema 构造 |
+| `descriptorFromOneString` | 一项引用类型参数的描述符，对照额外分支成本 |
+| `methodSchemaThreeInts` | 三项原始类型参数的 schema，对照带参路径 |
+| `wholeTableRawFreshScope` | 创建作用域、首次整表枚举和关闭 |
+| `wholeTableRawFirstTwoReads` | 同一新作用域连续两次整表枚举及关闭，包含第二次建立 schema 的成本 |
+| `wholeTableRawSharedScope` | 成员表和 schema 均已预热，关闭原始结果缓存 |
+
+取数前固定判据。每个负载、每个顺序同时报告 JMH 总体均值，以及分别计算三个独立 fork 均值后取得的中位数。两个顺序分别验收，不合并结果。
+
+1. 前两项为主负载，各自在两个顺序中均须满足以下任一条件：分配均值和 fork 中位数均至少减少 8 B/op；或耗时均值和 fork 中位数均至少降低 5%，且分配均值和 fork 中位数的增量均不超过 0.5 B/op。
+2. 任一负载任一顺序的耗时均值增加超过 5% 时，不接受本轮候选。恰好增加 5% 不触发该拒绝条件。
+3. `descriptorFromOneString` 或 `methodSchemaThreeInts` 任一带参对照在两个顺序中分配均值均增加超过 8 B/op 时，不接受本轮候选。
+4. 门槛比较使用 JSON 原始十进制数值，百分比通过交叉相乘判断；汇总展示时才舍入。原始样本与 JMH 汇总分数的一致性校验单独保留相对误差容限，不用于放宽性能门槛。
+
+上述规则在首次取数前经独立复审补充了十进制边界和耗时中位数要求，避免单个异常 fork 决定收益结论。完整披露两个顺序和未达标项。
+
+功能检查须保持方法、构造器、字段描述符及签名、参数顺序、不可变性、原始成员引用身份和异常合同。连续两次枚举的结果是组合成本，不通过扣减独立基准推算第二次枚举的精确耗时。源码中的数组读取次数不等于运行时实际分配次数。主机数据不作为 Android ART 或 BIL 生产收益证明。
+
+实验状态：待测。尚未认定新增性能收益。
 
 ### jcstress
 

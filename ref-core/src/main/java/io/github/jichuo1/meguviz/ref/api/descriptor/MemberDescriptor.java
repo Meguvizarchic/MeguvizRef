@@ -71,17 +71,19 @@ public final class MemberDescriptor {
         if (member instanceof Field) return new MemberDescriptor(MemberKind.FIELD, member.getDeclaringClass().getName(), member.getName(), TypeDescriptor.fromClass(((Field) member).getType()), EMPTY_PARAMETERS);
         if (!(member instanceof Method) && !(member instanceof Constructor<?>)) throw new IllegalArgumentException("unsupported member type: " + member.getClass().getName());
         String owner = member.getDeclaringClass().getName();
-        Class<?>[] params = member instanceof Method ? ((Method) member).getParameterTypes() : ((Constructor<?>) member).getParameterTypes();
-        List<TypeDescriptor> values;
-        if (params.length == 0) values = EMPTY_PARAMETERS;
-        else if (params.length == 1) values = Collections.singletonList(TypeDescriptor.fromClass(params[0]));
-        else {
-            values = new ArrayList<>(params.length);
-            for (Class<?> param : params) values.add(TypeDescriptor.fromClass(param));
-        }
+        List<TypeDescriptor> values = parameterDescriptors((Executable) member);
         return member instanceof Method
                 ? new MemberDescriptor(MemberKind.METHOD, owner, member.getName(), TypeDescriptor.fromClass(((Method) member).getReturnType()), values)
                 : new MemberDescriptor(MemberKind.CONSTRUCTOR, owner, "<init>", TypeDescriptor.fromClass(void.class), values);
+    }
+    private static List<TypeDescriptor> parameterDescriptors(Executable executable) {
+        // Avoid requesting a defensive parameter array when there are no formal parameters.
+        if (executable.getParameterCount() == 0) return EMPTY_PARAMETERS;
+        Class<?>[] params = executable.getParameterTypes();
+        if (params.length == 1) return Collections.singletonList(TypeDescriptor.fromClass(params[0]));
+        List<TypeDescriptor> values = new ArrayList<>(params.length);
+        for (Class<?> param : params) values.add(TypeDescriptor.fromClass(param));
+        return values;
     }
     public MemberKind kind() { return kind; }
     public String owner() { return owner; }

@@ -17,6 +17,11 @@ on:
         type: boolean
         required: false
         default: false
+      ref_zero_ab:
+        description: Compare zero-parameter descriptor construction against the fixed pre-experiment revision
+        type: boolean
+        required: false
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -25,14 +30,15 @@ concurrency:
 jobs:
   ref-lookup-ab:
     name: JVM reflection lookup A/B (fixed baseline)
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.ref_lookup_ab || inputs.ref_receipt_ab) }}
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.ref_lookup_ab || inputs.ref_receipt_ab || inputs.ref_zero_ab) }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      BASE_SHA: ${{ inputs.ref_receipt_ab && '610c731334b8b4b8d50a7d3bf1da490e8bab2c3c' || '00d4f2bf15179d9cbce1a6e4b46b61aabbd0bdfc' }}
+      BASE_SHA: ${{ inputs.ref_zero_ab && '533e2d6783d4340672e06cd149e95cfd6369486b' || inputs.ref_receipt_ab && '610c731334b8b4b8d50a7d3bf1da490e8bab2c3c' || '00d4f2bf15179d9cbce1a6e4b46b61aabbd0bdfc' }}
+      ZERO_AB: ${{ inputs.ref_zero_ab && 'true' || 'false' }}
     steps:
       - name: Require a single comparison baseline
-        if: ${{ inputs.ref_lookup_ab && inputs.ref_receipt_ab }}
+        if: ${{ (inputs.ref_lookup_ab && inputs.ref_receipt_ab) || (inputs.ref_zero_ab && (inputs.ref_lookup_ab || inputs.ref_receipt_ab)) }}
         run: exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -58,15 +64,18 @@ jobs:
           test "$(git -C base rev-parse HEAD)" = "$BASE_SHA"
           test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
           bench=benchmark-jvm/src/main/java/io/github/jichuo1/meguviz/ref/bench
-          for file in RawResolveBenchmark.java ResolveBenchmark.java; do
+          for file in RawResolveBenchmark.java ResolveBenchmark.java DescriptorBenchmark.java; do
             cp "candidate/$bench/$file" "base/$bench/$file"
           done
           diff -qr base/benchmark-jvm candidate/benchmark-jvm
-          # Both historical revisions predate the Central opt-in and task-order fix.
-          # Pin both scripts before sharing the reviewed build logic across the two checkouts.
-          echo '9c30f15b8266c98d7def0513c62d7c35db142700301649c922b23fee18fc78ef  base/build.gradle.kts' | sha256sum -c -
+          # The two older baselines predate the Central opt-in and task-order fix.
           echo '86a7179fc3c496aed2d44acb3ed4de6935a262e6565929dbd787127e7f72b23d  candidate/build.gradle.kts' | sha256sum -c -
-          cp candidate/build.gradle.kts base/build.gradle.kts
+          if [[ "$ZERO_AB" == true ]]; then
+            cmp base/build.gradle.kts candidate/build.gradle.kts
+          else
+            echo '9c30f15b8266c98d7def0513c62d7c35db142700301649c922b23fee18fc78ef  base/build.gradle.kts' | sha256sum -c -
+            cp candidate/build.gradle.kts base/build.gradle.kts
+          fi
           for file in build.gradle.kts settings.gradle.kts gradle.properties ref-core/build.gradle.kts gradle/wrapper/gradle-wrapper.properties gradle/wrapper/gradle-wrapper.jar; do
             cmp "base/$file" "candidate/$file"
           done
@@ -79,7 +88,7 @@ jobs:
             java -version 2>&1
             uname -sm
             lscpu | grep -E '^(Architecture|CPU\(s\)|Model name):'
-            sha256sum candidate/"$bench"/{RawResolveBenchmark,ResolveBenchmark,WideTarget}.java
+            sha256sum candidate/"$bench"/{RawResolveBenchmark,ResolveBenchmark,DescriptorBenchmark,WideTarget}.java
             sha256sum candidate/benchmark-jvm/{build.gradle.kts,gradle.lockfile}
             sha256sum candidate/build.gradle.kts
           } | tee results/revisions.txt
@@ -88,6 +97,9 @@ jobs:
         run: |
           set -euo pipefail
           include='^io[.]github[.]jichuo1[.]meguviz[.]ref[.]bench[.](RawResolveBenchmark[.](wholeTableRawFreshScope|wholeTableRawSharedScope|rawScopeOpenClose|bridgeAllRawFreshScope|sessionEightQueriesRaw)|ResolveBenchmark[.](exactReferenceFreshTypesRaw|exactReferenceWarmTypesRaw))$'
+          if [[ "$ZERO_AB" == true ]]; then
+            include='^io[.]github[.]jichuo1[.]meguviz[.]ref[.]bench[.](DescriptorBenchmark[.](descriptorFromZero|descriptorFromZeroConstructor|methodSchemaZero|descriptorFromOneString|methodSchemaThreeInts)|RawResolveBenchmark[.](wholeTableRawFreshScope|wholeTableRawFirstTwoReads|wholeTableRawSharedScope))$'
+          fi
           args='-f 3 -t 1 -wi 3 -i 5 -w 1s -r 1s -prof gc -foe true'
           printf '%s\n' "$include" "$args" >> results/revisions.txt
           for arm in base candidate; do
@@ -103,14 +115,29 @@ jobs:
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          import json, math, os, statistics
+          from decimal import Decimal, getcontext
+          import json, os, statistics
+          # Preserve decimal JSON values through threshold comparisons and fork means.
+          getcontext().prec = 768
+          def measurement(value, positive):
+              if type(value) not in (int, Decimal):
+                  raise ValueError('Expected a numeric JMH measurement')
+              value = Decimal(value)
+              if not value.is_finite() or value < 0 or (positive and not value):
+                  raise ValueError('Invalid JMH measurement')
+              return value
           root = Path('results')
           names = ('wholeTableRawFreshScope', 'wholeTableRawSharedScope', 'rawScopeOpenClose',
                    'bridgeAllRawFreshScope', 'sessionEightQueriesRaw', 'exactReferenceFreshTypesRaw', 'exactReferenceWarmTypesRaw')
+          zero_ab = os.environ['ZERO_AB'] == 'true'
+          if zero_ab:
+              names = ('descriptorFromZero', 'descriptorFromZeroConstructor', 'methodSchemaZero',
+                       'descriptorFromOneString', 'methodSchemaThreeInts', 'wholeTableRawFreshScope',
+                       'wholeTableRawFirstTwoReads', 'wholeTableRawSharedScope')
           data = {}
           runtime = None
           for label in ('base-1', 'candidate-1', 'candidate-2', 'base-2'):
-              rows = json.loads((root / (label + '.json')).read_text(encoding='utf-8'))
+              rows = json.loads((root / (label + '.json')).read_text(encoding='utf-8'), parse_float=Decimal)
               cells = {}
               for row in rows:
                   name = row['benchmark'].rsplit('.', 1)[-1]
@@ -128,33 +155,63 @@ jobs:
                   alloc = row['secondaryMetrics']['gc.alloc.rate.norm']
                   if time['scoreUnit'] != 'ns/op' or alloc['scoreUnit'] != 'B/op':
                       raise ValueError(f'{label}/{name}: unexpected units')
+                  metrics = []
                   for metric, kind in ((time, 'time'), (alloc, 'allocation')):
                       samples = metric['rawData']
-                      if len(samples) != 3 or any(len(fork) != 5 for fork in samples):
+                      if not isinstance(samples, list) or len(samples) != 3 or any(not isinstance(fork, list) or len(fork) != 5 for fork in samples):
                           raise ValueError(f'{label}/{name}: incomplete {kind} samples')
-                      values = [x for fork in samples for x in fork]
-                      if not all(type(x) in (float, int) and math.isfinite(x) and (x > 0 if kind == 'time' else x >= 0) for x in values):
-                          raise ValueError(f'{label}/{name}: invalid {kind} sample')
-                      score = metric['score']
-                      if type(score) not in (float, int) or not math.isfinite(score) or not math.isclose(statistics.mean(values), score, rel_tol=1e-8):
+                      fork_means = [statistics.mean(measurement(x, kind == 'time') for x in fork) for fork in samples]
+                      score = measurement(metric['score'], kind == 'time')
+                      mean = statistics.mean(fork_means)
+                      # This tolerance checks JMH's aggregation only, never a performance threshold.
+                      if abs(mean - score) > Decimal('1e-8') * max(abs(mean), abs(score)):
                           raise ValueError(f'{label}/{name}: inconsistent {kind} score')
-                  cells[name] = (time['score'], alloc['score'])
+                      metrics.append((score, statistics.median(fork_means)))
+                  cells[name] = tuple(metrics)
               if set(cells) != set(names):
                   raise ValueError(f'{label}: incomplete result matrix')
               data[label] = cells
           lines = ['## Scoped reflection A/B', '', 'Host JVM only. Each pair reports baseline / candidate time and candidate minus baseline allocation. No pooled speedup or ART inference.', '',
                    '| Workload | Pair | Base ns/op | Candidate ns/op | Base / candidate | Base B/op | Candidate B/op | Delta B/op |',
                    '|---|---:|---:|---:|---:|---:|---:|---:|']
+          failures = []
           for name in names:
+              allocation_regressions = 0
               for i in (1, 2):
-                  a, ab = data[f'base-{i}'][name]
-                  b, bb = data[f'candidate-{i}'][name]
+                  (a, at), (ab, am) = data[f'base-{i}'][name]
+                  (b, bt), (bb, bm) = data[f'candidate-{i}'][name]
                   lines.append(f'| {name} | {i} | {a:.2f} | {b:.2f} | {a/b:.4f} | {ab:.2f} | {bb:.2f} | {bb-ab:+.2f} |')
+                  if zero_ab:
+                      if b * 100 > a * 105:
+                          failures.append(f'{name} pair {i}: latency regression above 5%')
+                      if name in ('descriptorFromZero', 'descriptorFromZeroConstructor'):
+                          allocation_gain = ab - bb >= 8 and am - bm >= 8
+                          latency_gain = (b * 100 <= a * 95 and bt * 100 <= at * 95
+                                          and bb - ab <= Decimal('0.5') and bm - am <= Decimal('0.5'))
+                          if not (allocation_gain or latency_gain):
+                              failures.append(f'{name} pair {i}: main criterion not met')
+                      if bb - ab > 8:
+                          allocation_regressions += 1
+              if zero_ab and name in ('descriptorFromOneString', 'methodSchemaThreeInts') and allocation_regressions == 2:
+                  failures.append(f'{name}: allocation increased above 8 B/op in both orders')
+          if zero_ab:
+              lines.extend(['', '### Zero-parameter experiment', '', 'Performance criteria: ' + ('FAIL' if failures else 'PASS')])
+              lines.extend('- ' + item for item in failures)
+              lines.extend(['', 'Medians of independent fork means:', '',
+                            '| Workload | Pair | Base ns/op | Candidate ns/op | Base B/op | Candidate B/op | Delta B/op |',
+                            '|---|---:|---:|---:|---:|---:|---:|'])
+              for name in names:
+                  for i in (1, 2):
+                      (_, at), (_, am) = data[f'base-{i}'][name]
+                      (_, bt), (_, bm) = data[f'candidate-{i}'][name]
+                      lines.append(f'| {name} | {i} | {at:.3f} | {bt:.3f} | {am:.3f} | {bm:.3f} | {bm-am:+.3f} |')
           report = '\n'.join(lines) + '\n'
           (root / 'comparison.md').write_text(report, encoding='utf-8')
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
               summary.write(report)
           print(report)
+          if failures:
+              raise SystemExit('Zero-parameter candidate rejected by predeclared performance criteria')
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()

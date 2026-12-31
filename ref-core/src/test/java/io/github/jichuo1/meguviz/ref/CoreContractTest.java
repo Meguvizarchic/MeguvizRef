@@ -1799,6 +1799,16 @@ public final class CoreContractTest {
         });
         test("descriptor-from-and-schema-match-string-round-trip", () -> {
             List<Member> members = new ArrayList<>();
+            class Enclosing {
+                class Inner {
+                    Inner() { }
+                    Inner(int value) { }
+                }
+            }
+            Constructor<?> implicit = Enclosing.Inner.class.getDeclaredConstructor(Enclosing.class);
+            Constructor<?> explicit = Enclosing.Inner.class.getDeclaredConstructor(Enclosing.class, int.class);
+            eq(1, implicit.getParameterCount()); eq(2, explicit.getParameterCount());
+            members.add(implicit); members.add(explicit);
             for (Class<?> owner : new Class<?>[]{String.class, Target.class, Child.class, Parent.class, ArityFixture.class, HashMap.class, Thread.State.class}) {
                 members.addAll(Arrays.asList(owner.getDeclaredMethods())); members.addAll(Arrays.asList(owner.getDeclaredFields())); members.addAll(Arrays.asList(owner.getDeclaredConstructors()));
             }
@@ -1806,7 +1816,21 @@ public final class CoreContractTest {
                 MemberDescriptor expected = previousFrom(member), actual = MemberDescriptor.from(member);
                 eq(expected, actual); eq(expected.signature(), actual.signature()); eq(expected.hashCode(), actual.hashCode());
                 eq(Objects.hash(actual.kind(), actual.owner(), actual.name(), actual.parameters(), actual.type()), actual.hashCode()); eq(actual.hashCode(), actual.hashCode());
-                if (!(member instanceof Field)) { MethodSchema schema = new MethodSchema(member); eq(expected, schema.descriptor()); check(schema.rawMember() == member, "raw member"); }
+                if (!(member instanceof Field)) {
+                    MethodSchema schema = new MethodSchema(member);
+                    eq(expected, schema.descriptor()); check(schema.rawMember() == member, "raw member");
+                    Class<?>[] original = member instanceof Method ? ((Method) member).getParameterTypes() : ((Constructor<?>) member).getParameterTypes();
+                    Class<?>[] snapshot = schema.parameterTypes();
+                    check(Arrays.equals(original, snapshot), "parameter snapshot");
+                    eq(original.length, actual.parameters().size());
+                    if (snapshot.length != 0) {
+                        snapshot[0] = null;
+                        check(Arrays.equals(original, schema.parameterTypes()), "parameter array escaped");
+                        eq(expected, schema.descriptor());
+                    } else {
+                        expect(UnsupportedOperationException.class, () -> actual.parameters().clear());
+                    }
+                }
                 expect(UnsupportedOperationException.class, () -> actual.parameters().add(TypeDescriptor.of("I")));
             }
         });
