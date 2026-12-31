@@ -27,6 +27,11 @@ on:
         type: boolean
         required: false
         default: false
+      ref_compact_ab:
+        description: Compare compact two- and three-parameter descriptors against the fixed pre-experiment revision
+        type: boolean
+        required: false
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -35,16 +40,17 @@ concurrency:
 jobs:
   ref-lookup-ab:
     name: JVM reflection lookup A/B (fixed baseline)
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.ref_lookup_ab || inputs.ref_receipt_ab || inputs.ref_zero_ab || inputs.ref_owner_ab) }}
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.ref_lookup_ab || inputs.ref_receipt_ab || inputs.ref_zero_ab || inputs.ref_owner_ab || inputs.ref_compact_ab) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: ${{ inputs.ref_compact_ab && 55 || 40 }}
     env:
-      BASE_SHA: ${{ inputs.ref_owner_ab && 'e6336daed23ed7a12c01e6343eb0307ad3f54ffc' || inputs.ref_zero_ab && '533e2d6783d4340672e06cd149e95cfd6369486b' || inputs.ref_receipt_ab && '610c731334b8b4b8d50a7d3bf1da490e8bab2c3c' || '00d4f2bf15179d9cbce1a6e4b46b61aabbd0bdfc' }}
+      BASE_SHA: ${{ inputs.ref_compact_ab && 'efbfd6ab23811701be130639033047aae72993ea' || inputs.ref_owner_ab && 'e6336daed23ed7a12c01e6343eb0307ad3f54ffc' || inputs.ref_zero_ab && '533e2d6783d4340672e06cd149e95cfd6369486b' || inputs.ref_receipt_ab && '610c731334b8b4b8d50a7d3bf1da490e8bab2c3c' || '00d4f2bf15179d9cbce1a6e4b46b61aabbd0bdfc' }}
       ZERO_AB: ${{ inputs.ref_zero_ab && 'true' || 'false' }}
       OWNER_AB: ${{ inputs.ref_owner_ab && 'true' || 'false' }}
+      COMPACT_AB: ${{ inputs.ref_compact_ab && 'true' || 'false' }}
     steps:
       - name: Require a single comparison baseline
-        if: ${{ (inputs.ref_lookup_ab && inputs.ref_receipt_ab) || (inputs.ref_zero_ab && (inputs.ref_lookup_ab || inputs.ref_receipt_ab)) || (inputs.ref_owner_ab && (inputs.ref_lookup_ab || inputs.ref_receipt_ab || inputs.ref_zero_ab)) }}
+        if: ${{ (inputs.ref_lookup_ab && inputs.ref_receipt_ab) || (inputs.ref_zero_ab && (inputs.ref_lookup_ab || inputs.ref_receipt_ab)) || (inputs.ref_owner_ab && (inputs.ref_lookup_ab || inputs.ref_receipt_ab || inputs.ref_zero_ab)) || (inputs.ref_compact_ab && (inputs.ref_lookup_ab || inputs.ref_receipt_ab || inputs.ref_zero_ab || inputs.ref_owner_ab)) }}
         run: exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -80,7 +86,7 @@ jobs:
               base_build_sha=9c30f15b8266c98d7def0513c62d7c35db142700301649c922b23fee18fc78ef ;;
             533e2d6783d4340672e06cd149e95cfd6369486b)
               base_build_sha=86a7179fc3c496aed2d44acb3ed4de6935a262e6565929dbd787127e7f72b23d ;;
-            e6336daed23ed7a12c01e6343eb0307ad3f54ffc)
+            e6336daed23ed7a12c01e6343eb0307ad3f54ffc|efbfd6ab23811701be130639033047aae72993ea)
               base_build_sha=5b407230c8f92c8279ea80160840a888ff44aee3bb6c03a4ab67b94242cf975f ;;
             *) echo "Unreviewed benchmark baseline: $BASE_SHA" >&2; exit 1 ;;
           esac
@@ -117,6 +123,8 @@ jobs:
             include='^io[.]github[.]jichuo1[.]meguviz[.]ref[.]bench[.](DescriptorBenchmark[.](descriptorFromZero|descriptorFromZeroConstructor|methodSchemaZero|descriptorFromOneString|methodSchemaThreeInts)|RawResolveBenchmark[.](wholeTableRawFreshScope|wholeTableRawFirstTwoReads|wholeTableRawSharedScope))$'
           elif [[ "$OWNER_AB" == true ]]; then
             include='^io[.]github[.]jichuo1[.]meguviz[.]ref[.]bench[.](DescriptorBenchmark[.](ownerDotted|ownerDistinct|ownerRotating|ownerSlash|ownerShort|ownerUnicode|ownerLong)|RawResolveBenchmark[.](wholeTableRawFreshScope|wholeTableRawFirstTwoReads|wholeTableRawSharedScope))$'
+          elif [[ "$COMPACT_AB" == true ]]; then
+            include='^io[.]github[.]jichuo1[.]meguviz[.]ref[.]bench[.](DescriptorBenchmark[.](descriptorFromZero|descriptorFromZeroConstructor|methodSchemaZero|descriptorFromOneString|methodSchemaThreeInts|descriptorFromMixedPair|descriptorFromMixedTriple|descriptorCreateMixedTriple|descriptorFromMixedFour|methodSchemaMixedTriple|descriptorMixedEquals|descriptorMixedLastMismatch|descriptorMixedMapHit|descriptorMixedSignature|descriptorMixedFirstHash)|RawResolveBenchmark[.](wholeTableRawFreshScope|wholeTableRawFirstTwoReads|wholeTableRawSharedScope|wholeTableMixedFreshScope))$'
           fi
           args='-f 3 -t 1 -wi 3 -i 5 -w 1s -r 1s -prof gc -foe true'
           printf '%s\n' "$include" "$args" >> results/revisions.txt
@@ -149,7 +157,8 @@ jobs:
                    'bridgeAllRawFreshScope', 'sessionEightQueriesRaw', 'exactReferenceFreshTypesRaw', 'exactReferenceWarmTypesRaw')
           zero_ab = os.environ['ZERO_AB'] == 'true'
           owner_ab = os.environ['OWNER_AB'] == 'true'
-          if zero_ab and owner_ab:
+          compact_ab = os.environ['COMPACT_AB'] == 'true'
+          if sum((zero_ab, owner_ab, compact_ab)) > 1:
               raise ValueError('Only one paired experiment may be selected')
           if zero_ab:
               names = ('descriptorFromZero', 'descriptorFromZeroConstructor', 'methodSchemaZero',
@@ -159,6 +168,24 @@ jobs:
               names = ('ownerDotted', 'ownerDistinct', 'ownerRotating', 'ownerSlash', 'ownerShort',
                        'ownerUnicode', 'ownerLong', 'wholeTableRawFreshScope',
                        'wholeTableRawFirstTwoReads', 'wholeTableRawSharedScope')
+          elif compact_ab:
+              names = ('descriptorFromZero', 'descriptorFromZeroConstructor', 'methodSchemaZero',
+                       'descriptorFromOneString', 'methodSchemaThreeInts', 'descriptorFromMixedPair',
+                       'descriptorFromMixedTriple', 'descriptorCreateMixedTriple', 'descriptorFromMixedFour',
+                       'methodSchemaMixedTriple', 'descriptorMixedEquals', 'descriptorMixedLastMismatch',
+                       'descriptorMixedMapHit', 'descriptorMixedSignature', 'descriptorMixedFirstHash',
+                       'wholeTableRawFreshScope', 'wholeTableRawFirstTwoReads', 'wholeTableRawSharedScope',
+                       'wholeTableMixedFreshScope')
+              compact_minimum = {
+                  'descriptorFromMixedPair': 20, 'descriptorFromMixedTriple': 20,
+                  'descriptorCreateMixedTriple': 20, 'methodSchemaMixedTriple': 20,
+                  'methodSchemaThreeInts': 20, 'wholeTableRawFreshScope': 1500,
+                  'wholeTableRawFirstTwoReads': 3000, 'wholeTableMixedFreshScope': 60,
+              }
+              compact_consumers = {'descriptorMixedEquals', 'descriptorMixedLastMismatch',
+                                   'descriptorMixedMapHit', 'descriptorMixedSignature', 'descriptorMixedFirstHash'}
+              if not (compact_minimum.keys() | compact_consumers) <= set(names) or len(set(names)) != 19:
+                  raise ValueError('Invalid compact descriptor benchmark inventory')
           data = {}
           runtime = None
           for label in ('base-1', 'candidate-1', 'candidate-2', 'base-2'):
@@ -168,10 +195,10 @@ jobs:
                   name = row['benchmark'].rsplit('.', 1)[-1]
                   if name in cells or name not in names or row.get('params'):
                       raise ValueError(f'{label}: duplicate or unexpected benchmark {name}')
-                  if owner_ab:
-                      fixture = 'DescriptorBenchmark' if name.startswith('owner') else 'RawResolveBenchmark'
+                  if owner_ab or compact_ab:
+                      fixture = 'RawResolveBenchmark' if name.startswith('wholeTable') else 'DescriptorBenchmark'
                       if row['benchmark'] != f'io.github.jichuo1.meguviz.ref.bench.{fixture}.{name}':
-                          raise ValueError(f'{label}: unexpected owner benchmark class for {name}')
+                          raise ValueError(f'{label}: unexpected benchmark class for {name}')
                   config = (row['mode'], row['threads'], row['forks'], row['warmupIterations'], row['measurementIterations'])
                   if config != ('avgt', 1, 3, 3, 5) or any(type(x) is not int for x in config[1:]):
                       raise ValueError(f'{label}: unexpected benchmark settings {config}')
@@ -212,9 +239,17 @@ jobs:
                   (a, at), (ab, am) = data[f'base-{i}'][name]
                   (b, bt), (bb, bm) = data[f'candidate-{i}'][name]
                   lines.append(f'| {name} | {i} | {a:.2f} | {b:.2f} | {a/b:.4f} | {ab:.2f} | {bb:.2f} | {bb-ab:+.2f} |')
-                  if zero_ab or owner_ab:
+                  if zero_ab or owner_ab or compact_ab:
                       if b * 100 > a * 105:
                           failures.append(f'{name} pair {i}: latency regression above 5%')
+                  if compact_ab:
+                      minimum = compact_minimum.get(name)
+                      if minimum is not None and (ab - bb < minimum or am - bm < minimum):
+                          failures.append(f'{name} pair {i}: mean and median allocation savings must reach {minimum} B/op')
+                      if bb - ab > Decimal('0.5') or bm - am > Decimal('0.5'):
+                          failures.append(f'{name} pair {i}: mean or median allocation increased above 0.5 B/op')
+                      if name in compact_consumers and bt * 100 > at * 105:
+                          failures.append(f'{name} pair {i}: consumer median latency regression above 5%')
                   if owner_ab:
                       if name in ('ownerDotted', 'wholeTableRawFreshScope') and (b * 100 > a * 95 or bt * 100 > at * 95):
                           failures.append(f'{name} pair {i}: mean and median latency must both improve by at least 5%')
@@ -231,8 +266,8 @@ jobs:
                           allocation_regressions += 1
               if zero_ab and name in ('descriptorFromOneString', 'methodSchemaThreeInts') and allocation_regressions == 2:
                   failures.append(f'{name}: allocation increased above 8 B/op in both orders')
-          if zero_ab or owner_ab:
-              experiment = 'Owner normalization' if owner_ab else 'Zero-parameter'
+          if zero_ab or owner_ab or compact_ab:
+              experiment = 'Compact parameters' if compact_ab else ('Owner normalization' if owner_ab else 'Zero-parameter')
               lines.extend(['', f'### {experiment} experiment', '', 'Performance criteria: ' + ('FAIL' if failures else 'PASS')])
               lines.extend('- ' + item for item in failures)
               lines.extend(['', 'Medians of independent fork means:', '',

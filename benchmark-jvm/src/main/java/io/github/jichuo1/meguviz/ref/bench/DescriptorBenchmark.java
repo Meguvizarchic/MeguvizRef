@@ -16,6 +16,8 @@ import io.github.jichuo1.meguviz.ref.api.query.Selection;
 import io.github.jichuo1.meguviz.ref.runtime.resolve.MethodSchema;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.openjdk.jmh.annotations.*;
 
@@ -30,6 +32,103 @@ public class DescriptorBenchmark {
     QuerySpec query;
     final TypeDescriptor stringType = TypeDescriptor.of("Ljava/lang/String;");
     final ClassLoader appLoader = WideTarget.class.getClassLoader();
+
+    /** Mixed signatures supplement WideTarget without changing its historical method inventory. */
+    public static final class MixedTarget {
+        public void pair(String text, int count) { }
+        public void pairArray(int[][] matrix, String text) { }
+        public void triple(long index, String text, int[] values) { }
+        public void larger(int count, Object value, String[] labels, double scale) { }
+        public void largeEight(int count, String text, int[] values, long index, Object value,
+                               String[] labels, double scale, byte[] bytes) { }
+    }
+
+    @State(Scope.Thread)
+    public static class MixedParameters {
+        Method pair, triple, larger;
+        String owner;
+        String[] types;
+        MemberDescriptor reflected, literal, different;
+        Map<MemberDescriptor, Method> methods;
+
+        @Setup
+        public void verify() throws Exception {
+            owner = MixedTarget.class.getName();
+            pair = MixedTarget.class.getDeclaredMethod("pair", String.class, int.class);
+            triple = MixedTarget.class.getDeclaredMethod("triple", long.class, String.class, int[].class);
+            larger = MixedTarget.class.getDeclaredMethod("larger", int.class, Object.class, String[].class, double.class);
+            types = new String[]{"J", "Ljava/lang/String;", "[I"};
+            reflected = MemberDescriptor.from(triple);
+            literal = MemberDescriptor.method(owner, "triple", "V", types);
+            different = MemberDescriptor.method(owner, "triple", "V", "J", "Ljava/lang/String;", "[J");
+            methods = new HashMap<>();
+            methods.put(reflected, triple);
+            if (reflected == literal || !reflected.equals(literal) || !literal.equals(reflected)
+                    || reflected.hashCode() != literal.hashCode()
+                    || reflected.equals(different) || different.equals(reflected)
+                    || methods.get(literal) != triple || methods.containsKey(different)
+                    || !reflected.signature().equals(owner + "#triple(JLjava/lang/String;[I)V")
+                    || !MemberDescriptor.from(pair).signature().equals(owner + "#pair(Ljava/lang/String;I)V")
+                    || !MemberDescriptor.from(larger).signature().equals(owner + "#larger(ILjava/lang/Object;[Ljava/lang/String;D)V")
+                    || !new MethodSchema(triple).descriptor().equals(literal)) {
+                throw new AssertionError("mixed parameter descriptor fixture");
+            }
+        }
+    }
+
+    @Benchmark
+    public MemberDescriptor descriptorFromMixedPair(MixedParameters state) {
+        return MemberDescriptor.from(state.pair);
+    }
+
+    @Benchmark
+    public MemberDescriptor descriptorFromMixedTriple(MixedParameters state) {
+        return MemberDescriptor.from(state.triple);
+    }
+
+    @Benchmark
+    public MemberDescriptor descriptorCreateMixedTriple(MixedParameters state) {
+        return MemberDescriptor.method(state.owner, "triple", "V", state.types);
+    }
+
+    @Benchmark
+    public MemberDescriptor descriptorFromMixedFour(MixedParameters state) {
+        return MemberDescriptor.from(state.larger);
+    }
+
+    @Benchmark
+    public MethodSchema methodSchemaMixedTriple(MixedParameters state) {
+        return new MethodSchema(state.triple);
+    }
+
+    /** Read-only consumption of two separately constructed, equivalent descriptors. */
+    @Benchmark
+    public boolean descriptorMixedEquals(MixedParameters state) {
+        return state.reflected.equals(state.literal);
+    }
+
+    /** Same owner, member name and return type; only the final parameter differs. */
+    @Benchmark
+    public boolean descriptorMixedLastMismatch(MixedParameters state) {
+        return state.reflected.equals(state.different);
+    }
+
+    /** Equivalent but distinct key with a memoized hash. */
+    @Benchmark
+    public Method descriptorMixedMapHit(MixedParameters state) {
+        return state.methods.get(state.literal);
+    }
+
+    @Benchmark
+    public String descriptorMixedSignature(MixedParameters state) {
+        return state.reflected.signature();
+    }
+
+    /** Includes construction and the first hash computation; setup does not pre-hash this instance. */
+    @Benchmark
+    public int descriptorMixedFirstHash(MixedParameters state) {
+        return MemberDescriptor.from(state.triple).hashCode();
+    }
 
     @State(Scope.Thread)
     public static class Owners {

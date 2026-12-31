@@ -72,7 +72,126 @@ public final class CoreContractTest {
         test("method-special-name-after-newline", () -> expect(IllegalArgumentException.class, () -> MemberDescriptor.method("X", "before\n<invalid>", "V")));
         test("portable-complete-signature", () -> eq("java.lang.String#substring(II)Ljava/lang/String;", MemberDescriptor.method("java.lang.String", "substring", "Ljava/lang/String;", "I", "I").signature()));
         test("return-in-identity", () -> check(!MemberDescriptor.method("X", "f", "I").equals(MemberDescriptor.method("X", "f", "J")), "return included"));
-        test("descriptor-list-immutable", () -> expect(UnsupportedOperationException.class, () -> MemberDescriptor.method("X", "f", "V", "I").parameters().clear()));
+        test("descriptor-list-immutable", () -> {
+            expect(UnsupportedOperationException.class, () -> MemberDescriptor.method("X", "f", "V", "I").parameters().clear());
+            for (String[] types : new String[][]{{"I", "I"}, {"Ljava/lang/String;", "I"},
+                    {"[[I", "Ljava/lang/String;"}, {"[C", "I", "I"}, {"J", "Ljava/lang/String;", "[I"},
+                    {"I", "J", "F", "D"}, {"I", "Ljava/lang/String;", "[I", "J", "Ljava/lang/Object;", "[Ljava/lang/String;", "D", "[B"}}) {
+                String[] input = types.clone();
+                MemberDescriptor descriptor = MemberDescriptor.method("X", "f", "V", input);
+                List<TypeDescriptor> expected = new ArrayList<>();
+                for (String type : types) expected.add(TypeDescriptor.of(type));
+                List<TypeDescriptor> actual = descriptor.parameters();
+                String signature = descriptor.signature();
+                int hash = descriptor.hashCode();
+                input[0] = "Z";
+                check(actual instanceof java.util.RandomAccess, "indexed parameter list");
+                eq(expected, actual); eq(actual, expected); eq(expected.hashCode(), actual.hashCode());
+                List<TypeDescriptor> sequential = new LinkedList<>(expected);
+                eq(actual, sequential); eq(sequential, actual);
+                eq(actual.hashCode(), sequential.hashCode());
+                sequential.set(sequential.size() - 1, TypeDescriptor.of("Z"));
+                check(!actual.equals(sequential) && !sequential.equals(actual), "sequential last parameter differs");
+                sequential.remove(sequential.size() - 1);
+                check(!actual.equals(sequential) && !sequential.equals(actual), "sequential prefix differs");
+                check(!actual.equals(null) && !actual.equals(new Object()), "non-list comparison");
+                eq(expected.toString(), actual.toString());
+                check(!actual.contains(null), "null is not a parameter");
+                eq(-1, actual.indexOf(null)); eq(-1, actual.lastIndexOf(null));
+                eq(expected.indexOf(expected.get(0)), actual.indexOf(expected.get(0)));
+                eq(expected.lastIndexOf(expected.get(0)), actual.lastIndexOf(expected.get(0)));
+                expect(IndexOutOfBoundsException.class, () -> actual.get(-1));
+                expect(IndexOutOfBoundsException.class, () -> actual.get(actual.size()));
+                TypeDescriptor replacement = TypeDescriptor.of("Z");
+                expect(UnsupportedOperationException.class, () -> actual.set(0, replacement));
+                expect(UnsupportedOperationException.class, () -> actual.add(replacement));
+                expect(UnsupportedOperationException.class, () -> actual.addAll(Collections.emptyList()));
+                expect(UnsupportedOperationException.class, () -> actual.remove(replacement));
+                expect(UnsupportedOperationException.class, () -> actual.removeAll(Collections.emptyList()));
+                expect(UnsupportedOperationException.class, () -> actual.retainAll(expected));
+                expect(UnsupportedOperationException.class, () -> actual.removeIf(v -> false));
+                expect(UnsupportedOperationException.class, () -> actual.replaceAll(v -> v));
+                expect(UnsupportedOperationException.class, () -> actual.sort((a, b) -> 0));
+                expect(UnsupportedOperationException.class, () -> actual.removeIf(v -> { throw new AssertionError("predicate called"); }));
+                expect(UnsupportedOperationException.class, () -> actual.replaceAll(v -> { throw new AssertionError("operator called"); }));
+                expect(UnsupportedOperationException.class, () -> actual.sort((a, b) -> { throw new AssertionError("comparator called"); }));
+                expect(IndexOutOfBoundsException.class, () -> actual.subList(-1, 0));
+                expect(IndexOutOfBoundsException.class, () -> actual.subList(0, actual.size() + 1));
+                expect(IllegalArgumentException.class, () -> actual.subList(1, 0));
+                expect(UnsupportedOperationException.class, actual::clear);
+                expect(UnsupportedOperationException.class, () -> actual.subList(0, 0).clear());
+                expect(UnsupportedOperationException.class, () -> actual.subList(0, 1).set(0, replacement));
+                expect(UnsupportedOperationException.class, () -> actual.subList(0, 1).removeIf(v -> false));
+                expect(UnsupportedOperationException.class, () -> actual.subList(0, actual.size()).subList(1, 1).clear());
+                expect(UnsupportedOperationException.class, () -> actual.iterator().remove());
+                expect(UnsupportedOperationException.class, () -> actual.listIterator().set(replacement));
+                java.util.ListIterator<TypeDescriptor> iterator = actual.listIterator();
+                eq(expected.get(0), iterator.next());
+                expect(UnsupportedOperationException.class, iterator::remove);
+                expect(UnsupportedOperationException.class, () -> iterator.set(replacement));
+                expect(UnsupportedOperationException.class, () -> iterator.add(replacement));
+                Object[] plain = actual.toArray();
+                TypeDescriptor[] typed = actual.toArray(new TypeDescriptor[0]);
+                check(Arrays.equals(expected.toArray(), plain) && Arrays.equals(plain, typed), "parameter array order");
+                plain[0] = null; typed[0] = replacement;
+                eq(expected, actual); eq(signature, descriptor.signature()); eq(hash, descriptor.hashCode());
+                MemberDescriptor equivalent = MemberDescriptor.method("X", "f", "V", types);
+                eq(descriptor, equivalent); eq(equivalent, descriptor);
+                Map<MemberDescriptor, String> index = new HashMap<>();
+                index.put(descriptor, "original");
+                eq("original", index.get(equivalent));
+                String[] changed = types.clone();
+                changed[changed.length - 1] = "Z";
+                MemberDescriptor different = MemberDescriptor.method("X", "f", "V", changed);
+                check(!different.equals(descriptor) && !descriptor.equals(different), "last parameter matters");
+                check(!index.containsKey(different), "different descriptor key");
+            }
+            MemberDescriptor pair = MemberDescriptor.from(String.class.getDeclaredMethod("indexOf", String.class, int.class));
+            MemberDescriptor triple = MemberDescriptor.from(String.class.getDeclaredConstructor(char[].class, int.class, int.class));
+            List<TypeDescriptor> prefixPair = MemberDescriptor.method("X", "f", "V", "I", "J").parameters();
+            List<TypeDescriptor> longerTriple = MemberDescriptor.method("X", "f", "V", "I", "J", "D").parameters();
+            check(!prefixPair.equals(longerTriple) && !longerTriple.equals(prefixPair), "equal prefix with different arity");
+            eq(prefixPair, longerTriple.subList(0, 2));
+            eq(longerTriple.subList(0, 2), prefixPair);
+            eq("java.lang.String#indexOf(Ljava/lang/String;I)I", pair.signature());
+            eq("java.lang.String#<init>([CII)V", triple.signature());
+            eq(MemberDescriptor.method("java.lang.String", "indexOf", "I", "Ljava/lang/String;", "I"), pair);
+            eq(MemberDescriptor.constructor("java.lang.String", "[C", "I", "I"), triple);
+            for (MemberDescriptor reflected : Arrays.asList(pair, triple)) {
+                List<TypeDescriptor> parameters = reflected.parameters();
+                check(parameters instanceof RandomAccess, "reflected parameter list supports indexed access");
+                expect(UnsupportedOperationException.class, () -> parameters.removeIf(value -> false));
+                expect(UnsupportedOperationException.class, () -> parameters.subList(0, 0).clear());
+                expect(UnsupportedOperationException.class, () -> parameters.set(0, TypeDescriptor.of("Z")));
+                eq(parameters, new ArrayList<>(parameters));
+            }
+            String[] maximum = new String[255];
+            Arrays.fill(maximum, "I");
+            MemberDescriptor large = MemberDescriptor.method("X", "f", "V", maximum);
+            eq(255, large.parameters().size()); eq("X#f(" + "I".repeat(255) + ")V", large.signature());
+            maximum[254] = "Z";
+            eq(TypeDescriptor.of("I"), large.parameters().get(254));
+            String[] excessive = Arrays.copyOf(maximum, 256);
+            excessive[255] = "I";
+            eq("parameter count", expect(IllegalArgumentException.class,
+                    () -> MemberDescriptor.method("X", "f", "V", excessive)).getMessage());
+            excessive[255] = "X";
+            eq("invalid descriptor: X", expect(IllegalArgumentException.class,
+                    () -> MemberDescriptor.method("X", "f", "V", excessive)).getMessage());
+            expect(NullPointerException.class, () -> MemberDescriptor.method("X", "f", "V", (String[]) null));
+            expect(NullPointerException.class, () -> MemberDescriptor.method(null, "f", "V", "I", "J"));
+            expect(NullPointerException.class, () -> MemberDescriptor.method("X", null, "V", "I", "J", "D"));
+            expect(NullPointerException.class, () -> MemberDescriptor.method("X", "f", null, "I", "J"));
+            eq("void parameter", expect(IllegalArgumentException.class,
+                    () -> MemberDescriptor.method("X", "f", "I", "J", "V", "[I")).getMessage());
+            eq("invalid descriptor: X", expect(IllegalArgumentException.class,
+                    () -> MemberDescriptor.method("a..b", "f", "V", "V", "X")).getMessage());
+            eq("invalid descriptor: X", expect(IllegalArgumentException.class,
+                    () -> MemberDescriptor.method("a..b", "f", "X", "I", "V", "J")).getMessage());
+            eq("reference name", expect(IllegalArgumentException.class,
+                    () -> MemberDescriptor.method("a..b", "f", "I", "V", "I")).getMessage());
+            expect(NullPointerException.class, () -> MemberDescriptor.method("X", "f", "V", "I", null, "J"));
+        });
         test("type-bind-arrays", () -> eq(String[][].class, TypeDescriptor.of("[[Ljava/lang/String;").resolve(null)));
         test("runtime-query-not-portable", () -> check(!QuerySpec.builder(Target.class, MemberKind.METHOD).build().portable(), "runtime Class"));
         test("diagnostic-delimiter-collision-is-not-cache-identity", () -> {

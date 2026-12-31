@@ -219,6 +219,41 @@ Linux 和 Windows 主机分别通过 272 项，旧 ABI 客户端另计 15 项。
 
 本轮候选不予采用，保留新增 Unicode、长度、引用身份和异常顺序回归测试，以及独立对照夹具和失败结果。上述实验收益不计入当前保留方案。此前通过的零参数优化继续保留。未测量本实验的 ART、真实消费端、并发或进程冷启动收益。
 
+### 双参与三参描述符：独立分配实验
+
+手动开启 `ref_compact_ab`，与其余四种性能实验互斥。基线固定为 `efbfd6ab23811701be130639033047aae72993ea`，已包含默认配置收束和字段、存储故障恢复合同。实验只修改 `MemberDescriptor` 的内部参数存储与校验遍历方式，不新增公开 API，不改变缓存策略或默认容量。
+
+双参与三参分别使用私有固定字段列表，继续通过 `Collections.unmodifiableList` 提供不可修改视图。零参和单参沿用既有实现，四参及以上沿用原有列表存储。构造器使用索引检查 void 参数。这两项内部改动作为一个候选共同验收，不分别归因。
+
+按压缩指针、8 字节对齐的主机对象布局估算，在保留标准包装的情况下，双参和三参列表各可能减少约 24 B。原有 `WideTarget` 的 39 个双参、37 个三参方法全部使用重复 int 参数；按该模型，首次完整枚举可能少分配约 1824 B，连续两次约 3648 B。该估算不包括迭代器消除、JIT 优化或运行时布局差异，不代表实测结果，也不代表生产参数分布。
+
+新增独立混合夹具，包含引用、原始类型、数组和多维数组；五个方法的参数数量为 2、2、3、4、8。历史 `WideTarget` 保持不变。混合整表检查覆盖成员数量、检查数量、完整性、回执顺序和五个手写签名。混合字符串工厂使用预先构造的参数数组。比较、签名及 Map 命中使用预建对象；首次哈希包含新建描述符的成本。
+
+同机 JDK 17、JMH 1.37，单线程 A1/B1/B2/A2，每臂每负载三个独立 fork，每个 fork 三次预热及五次测量，每次一秒，启用 GC profiler。19 项负载共 76 个结果格、228 个 fork、1140 次耗时和 1140 次分配测量。性能任务超时预算为 55 分钟。
+
+#### 取数前固定判据
+
+以下分配下限按基线减候选计算，单位 B/op。每个执行顺序分别要求总体均值和三个独立 fork 均值的中位数同时满足。
+
+| 负载 | 最少减少 B/op |
+|---|---:|
+| `descriptorFromMixedPair`、`descriptorFromMixedTriple` | 各 20 |
+| `descriptorCreateMixedTriple` | 20 |
+| `methodSchemaMixedTriple`、`methodSchemaThreeInts` | 各 20 |
+| `wholeTableRawFreshScope` | 1500 |
+| `wholeTableRawFirstTwoReads` | 3000 |
+| `wholeTableMixedFreshScope` | 60 |
+
+1. 任意负载、任一执行顺序的耗时均值增加超过 5%，或分配均值、分配 fork 中位数任一增加超过 0.5 B/op，拒绝候选。
+2. `descriptorMixedEquals`、`descriptorMixedLastMismatch`、`descriptorMixedMapHit`、`descriptorMixedSignature`、`descriptorMixedFirstHash` 五项消费负载额外要求耗时 fork 中位数增加不超过 5%。
+3. 其余对照为 `descriptorFromZero`、`descriptorFromZeroConstructor`、`methodSchemaZero`、`descriptorFromOneString`、`descriptorFromMixedFour`、`wholeTableRawSharedScope`。共享作用域已经建立 schema，不预设分配收益。
+4. 全部比较沿用原始十进制数与独立 fork 统计。运行环境、输入、样本矩阵或完整性校验失败均不能作为通过证据。不得删样、合并两个顺序或用历史结果替代本轮数据。
+5. 功能验收要求主机合同、独立消费者、冻结 ABI、变异、并发和两个 Android 模拟器合同通过。检查参数顺序、签名、异常优先级、相等与哈希一致性、数组副本及不可修改视图，包括迭代器、子列表和无效果的修改操作。
+
+只有满足全部条件才保留本轮生产改动。分配下降单独报告，不据此推算耗时、Android ART、BIL 端到端或三库整体倍率。
+
+实验状态：待测。
+
 ### jcstress
 
 `stress-jvm/` 是可选的 [jcstress](https://github.com/openjdk/jcstress) 0.16 模块（Maven Central 上的最新版本），同样只在显式开启时纳入构建，不参与 `verifyHost`；CI 以独立任务运行下面的快速模式：

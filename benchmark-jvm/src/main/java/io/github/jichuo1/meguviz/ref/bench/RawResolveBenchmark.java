@@ -8,6 +8,7 @@
 
 package io.github.jichuo1.meguviz.ref.bench;
 
+import io.github.jichuo1.meguviz.ref.api.descriptor.MemberDescriptor;
 import io.github.jichuo1.meguviz.ref.api.descriptor.MemberKind;
 import io.github.jichuo1.meguviz.ref.api.query.QuerySpec;
 import io.github.jichuo1.meguviz.ref.api.query.Selection;
@@ -88,6 +89,49 @@ public class RawResolveBenchmark {
     public RawResolution wholeTableRawFreshScope() throws Exception {
         try (CodeScope scope = CodeScope.openWithOptions(LOADER, NO_RAW_CACHE)) {
             return scope.resolveRaw(WHOLE_TABLE);
+        }
+    }
+
+    /** Independent mixed-type fixture; the historical WideTarget table remains unchanged. */
+    @State(Scope.Thread)
+    public static class MixedTable {
+        QuerySpec query;
+
+        @Setup
+        public void verify() throws Exception {
+            Class<?> owner = DescriptorBenchmark.MixedTarget.class;
+            query = QuerySpec.builder(owner, MemberKind.METHOD).selection(Selection.ALL).build();
+            try (CodeScope scope = CodeScope.openWithOptions(LOADER, NO_RAW_CACHE)) {
+                RawResolution result = scope.resolveRaw(query);
+                if (owner.getDeclaredMethods().length != 5 || result.members().size() != 5
+                        || result.status() != ResolutionStatus.ALL_MATCHES
+                        || !result.receipt().coverage().complete() || result.receipt().coverage().inspected() != 5) {
+                    throw new AssertionError("mixed table coverage");
+                }
+                var descriptors = result.receipt().descriptors();
+                if (descriptors.size() != result.members().size()) throw new AssertionError("mixed receipt size");
+                java.util.Set<String> signatures = new java.util.HashSet<>();
+                for (int i = 0; i < descriptors.size(); i++) {
+                    MemberDescriptor descriptor = descriptors.get(i);
+                    if (!descriptor.equals(MemberDescriptor.from(result.members().get(i)))) {
+                        throw new AssertionError("mixed receipt order at " + i);
+                    }
+                    signatures.add(descriptor.signature());
+                }
+                String prefix = owner.getName() + "#";
+                for (String signature : new String[]{"pair(Ljava/lang/String;I)V", "pairArray([[ILjava/lang/String;)V",
+                        "triple(JLjava/lang/String;[I)V", "larger(ILjava/lang/Object;[Ljava/lang/String;D)V",
+                        "largeEight(ILjava/lang/String;[IJLjava/lang/Object;[Ljava/lang/String;D[B)V"}) {
+                    if (!signatures.contains(prefix + signature)) throw new AssertionError(signature);
+                }
+            }
+        }
+    }
+
+    @Benchmark
+    public RawResolution wholeTableMixedFreshScope(MixedTable state) throws Exception {
+        try (CodeScope scope = CodeScope.openWithOptions(LOADER, NO_RAW_CACHE)) {
+            return scope.resolveRaw(state.query);
         }
     }
 

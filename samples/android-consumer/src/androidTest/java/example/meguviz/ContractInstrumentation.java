@@ -194,6 +194,7 @@ public final class ContractInstrumentation extends Instrumentation {
     }
     /** Exercise both result shapes against the retained fixture on the device's actual reflection order. */
     private static void receiptSnapshots() throws Exception {
+        descriptorParameterSnapshots();
         var fullQuery = QuerySpec.builder(Derived.class, MemberKind.METHOD).selection(Selection.ALL).build();
         var limited = QuerySpec.builder(Derived.class, MemberKind.METHOD).selection(Selection.ALL).resultLimit(2).build();
         List<MemberDescriptor> expected = new ArrayList<>();
@@ -231,6 +232,50 @@ public final class ContractInstrumentation extends Instrumentation {
             catch (UnsupportedOperationException immutable) { rejected = true; }
             require(rejected && expected.equals(snapshot), "receipt rejects sublist mutation");
         }
+    }
+    private static void descriptorParameterSnapshots() throws Exception {
+        MemberDescriptor pair = MemberDescriptor.from(String.class.getDeclaredMethod("indexOf", String.class, int.class));
+        MemberDescriptor triple = MemberDescriptor.from(String.class.getDeclaredMethod("valueOf", char[].class, int.class, int.class));
+        require(pair.signature().equals("java.lang.String#indexOf(Ljava/lang/String;I)I"), "mixed pair signature");
+        require(triple.signature().equals("java.lang.String#valueOf([CII)Ljava/lang/String;"), "array triple signature");
+        require(pair.equals(MemberDescriptor.method("java.lang.String", "indexOf", "I", "Ljava/lang/String;", "I")), "mixed pair equality");
+        require(triple.equals(MemberDescriptor.method("java.lang.String", "valueOf", "Ljava/lang/String;", "[C", "I", "I")), "array triple equality");
+        for (MemberDescriptor descriptor : Arrays.asList(pair, triple)) {
+            List<?> values = descriptor.parameters();
+            require(values instanceof java.util.RandomAccess, "indexed descriptor parameters");
+            List<?> copy = new ArrayList<>(values);
+            List<?> control = java.util.Collections.unmodifiableList(new ArrayList<>(values));
+            require(parameterMutationBehavior(values) == parameterMutationBehavior(control), "parameter mutation parity");
+            int hash = descriptor.hashCode();
+            Object[] elements = values.toArray();
+            elements[0] = null;
+            require(values.equals(copy) && copy.equals(values) && !values.contains(null), "parameter snapshot isolation");
+            boolean rejected = false;
+            try { values.subList(0, 1).clear(); }
+            catch (UnsupportedOperationException immutable) { rejected = true; }
+            require(rejected, "parameter sublist mutation rejected");
+            java.util.Iterator<?> iterator = values.iterator();
+            iterator.next();
+            rejected = false;
+            try { iterator.remove(); }
+            catch (UnsupportedOperationException immutable) { rejected = true; }
+            require(rejected && values.equals(copy) && descriptor.hashCode() == hash, "parameter iterator mutation rejected");
+        }
+    }
+    /** Compare no-op mutators with the original wrapper on the same Android runtime. */
+    private static <T> int parameterMutationBehavior(List<T> values) {
+        int rejected = 0;
+        try { values.removeIf(value -> false); }
+        catch (UnsupportedOperationException expected) { rejected |= 1; }
+        try { values.replaceAll(value -> value); }
+        catch (UnsupportedOperationException expected) { rejected |= 2; }
+        try { values.sort((left, right) -> 0); }
+        catch (UnsupportedOperationException expected) { rejected |= 4; }
+        try { values.subList(0, 0).clear(); }
+        catch (UnsupportedOperationException expected) { rejected |= 8; }
+        try { values.remove(null); }
+        catch (UnsupportedOperationException expected) { rejected |= 16; }
+        return rejected;
     }
     /** The library must see exactly what platform reflection shows this app, never more. */
     private static void hiddenApiParity() throws Exception {

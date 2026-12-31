@@ -29,6 +29,8 @@
 -keep,includedescriptorclasses class io.github.jichuo1.meguviz.ref.api.descriptor.MemberDescriptor {
     public static *** method(java.lang.String,java.lang.String,java.lang.String,java.lang.String[]);
     public static *** from(java.lang.reflect.Member);
+    public java.util.List parameters();
+    public java.lang.String signature();
 }
 -keep class io.github.jichuo1.meguviz.ref.api.descriptor.MemberKind { public static final *** METHOD; }
 -keep class io.github.jichuo1.meguviz.ref.api.query.AccessPolicy { public static final *** TRY_SUPPRESS_JAVA_CHECKS; }

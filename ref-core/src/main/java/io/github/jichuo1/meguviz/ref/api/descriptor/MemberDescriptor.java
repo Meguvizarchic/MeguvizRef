@@ -14,6 +14,44 @@ import java.util.*;
 /** Portable identity includes the declaring owner and full return/field type. */
 public final class MemberDescriptor {
     private static final List<TypeDescriptor> EMPTY_PARAMETERS = Collections.unmodifiableList(Collections.emptyList());
+    /** Private backing lists. The standard unmodifiable wrapper still owns all public mutation behavior. */
+    private static class ParameterPair extends AbstractList<TypeDescriptor> implements RandomAccess {
+        private final TypeDescriptor first, second;
+        ParameterPair(TypeDescriptor first, TypeDescriptor second) {
+            this.first = first;
+            this.second = second;
+        }
+        @Override public int size() { return 2; }
+        @Override public TypeDescriptor get(int index) {
+            if (index == 0) return first;
+            if (index == 1) return second;
+            throw new IndexOutOfBoundsException("index: " + index);
+        }
+        @Override public int hashCode() {
+            int result = 1;
+            for (int i = 0, n = size(); i < n; i++) result = 31 * result + get(i).hashCode();
+            return result;
+        }
+        @Override public boolean equals(Object other) {
+            if (other == this) return true;
+            if (!(other instanceof List<?>)) return false;
+            if (!(other instanceof RandomAccess)) return super.equals(other);
+            List<?> list = (List<?>) other;
+            int n = size();
+            if (list.size() != n) return false;
+            for (int i = 0; i < n; i++) if (!get(i).equals(list.get(i))) return false;
+            return true;
+        }
+    }
+    private static final class ParameterTriple extends ParameterPair {
+        private final TypeDescriptor third;
+        ParameterTriple(TypeDescriptor first, TypeDescriptor second, TypeDescriptor third) {
+            super(first, second);
+            this.third = third;
+        }
+        @Override public int size() { return 3; }
+        @Override public TypeDescriptor get(int index) { return index == 2 ? third : super.get(index); }
+    }
     private final MemberKind kind;
     private final String owner, name;
     private final List<TypeDescriptor> parameters;
@@ -44,7 +82,9 @@ public final class MemberDescriptor {
             }
         }
         if (parameters.size() > 255) throw new IllegalArgumentException("parameter count");
-        for (TypeDescriptor parameter : parameters) if (parameter.isVoid()) throw new IllegalArgumentException("void parameter");
+        for (int i = 0, n = parameters.size(); i < n; i++) {
+            if (parameters.get(i).isVoid()) throw new IllegalArgumentException("void parameter");
+        }
         if (kind == MemberKind.FIELD && (type.isVoid() || !parameters.isEmpty())) throw new IllegalArgumentException("field signature");
         if (kind == MemberKind.CONSTRUCTOR && (!name.equals("<init>") || !type.isVoid())) throw new IllegalArgumentException("constructor signature");
         this.type = Objects.requireNonNull(type);
@@ -59,6 +99,9 @@ public final class MemberDescriptor {
         List<TypeDescriptor> values;
         if (parameters.length == 0) values = EMPTY_PARAMETERS;
         else if (parameters.length == 1) values = Collections.singletonList(TypeDescriptor.of(parameters[0]));
+        else if (parameters.length == 2) values = new ParameterPair(TypeDescriptor.of(parameters[0]), TypeDescriptor.of(parameters[1]));
+        else if (parameters.length == 3) values = new ParameterTriple(TypeDescriptor.of(parameters[0]),
+                TypeDescriptor.of(parameters[1]), TypeDescriptor.of(parameters[2]));
         else {
             values = new ArrayList<>(parameters.length);
             for (String parameter : parameters) values.add(TypeDescriptor.of(parameter));
@@ -81,6 +124,9 @@ public final class MemberDescriptor {
         if (executable.getParameterCount() == 0) return EMPTY_PARAMETERS;
         Class<?>[] params = executable.getParameterTypes();
         if (params.length == 1) return Collections.singletonList(TypeDescriptor.fromClass(params[0]));
+        if (params.length == 2) return new ParameterPair(TypeDescriptor.fromClass(params[0]), TypeDescriptor.fromClass(params[1]));
+        if (params.length == 3) return new ParameterTriple(TypeDescriptor.fromClass(params[0]),
+                TypeDescriptor.fromClass(params[1]), TypeDescriptor.fromClass(params[2]));
         List<TypeDescriptor> values = new ArrayList<>(params.length);
         for (Class<?> param : params) values.add(TypeDescriptor.fromClass(param));
         return values;
