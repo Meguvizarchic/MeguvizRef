@@ -5,7 +5,7 @@
 
 **面向 Java 17 与 Android 的反射查询和调用工具库**
 
-[Maven Central](https://central.sonatype.com/artifact/io.github.jichuo1.meguviz/meguviz-ref-core) · [文档](docs/README.md) · [AI Skill](.agents/skills/meguviz-ref/SKILL.md) · [示例](samples)
+[Maven Central](https://central.sonatype.com/artifact/io.github.jichuo1.meguviz/meguviz-ref-core) · [文档](docs/README.md) · [示例](samples)
 
 </div>
 
@@ -75,9 +75,8 @@ substring.call1("hello", 2); // llo
 
 Android 模块需要 `compileSdk` 37（`37.2`）或更新版本，设备最低 API 27。
 
-## 文档与 AI 接入
+## 文档
 
-- [AI 工程接入与迁移 Skill](.agents/skills/meguviz-ref/SKILL.md)
 - [核心 API](docs/api/core-contracts.md) · [安装说明](docs/installation.md) · [性能说明](docs/performance.md) · [版本策略](docs/api/version-policy.md) · [1.2.3 发布说明](docs/releases/1.2.3.md)
 - [Java 示例](samples/jvm-consumer) · [Kotlin 示例](samples/kotlin-consumer) · [Android 示例](samples/android-consumer)
 - [AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict)](LICENSE)（`LicenseRef-AGPLNC-3.0-Strict`） · [版权与第三方声明](NOTICE)
