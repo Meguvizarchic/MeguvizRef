@@ -14,6 +14,7 @@ import java.util.*;
 /** Portable identity includes the declaring owner and full return/field type. */
 public final class MemberDescriptor {
     private static final List<TypeDescriptor> EMPTY_PARAMETERS = Collections.unmodifiableList(Collections.emptyList());
+    private static final Class<?>[] EMPTY_CLASSES = new Class<?>[0];
     private final MemberKind kind;
     private final String owner, name;
     private final List<TypeDescriptor> parameters;
@@ -44,7 +45,10 @@ public final class MemberDescriptor {
             }
         }
         if (parameters.size() > 255) throw new IllegalArgumentException("parameter count");
-        for (TypeDescriptor parameter : parameters) if (parameter.isVoid()) throw new IllegalArgumentException("void parameter");
+        // The private constructor receives only random-access lists built by the factories below.
+        for (int i = 0, n = parameters.size(); i < n; i++) {
+            if (parameters.get(i).isVoid()) throw new IllegalArgumentException("void parameter");
+        }
         if (kind == MemberKind.FIELD && (type.isVoid() || !parameters.isEmpty())) throw new IllegalArgumentException("field signature");
         if (kind == MemberKind.CONSTRUCTOR && (!name.equals("<init>") || !type.isVoid())) throw new IllegalArgumentException("constructor signature");
         this.type = Objects.requireNonNull(type);
@@ -68,21 +72,34 @@ public final class MemberDescriptor {
     /** Each type is validated once by fromClass; failures and their order match the former string round trip. */
     public static MemberDescriptor from(Member member) {
         Objects.requireNonNull(member, "member");
-        if (member instanceof Field) return new MemberDescriptor(MemberKind.FIELD, member.getDeclaringClass().getName(), member.getName(), TypeDescriptor.fromClass(((Field) member).getType()), EMPTY_PARAMETERS);
-        if (!(member instanceof Method) && !(member instanceof Constructor<?>)) throw new IllegalArgumentException("unsupported member type: " + member.getClass().getName());
-        String owner = member.getDeclaringClass().getName();
-        List<TypeDescriptor> values = parameterDescriptors((Executable) member);
-        return member instanceof Method
-                ? new MemberDescriptor(MemberKind.METHOD, owner, member.getName(), TypeDescriptor.fromClass(((Method) member).getReturnType()), values)
-                : new MemberDescriptor(MemberKind.CONSTRUCTOR, owner, "<init>", TypeDescriptor.fromClass(void.class), values);
+        if (member instanceof Field) return fromClasses(MemberKind.FIELD, member.getDeclaringClass(), member.getName(), ((Field) member).getType(), EMPTY_CLASSES);
+        if (member instanceof Method) {
+            Method method = (Method) member;
+            Class<?>[] params = method.getParameterCount() == 0 ? EMPTY_CLASSES : method.getParameterTypes();
+            return fromClasses(MemberKind.METHOD, method.getDeclaringClass(), method.getName(), method.getReturnType(), params);
+        }
+        if (member instanceof Constructor<?>) {
+            Constructor<?> constructor = (Constructor<?>) member;
+            Class<?>[] params = constructor.getParameterCount() == 0 ? EMPTY_CLASSES : constructor.getParameterTypes();
+            return fromClasses(MemberKind.CONSTRUCTOR, constructor.getDeclaringClass(), "<init>", void.class, params);
+        }
+        throw new IllegalArgumentException("unsupported member type: " + member.getClass().getName());
     }
-    private static List<TypeDescriptor> parameterDescriptors(Executable executable) {
-        // Avoid requesting a defensive parameter array when there are no formal parameters.
-        if (executable.getParameterCount() == 0) return EMPTY_PARAMETERS;
-        Class<?>[] params = executable.getParameterTypes();
-        if (params.length == 1) return Collections.singletonList(TypeDescriptor.fromClass(params[0]));
+    /** Builds a descriptor directly from already-resolved runtime classes without repeating reflection array copies. */
+    public static MemberDescriptor fromClasses(MemberKind kind, Class<?> owner, String name, Class<?> type, Class<?>... parameters) {
+        Objects.requireNonNull(kind, "kind");
+        Objects.requireNonNull(owner, "owner");
+        if (owner.isPrimitive() || owner.isArray()) throw new IllegalArgumentException("owner class");
+        Objects.requireNonNull(type, "type");
+        List<TypeDescriptor> values = parameterDescriptors(parameters);
+        return new MemberDescriptor(kind, owner.getName(), name, TypeDescriptor.fromClass(type), values);
+    }
+    private static List<TypeDescriptor> parameterDescriptors(Class<?>[] params) {
+        Objects.requireNonNull(params, "parameters");
+        if (params.length == 0) return EMPTY_PARAMETERS;
+        if (params.length == 1) return Collections.singletonList(TypeDescriptor.fromClass(Objects.requireNonNull(params[0], "parameter")));
         List<TypeDescriptor> values = new ArrayList<>(params.length);
-        for (Class<?> param : params) values.add(TypeDescriptor.fromClass(param));
+        for (int i = 0; i < params.length; i++) values.add(TypeDescriptor.fromClass(Objects.requireNonNull(params[i], "parameter")));
         return values;
     }
     public MemberKind kind() { return kind; }

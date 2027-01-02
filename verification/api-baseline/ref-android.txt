@@ -1,9 +1,16 @@
 Compiled from "AndroidCodeIdentities.java"
 public final class io.github.jichuo1.meguviz.ref.android.AndroidCodeIdentities {
   public static java.lang.String defaultLoadingConfiguration(android.content.Context);
+  public static java.lang.String runtimeLoadingConfiguration(android.content.Context);
+  public static java.lang.String runtimeLoadingConfiguration(android.content.pm.ApplicationInfo);
   public static io.github.jichuo1.meguviz.ref.api.evidence.CodeIdentity fromContext(android.content.Context, java.lang.String) throws java.io.IOException;
   public static io.github.jichuo1.meguviz.ref.api.evidence.CodeIdentity fromContext(android.content.Context, java.lang.String, java.lang.String) throws java.io.IOException;
   public static io.github.jichuo1.meguviz.ref.api.evidence.CodeIdentity fromApplicationInfo(android.content.pm.ApplicationInfo, java.lang.String, java.lang.String) throws java.io.IOException;
+  public static io.github.jichuo1.meguviz.ref.api.evidence.CodeIdentity fromContextDexEntries(android.content.Context, java.lang.String) throws java.io.IOException;
+  public static io.github.jichuo1.meguviz.ref.api.evidence.CodeIdentity fromContextDexEntries(android.content.Context, java.lang.String, java.lang.String) throws java.io.IOException;
+  public static io.github.jichuo1.meguviz.ref.api.evidence.CodeIdentity fromApkDexEntries(android.content.pm.ApplicationInfo) throws java.io.IOException;
+  public static io.github.jichuo1.meguviz.ref.api.evidence.CodeIdentity fromApkDexEntries(android.content.pm.ApplicationInfo, java.lang.String) throws java.io.IOException;
+  public static io.github.jichuo1.meguviz.ref.api.evidence.CodeIdentity fromApkDexEntries(android.content.pm.ApplicationInfo, java.lang.String, java.lang.String) throws java.io.IOException;
 }
 Compiled from "AndroidEnvironment.java"
 public final class io.github.jichuo1.meguviz.ref.android.AndroidEnvironment {

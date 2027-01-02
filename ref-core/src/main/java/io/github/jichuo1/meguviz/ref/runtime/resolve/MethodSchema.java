@@ -21,22 +21,30 @@ public final class MethodSchema {
     private final MemberDescriptor descriptor;
     public MethodSchema(Member member) {
         this.member = Objects.requireNonNull(member, "member");
+        MemberKind kind;
+        String name;
         if (member instanceof Method) {
             Method method = (Method) member;
+            kind = MemberKind.METHOD;
+            name = method.getName();
             parameters = method.getParameterCount() == 0 ? EMPTY_CLASSES : method.getParameterTypes();
             type = method.getReturnType();
         } else if (member instanceof Constructor<?>) {
             Constructor<?> constructor = (Constructor<?>) member;
+            kind = MemberKind.CONSTRUCTOR;
+            name = "<init>";
             parameters = constructor.getParameterCount() == 0 ? EMPTY_CLASSES : constructor.getParameterTypes();
             type = void.class;
         } else if (member instanceof Field) {
+            kind = MemberKind.FIELD;
+            name = member.getName();
             parameters = EMPTY_CLASSES;
             type = ((Field) member).getType();
         } else {
             throw new IllegalArgumentException("unsupported member type: " + member.getClass().getName());
         }
-        // Same descriptor and failure order as the former create(...) round trip, with one validation per type.
-        descriptor = MemberDescriptor.from(member);
+        // Reuse resolved runtime classes directly without a second reflection array allocation.
+        descriptor = MemberDescriptor.fromClasses(kind, member.getDeclaringClass(), name, type, parameters);
     }
     public Class<?>[] parameterTypes() { return parameters.length == 0 ? EMPTY_CLASSES : parameters.clone(); }
     public Class<?> type() { return type; }

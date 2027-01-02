@@ -123,6 +123,9 @@ MUTATIONS = [
     ("skip-final-resolver-clear", "the last in-flight release leaves caches repopulated after close",
      "                state = State.CLOSED; retired = providers; providers = null;\n                if (resolver != null) resolver.clear();",
      "                state = State.CLOSED; retired = providers; providers = null;", SCOPE, None),
+    ("skip-final-resolver-clear-close", "(companion edit of skip-final-resolver-clear)",
+     "            rawNegativeCacheMap = null;\n            if (resolver != null) resolver.retire();",
+     "            rawNegativeCacheMap = null;\n            if (resolver != null) resolver.clear();", SCOPE, None),
     ("abandoned-flight-kept", "a flight whose cleanup failed keeps blocking its key",
      "if (flight != null && flight.discard()) { flights.remove(key); flight = null; }", "", COORDINATOR, None),
     ("abandoned-flight-fills-capacity", "abandoned flights keep counting against the capacity",
@@ -147,8 +150,10 @@ MUTATIONS = [
 # Mutations applied together under one id.
 GROUPS = {"pending-after-closing": ["pending-after-closing", "pending-after-closing-placed"],
           "type-cache-ignores-loader": ["type-cache-ignores-loader", "type-cache-ignores-loader-put"],
-          "inflate-without-lock": ["inflate-without-lock", "inflate-without-lock-unlocked"]}
-HIDDEN = {"pending-after-closing-placed", "type-cache-ignores-loader-put", "inflate-without-lock-unlocked"}
+          "inflate-without-lock": ["inflate-without-lock", "inflate-without-lock-unlocked"],
+          "skip-final-resolver-clear": ["skip-final-resolver-clear", "skip-final-resolver-clear-close"]}
+HIDDEN = {"pending-after-closing-placed", "type-cache-ignores-loader-put", "inflate-without-lock-unlocked",
+          "skip-final-resolver-clear-close"}
 
 # An unrelated failing contract must not count as evidence for these regressions.
 REQUIRED_FAILURES = {

@@ -6,7 +6,7 @@ tasks.compileJava { options.debugOptions.debugLevel = "source,lines" }
 tasks.withType<Jar>().configureEach { isPreserveFileTimestamps = false; isReproducibleFileOrder = true }
 dependencyLocking { lockAllConfigurations() }
 tasks.register<JavaExec>("contractTests") {
-    dependsOn(tasks.testClasses, "querySpecHashContractTests", "providerDomainContractTests", "loaderSecurityContractTests")
+    dependsOn(tasks.testClasses, "querySpecHashContractTests", "providerDomainContractTests", "loaderSecurityContractTests", "hardeningOptimizationContractTests")
     classpath = sourceSets.test.get().runtimeClasspath
     mainClass.set("io.github.jichuo1.meguviz.ref.CoreContractTest")
     javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(17)) })
@@ -33,6 +33,13 @@ tasks.register<JavaExec>("loaderSecurityContractTests") {
     mainClass.set("io.github.jichuo1.meguviz.ref.LoaderSecurityContractTest")
     javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(17)) })
     jvmArgs("-Djava.security.manager=allow")
+    workingDir = rootProject.projectDir
+}
+tasks.register<JavaExec>("hardeningOptimizationContractTests") {
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("io.github.jichuo1.meguviz.ref.HardeningOptimizationContractTest")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(17)) })
     workingDir = rootProject.projectDir
 }
 tasks.check { dependsOn("contractTests") }
