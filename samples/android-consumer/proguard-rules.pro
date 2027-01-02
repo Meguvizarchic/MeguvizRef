@@ -29,6 +29,8 @@
 -keep,includedescriptorclasses class io.github.jichuo1.meguviz.ref.api.descriptor.MemberDescriptor {
     public static *** method(java.lang.String,java.lang.String,java.lang.String,java.lang.String[]);
     public static *** from(java.lang.reflect.Member);
+    public java.util.List parameters();
+    public java.lang.String signature();
 }
 -keep class io.github.jichuo1.meguviz.ref.api.descriptor.MemberKind { public static final *** METHOD; }
 -keep class io.github.jichuo1.meguviz.ref.api.query.AccessPolicy { public static final *** TRY_SUPPRESS_JAVA_CHECKS; }
@@ -48,6 +50,7 @@
     public *** parameters(java.lang.Class[]);
     public *** hierarchy(io.github.jichuo1.meguviz.ref.api.query.Hierarchy);
     public *** selection(io.github.jichuo1.meguviz.ref.api.query.Selection);
+    public *** resultLimit(int);
     public *** provider(java.lang.String);
     public *** build();
 }
@@ -60,11 +63,15 @@
 -keep class io.github.jichuo1.meguviz.ref.api.result.ResolutionStatus {
     public static final *** RESOLVED;
     public static final *** ALL_MATCHES;
+    public static final *** PARTIAL;
     public static final *** AMBIGUOUS;
     public static final *** UNAVAILABLE;
     public static final *** NOT_FOUND_IN_VISIBLE_UNIVERSE;
 }
--keep,includedescriptorclasses class io.github.jichuo1.meguviz.ref.api.evidence.ResolutionReceipt { public *** coverage(); }
+-keep,includedescriptorclasses class io.github.jichuo1.meguviz.ref.api.evidence.ResolutionReceipt {
+    public *** coverage();
+    public java.util.List descriptors();
+}
 -keep class io.github.jichuo1.meguviz.ref.api.result.Coverage { public boolean complete(); }
 -keep,includedescriptorclasses class io.github.jichuo1.meguviz.ref.scope.CodeScope$Options {
     public static *** defaults();
@@ -74,6 +81,7 @@
 -keep,includedescriptorclasses class io.github.jichuo1.meguviz.ref.scope.RawResolution {
     public *** status();
     public java.util.List members();
+    public *** receipt();
 }
 -keep,includedescriptorclasses class io.github.jichuo1.meguviz.ref.scope.CodeScope {
     public static *** open(java.lang.ClassLoader);

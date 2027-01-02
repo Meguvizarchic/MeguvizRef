@@ -1,8 +1,12 @@
 import org.gradle.api.publish.maven.MavenPublication
+import org.gradle.api.publish.maven.tasks.GenerateMavenPom
+import org.gradle.api.publish.maven.tasks.PublishToMavenRepository
 import org.gradle.plugins.signing.SigningExtension
 
 plugins { base }
-val centralRelease = providers.gradleProperty("meguviz.central").isPresent
+val centralRelease = providers.gradleProperty("meguviz.central").map {
+    it.toBooleanStrictOrNull() ?: error("meguviz.central must be true or false")
+}.getOrElse(false)
 val centralStaging = layout.buildDirectory.dir("central-staging")
 val isWindows = System.getProperty("os.name").lowercase().contains("win")
 val wrapperPath = layout.projectDirectory.file(if (isWindows) "gradlew.bat" else "gradlew").asFile.absolutePath
@@ -15,6 +19,26 @@ allprojects {
     }
     tasks.configureEach { if (name != "verificationStart") mustRunAfter(":verificationStart") }
     plugins.withId("maven-publish") {
+        // Normalize the generator's own output before publication, checksums or signing.
+        // Preserve all other XML bytes, including the Gradle module metadata marker.
+        tasks.withType<GenerateMavenPom>().configureEach {
+            val pomOutput = destinationFile
+            doLast {
+                val file = pomOutput.get().asFile
+                val bytes = file.readBytes()
+                var length = 0
+                for (i in bytes.indices) {
+                    if (bytes[i] == 13.toByte()) {
+                        check(i + 1 < bytes.size && bytes[i + 1] == 10.toByte()) {
+                            "Unexpected standalone CR in generated POM: $file"
+                        }
+                        continue
+                    }
+                    bytes[length++] = bytes[i]
+                }
+                if (length != bytes.size) file.writeBytes(bytes.copyOf(length))
+            }
+        }
         extensions.configure<PublishingExtension> {
             publications.withType<MavenPublication>().configureEach {
                 pom {
@@ -43,7 +67,10 @@ allprojects {
     plugins.withId("java-library") {
         if (centralRelease) extensions.configure<JavaPluginExtension> { withJavadocJar() }
     }
-    tasks.configureEach { if (name == "publishAllPublicationsToCentralRepository") mustRunAfter(":centralClean") }
+    // The aggregate has no write action. Order the individual staging writes when cleanup is scheduled.
+    tasks.withType<PublishToMavenRepository>().configureEach {
+        if (name.endsWith("PublicationToCentralRepository")) mustRunAfter(":centralClean")
+    }
 }
 val python = providers.gradleProperty("meguviz.python").orElse("python")
 val profile = providers.gradleProperty("meguviz.profile").orElse("host")

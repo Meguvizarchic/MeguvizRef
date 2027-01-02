@@ -10,7 +10,7 @@
 - 每个文件具备 GPG 签名 `.asc`，以及 `.md5`、`.sha1` 校验文件。
 - POM 包含 `name`、`description`、`url`、`license`、`developer`、`scm`。
 
-构建已按此配置：加上 `-Pmeguviz.central=true` 后，会生成 javadoc 包、对发布内容签名，并输出到 `build/central-staging`。不加该参数时，日常构建与验证行为不变。
+仅 `-Pmeguviz.central=true` 启用 Central 暂存仓库、签名和发布用 Javadoc 配置。省略该属性或显式传入 `-Pmeguviz.central=false` 时关闭这些配置。空值及其他拼写会在配置阶段报错。启用配置本身不会上传制品。
 
 ## 一次性准备
 
@@ -25,6 +25,7 @@
 ```
 
 - `centralBundle` 本身不直接运行验证任务，打包前请先执行 `verifyHost` 与 `-Pmeguviz.profile=android verifyAndroid`。
+- `centralBundle` 安排清理 `build/central-staging`，三个模块的实际写入任务均排在清理之后。单独选择写入任务不会自动请求清理。CI 只预演该任务图并检查顺序，实际签名及包内容仍须在正式发布前核验。
 - 构建强制要求 `-Pmeguviz.central=true` 与 `-Pmeguviz.profile=android`，保证发布包完整包含三个模块。
 - 签名时会弹出 Pinentry 窗口，输入 GPG 口令。
 - 产物为 `build/central/meguviz-ref-<版本>-central.zip`，内含三个模块的全部文件、签名和校验文件。

@@ -6,12 +6,293 @@ on:
   pull_request:
     paths-ignore: ['**/*.md']
   workflow_dispatch:
+    inputs:
+      ref_lookup_ab:
+        description: Compare scoped reflection lookup costs against the fixed pre-optimization revision
+        type: boolean
+        required: false
+        default: false
+      ref_receipt_ab:
+        description: Compare the same lookup workloads against the pre-receipt snapshot revision
+        type: boolean
+        required: false
+        default: false
+      ref_zero_ab:
+        description: Compare zero-parameter descriptor construction against the fixed pre-experiment revision
+        type: boolean
+        required: false
+        default: false
+      ref_owner_ab:
+        description: Compare owner validation and normalization against the fixed pre-experiment revision
+        type: boolean
+        required: false
+        default: false
+      ref_compact_ab:
+        description: Compare compact two- and three-parameter descriptors against the fixed pre-experiment revision
+        type: boolean
+        required: false
+        default: false
 permissions:
   contents: read
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
+  ref-lookup-ab:
+    name: JVM reflection lookup A/B (fixed baseline)
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.ref_lookup_ab || inputs.ref_receipt_ab || inputs.ref_zero_ab || inputs.ref_owner_ab || inputs.ref_compact_ab) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.ref_compact_ab && 55 || 40 }}
+    env:
+      BASE_SHA: ${{ inputs.ref_compact_ab && 'efbfd6ab23811701be130639033047aae72993ea' || inputs.ref_owner_ab && 'e6336daed23ed7a12c01e6343eb0307ad3f54ffc' || inputs.ref_zero_ab && '533e2d6783d4340672e06cd149e95cfd6369486b' || inputs.ref_receipt_ab && '610c731334b8b4b8d50a7d3bf1da490e8bab2c3c' || '00d4f2bf15179d9cbce1a6e4b46b61aabbd0bdfc' }}
+      ZERO_AB: ${{ inputs.ref_zero_ab && 'true' || 'false' }}
+      OWNER_AB: ${{ inputs.ref_owner_ab && 'true' || 'false' }}
+      COMPACT_AB: ${{ inputs.ref_compact_ab && 'true' || 'false' }}
+    steps:
+      - name: Require a single comparison baseline
+        if: ${{ (inputs.ref_lookup_ab && inputs.ref_receipt_ab) || (inputs.ref_zero_ab && (inputs.ref_lookup_ab || inputs.ref_receipt_ab)) || (inputs.ref_owner_ab && (inputs.ref_lookup_ab || inputs.ref_receipt_ab || inputs.ref_zero_ab)) || (inputs.ref_compact_ab && (inputs.ref_lookup_ab || inputs.ref_receipt_ab || inputs.ref_zero_ab || inputs.ref_owner_ab)) }}
+        run: exit 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: base
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@07d1f8453baaff67fb503883367f8b13e6158a54 # v6
+        with:
+          cache-provider: basic
+          cache-read-only: true
+      - name: Verify revisions and use identical benchmark sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
+          bench=benchmark-jvm/src/main/java/io/github/jichuo1/meguviz/ref/bench
+          for file in RawResolveBenchmark.java ResolveBenchmark.java DescriptorBenchmark.java; do
+            cp "candidate/$bench/$file" "base/$bench/$file"
+          done
+          diff -qr base/benchmark-jvm candidate/benchmark-jvm
+          # Verify each historical build script before sharing the reviewed candidate script.
+          case "$BASE_SHA" in
+            00d4f2bf15179d9cbce1a6e4b46b61aabbd0bdfc|610c731334b8b4b8d50a7d3bf1da490e8bab2c3c)
+              base_build_sha=9c30f15b8266c98d7def0513c62d7c35db142700301649c922b23fee18fc78ef ;;
+            533e2d6783d4340672e06cd149e95cfd6369486b)
+              base_build_sha=86a7179fc3c496aed2d44acb3ed4de6935a262e6565929dbd787127e7f72b23d ;;
+            e6336daed23ed7a12c01e6343eb0307ad3f54ffc|efbfd6ab23811701be130639033047aae72993ea)
+              base_build_sha=5b407230c8f92c8279ea80160840a888ff44aee3bb6c03a4ab67b94242cf975f ;;
+            *) echo "Unreviewed benchmark baseline: $BASE_SHA" >&2; exit 1 ;;
+          esac
+          printf '%s  base/build.gradle.kts\n' "$base_build_sha" | sha256sum -c -
+          echo '5b407230c8f92c8279ea80160840a888ff44aee3bb6c03a4ab67b94242cf975f  candidate/build.gradle.kts' | sha256sum -c -
+          cp candidate/build.gradle.kts base/build.gradle.kts
+          for file in build.gradle.kts settings.gradle.kts gradle.properties ref-core/build.gradle.kts gradle/wrapper/gradle-wrapper.properties gradle/wrapper/gradle-wrapper.jar; do
+            cmp "base/$file" "candidate/$file"
+          done
+          for arm in base candidate; do
+            git -C "$arm" diff --exit-code HEAD -- ref-core/src/main
+            extra_sources=$(git -C "$arm" ls-files --others -- ref-core/src/main)
+            test -z "$extra_sources"
+          done
+          mkdir results
+          {
+            echo "base=$BASE_SHA"
+            echo "candidate=$GITHUB_SHA"
+            echo "original_base_build_sha256=$base_build_sha"
+            echo 'order=base-1,candidate-1,candidate-2,base-2'
+            java -version 2>&1
+            uname -sm
+            lscpu | grep -E '^(Architecture|CPU\(s\)|Model name):'
+            sha256sum candidate/"$bench"/{RawResolveBenchmark,ResolveBenchmark,DescriptorBenchmark,WideTarget}.java
+            sha256sum candidate/benchmark-jvm/{build.gradle.kts,gradle.lockfile}
+            sha256sum candidate/build.gradle.kts
+          } | tee results/revisions.txt
+      - name: Measure identical fixtures in A-B-B-A order
+        shell: bash
+        run: |
+          set -euo pipefail
+          include='^io[.]github[.]jichuo1[.]meguviz[.]ref[.]bench[.](RawResolveBenchmark[.](wholeTableRawFreshScope|wholeTableRawSharedScope|rawScopeOpenClose|bridgeAllRawFreshScope|sessionEightQueriesRaw)|ResolveBenchmark[.](exactReferenceFreshTypesRaw|exactReferenceWarmTypesRaw))$'
+          if [[ "$ZERO_AB" == true ]]; then
+            include='^io[.]github[.]jichuo1[.]meguviz[.]ref[.]bench[.](DescriptorBenchmark[.](descriptorFromZero|descriptorFromZeroConstructor|methodSchemaZero|descriptorFromOneString|methodSchemaThreeInts)|RawResolveBenchmark[.](wholeTableRawFreshScope|wholeTableRawFirstTwoReads|wholeTableRawSharedScope))$'
+          elif [[ "$OWNER_AB" == true ]]; then
+            include='^io[.]github[.]jichuo1[.]meguviz[.]ref[.]bench[.](DescriptorBenchmark[.](ownerDotted|ownerDistinct|ownerRotating|ownerSlash|ownerShort|ownerUnicode|ownerLong)|RawResolveBenchmark[.](wholeTableRawFreshScope|wholeTableRawFirstTwoReads|wholeTableRawSharedScope))$'
+          elif [[ "$COMPACT_AB" == true ]]; then
+            include='^io[.]github[.]jichuo1[.]meguviz[.]ref[.]bench[.](DescriptorBenchmark[.](descriptorFromZero|descriptorFromZeroConstructor|methodSchemaZero|descriptorFromOneString|methodSchemaThreeInts|descriptorFromMixedPair|descriptorFromMixedTriple|descriptorCreateMixedTriple|descriptorFromMixedFour|methodSchemaMixedTriple|descriptorMixedEquals|descriptorMixedLastMismatch|descriptorMixedMapHit|descriptorMixedSignature|descriptorMixedFirstHash)|RawResolveBenchmark[.](wholeTableRawFreshScope|wholeTableRawFirstTwoReads|wholeTableRawSharedScope|wholeTableMixedFreshScope))$'
+          fi
+          args='-f 3 -t 1 -wi 3 -i 5 -w 1s -r 1s -prof gc -foe true'
+          printf '%s\n' "$include" "$args" >> results/revisions.txt
+          for arm in base candidate; do
+            (cd "$arm" && bash gradlew -Pmeguviz.benchmarks=true :benchmark-jvm:classes --no-configuration-cache --no-daemon --console=plain)
+          done
+          for label in base-1 candidate-1 candidate-2 base-2; do
+            arm=${label%-*}
+            (cd "$arm" && bash gradlew -Pmeguviz.benchmarks=true :benchmark-jvm:jmh "-Pjmh.include=$include" "-Pjmh.args=$args" --no-configuration-cache --no-daemon --console=plain)
+            mv "$arm/benchmark-jvm/build/reports/jmh/results.json" "results/$label.json"
+          done
+      - name: Check the complete matrix and report both orders
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from decimal import Decimal, getcontext
+          import json, os, statistics
+          # Preserve decimal JSON values through threshold comparisons and fork means.
+          getcontext().prec = 768
+          def measurement(value, positive):
+              if type(value) not in (int, Decimal):
+                  raise ValueError('Expected a numeric JMH measurement')
+              value = Decimal(value)
+              if not value.is_finite() or value < 0 or (positive and not value):
+                  raise ValueError('Invalid JMH measurement')
+              return value
+          root = Path('results')
+          names = ('wholeTableRawFreshScope', 'wholeTableRawSharedScope', 'rawScopeOpenClose',
+                   'bridgeAllRawFreshScope', 'sessionEightQueriesRaw', 'exactReferenceFreshTypesRaw', 'exactReferenceWarmTypesRaw')
+          zero_ab = os.environ['ZERO_AB'] == 'true'
+          owner_ab = os.environ['OWNER_AB'] == 'true'
+          compact_ab = os.environ['COMPACT_AB'] == 'true'
+          if sum((zero_ab, owner_ab, compact_ab)) > 1:
+              raise ValueError('Only one paired experiment may be selected')
+          if zero_ab:
+              names = ('descriptorFromZero', 'descriptorFromZeroConstructor', 'methodSchemaZero',
+                       'descriptorFromOneString', 'methodSchemaThreeInts', 'wholeTableRawFreshScope',
+                       'wholeTableRawFirstTwoReads', 'wholeTableRawSharedScope')
+          elif owner_ab:
+              names = ('ownerDotted', 'ownerDistinct', 'ownerRotating', 'ownerSlash', 'ownerShort',
+                       'ownerUnicode', 'ownerLong', 'wholeTableRawFreshScope',
+                       'wholeTableRawFirstTwoReads', 'wholeTableRawSharedScope')
+          elif compact_ab:
+              names = ('descriptorFromZero', 'descriptorFromZeroConstructor', 'methodSchemaZero',
+                       'descriptorFromOneString', 'methodSchemaThreeInts', 'descriptorFromMixedPair',
+                       'descriptorFromMixedTriple', 'descriptorCreateMixedTriple', 'descriptorFromMixedFour',
+                       'methodSchemaMixedTriple', 'descriptorMixedEquals', 'descriptorMixedLastMismatch',
+                       'descriptorMixedMapHit', 'descriptorMixedSignature', 'descriptorMixedFirstHash',
+                       'wholeTableRawFreshScope', 'wholeTableRawFirstTwoReads', 'wholeTableRawSharedScope',
+                       'wholeTableMixedFreshScope')
+              compact_minimum = {
+                  'descriptorFromMixedPair': 20, 'descriptorFromMixedTriple': 20,
+                  'descriptorCreateMixedTriple': 20, 'methodSchemaMixedTriple': 20,
+                  'methodSchemaThreeInts': 20, 'wholeTableRawFreshScope': 1500,
+                  'wholeTableRawFirstTwoReads': 3000, 'wholeTableMixedFreshScope': 60,
+              }
+              compact_consumers = {'descriptorMixedEquals', 'descriptorMixedLastMismatch',
+                                   'descriptorMixedMapHit', 'descriptorMixedSignature', 'descriptorMixedFirstHash'}
+              if not (compact_minimum.keys() | compact_consumers) <= set(names) or len(set(names)) != 19:
+                  raise ValueError('Invalid compact descriptor benchmark inventory')
+          data = {}
+          runtime = None
+          for label in ('base-1', 'candidate-1', 'candidate-2', 'base-2'):
+              rows = json.loads((root / (label + '.json')).read_text(encoding='utf-8'), parse_float=Decimal)
+              cells = {}
+              for row in rows:
+                  name = row['benchmark'].rsplit('.', 1)[-1]
+                  if name in cells or name not in names or row.get('params'):
+                      raise ValueError(f'{label}: duplicate or unexpected benchmark {name}')
+                  if owner_ab or compact_ab:
+                      fixture = 'RawResolveBenchmark' if name.startswith('wholeTable') else 'DescriptorBenchmark'
+                      if row['benchmark'] != f'io.github.jichuo1.meguviz.ref.bench.{fixture}.{name}':
+                          raise ValueError(f'{label}: unexpected benchmark class for {name}')
+                  config = (row['mode'], row['threads'], row['forks'], row['warmupIterations'], row['measurementIterations'])
+                  if config != ('avgt', 1, 3, 3, 5) or any(type(x) is not int for x in config[1:]):
+                      raise ValueError(f'{label}: unexpected benchmark settings {config}')
+                  current = tuple(row[k] for k in ('jdkVersion', 'vmVersion', 'jmhVersion', 'jvmArgs', 'warmupTime', 'measurementTime'))
+                  if current[4:] != ('1 s', '1 s'):
+                      raise ValueError(f'{label}/{name}: expected one-second warmup and measurement iterations')
+                  if runtime is None:
+                      runtime = current
+                  if current != runtime or not str(current[0]).startswith('17.') or current[2] != '1.37':
+                      raise ValueError(f'{label}: incompatible runtime {current}')
+                  time = row['primaryMetric']
+                  alloc = row['secondaryMetrics']['gc.alloc.rate.norm']
+                  if time['scoreUnit'] != 'ns/op' or alloc['scoreUnit'] != 'B/op':
+                      raise ValueError(f'{label}/{name}: unexpected units')
+                  metrics = []
+                  for metric, kind in ((time, 'time'), (alloc, 'allocation')):
+                      samples = metric['rawData']
+                      if not isinstance(samples, list) or len(samples) != 3 or any(not isinstance(fork, list) or len(fork) != 5 for fork in samples):
+                          raise ValueError(f'{label}/{name}: incomplete {kind} samples')
+                      fork_means = [statistics.mean(measurement(x, kind == 'time') for x in fork) for fork in samples]
+                      score = measurement(metric['score'], kind == 'time')
+                      mean = statistics.mean(fork_means)
+                      # This tolerance checks JMH's aggregation only, never a performance threshold.
+                      if abs(mean - score) > Decimal('1e-8') * max(abs(mean), abs(score)):
+                          raise ValueError(f'{label}/{name}: inconsistent {kind} score')
+                      metrics.append((score, statistics.median(fork_means)))
+                  cells[name] = tuple(metrics)
+              if set(cells) != set(names):
+                  raise ValueError(f'{label}: incomplete result matrix')
+              data[label] = cells
+          lines = ['## Scoped reflection A/B', '', 'Host JVM only. Each pair reports baseline / candidate time and candidate minus baseline allocation. No pooled speedup or ART inference.', '',
+                   '| Workload | Pair | Base ns/op | Candidate ns/op | Base / candidate | Base B/op | Candidate B/op | Delta B/op |',
+                   '|---|---:|---:|---:|---:|---:|---:|---:|']
+          failures = []
+          for name in names:
+              allocation_regressions = 0
+              for i in (1, 2):
+                  (a, at), (ab, am) = data[f'base-{i}'][name]
+                  (b, bt), (bb, bm) = data[f'candidate-{i}'][name]
+                  lines.append(f'| {name} | {i} | {a:.2f} | {b:.2f} | {a/b:.4f} | {ab:.2f} | {bb:.2f} | {bb-ab:+.2f} |')
+                  if zero_ab or owner_ab or compact_ab:
+                      if b * 100 > a * 105:
+                          failures.append(f'{name} pair {i}: latency regression above 5%')
+                  if compact_ab:
+                      minimum = compact_minimum.get(name)
+                      if minimum is not None and (ab - bb < minimum or am - bm < minimum):
+                          failures.append(f'{name} pair {i}: mean and median allocation savings must reach {minimum} B/op')
+                      if bb - ab > Decimal('0.5') or bm - am > Decimal('0.5'):
+                          failures.append(f'{name} pair {i}: mean or median allocation increased above 0.5 B/op')
+                      if name in compact_consumers and bt * 100 > at * 105:
+                          failures.append(f'{name} pair {i}: consumer median latency regression above 5%')
+                  if owner_ab:
+                      if name in ('ownerDotted', 'wholeTableRawFreshScope') and (b * 100 > a * 95 or bt * 100 > at * 95):
+                          failures.append(f'{name} pair {i}: mean and median latency must both improve by at least 5%')
+                      if bb - ab > Decimal('0.5') or bm - am > Decimal('0.5'):
+                          failures.append(f'{name} pair {i}: mean or median allocation increased above 0.5 B/op')
+                  if zero_ab:
+                      if name in ('descriptorFromZero', 'descriptorFromZeroConstructor'):
+                          allocation_gain = ab - bb >= 8 and am - bm >= 8
+                          latency_gain = (b * 100 <= a * 95 and bt * 100 <= at * 95
+                                          and bb - ab <= Decimal('0.5') and bm - am <= Decimal('0.5'))
+                          if not (allocation_gain or latency_gain):
+                              failures.append(f'{name} pair {i}: main criterion not met')
+                      if bb - ab > 8:
+                          allocation_regressions += 1
+              if zero_ab and name in ('descriptorFromOneString', 'methodSchemaThreeInts') and allocation_regressions == 2:
+                  failures.append(f'{name}: allocation increased above 8 B/op in both orders')
+          if zero_ab or owner_ab or compact_ab:
+              experiment = 'Compact parameters' if compact_ab else ('Owner normalization' if owner_ab else 'Zero-parameter')
+              lines.extend(['', f'### {experiment} experiment', '', 'Performance criteria: ' + ('FAIL' if failures else 'PASS')])
+              lines.extend('- ' + item for item in failures)
+              lines.extend(['', 'Medians of independent fork means:', '',
+                            '| Workload | Pair | Base ns/op | Candidate ns/op | Base B/op | Candidate B/op | Delta B/op |',
+                            '|---|---:|---:|---:|---:|---:|---:|'])
+              for name in names:
+                  for i in (1, 2):
+                      (_, at), (_, am) = data[f'base-{i}'][name]
+                      (_, bt), (_, bm) = data[f'candidate-{i}'][name]
+                      lines.append(f'| {name} | {i} | {at:.3f} | {bt:.3f} | {am:.3f} | {bm:.3f} | {bm-am:+.3f} |')
+          report = '\n'.join(lines) + '\n'
+          (root / 'comparison.md').write_text(report, encoding='utf-8')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              summary.write(report)
+          print(report)
+          if failures:
+              raise SystemExit(f'{experiment} candidate rejected by predeclared performance criteria')
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: ref-lookup-ab-${{ github.sha }}
+          retention-days: 7
+          if-no-files-found: error
+          path: results/
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -30,6 +311,50 @@ jobs:
           cmdline-tools-version: '16111833'
           packages: 'platforms;android-37.2 build-tools;37.0.0'
           log-accepted-android-sdk-licenses: false
+      - name: Check Central opt-in and preview staging order without signing or publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(-Pmeguviz.profile=android --no-configuration-cache --console=plain)
+          for flag in default false; do
+            opts=()
+            if [[ "$flag" == false ]]; then opts+=(-Pmeguviz.central=false); fi
+            bash gradlew "${args[@]}" "${opts[@]}" tasks --all > "$RUNNER_TEMP/ref-tasks-$flag.txt"
+            for module in core diagnostics android; do
+              publication=Library
+              if [[ "$module" == android ]]; then publication=Release; fi
+              grep -Eq "^:?ref-$module:publish${publication}PublicationToLocalRepository([[:space:]]|$)" "$RUNNER_TEMP/ref-tasks-$flag.txt"
+            done
+            if grep -Eq '^:?ref-(core|diagnostics|android):(sign(Library|Release)Publication|publish[^ ]*ToCentralRepository)([[:space:]]|$)' "$RUNNER_TEMP/ref-tasks-$flag.txt"; then
+              echo "Unexpected Central tasks for $flag" >&2
+              exit 1
+            fi
+          done
+          for value in '' invalid; do
+            if bash gradlew "${args[@]}" "-Pmeguviz.central=$value" help > "$RUNNER_TEMP/ref-invalid.txt" 2>&1; then
+              echo 'Invalid Central property accepted' >&2
+              exit 1
+            fi
+            grep -F 'meguviz.central must be true or false' "$RUNNER_TEMP/ref-invalid.txt"
+          done
+          bash gradlew "${args[@]}" -Pmeguviz.central=true --dry-run centralBundle | tee "$RUNNER_TEMP/ref-central-graph.txt"
+          python3 - "$RUNNER_TEMP/ref-central-graph.txt" <<'PY'
+          from pathlib import Path
+          import sys
+          tasks = [line.split()[0] for line in Path(sys.argv[1]).read_text().splitlines() if line.startswith(':') and line.endswith(' SKIPPED')]
+          if len(tasks) != len(set(tasks)):
+              raise ValueError('Duplicate task paths in Central dry-run plan')
+          clean = tasks.index(':centralClean')
+          bundle = tasks.index(':centralBundle')
+          for module, publication in [('core', 'Library'), ('diagnostics', 'Library'), ('android', 'Release')]:
+              write = tasks.index(f':ref-{module}:publish{publication}PublicationToCentralRepository')
+              sign = tasks.index(f':ref-{module}:sign{publication}Publication')
+              pom = tasks.index(f':ref-{module}:generatePomFileFor{publication}Publication')
+              if not (clean < write < bundle and pom < sign < write):
+                  raise ValueError(f'Unexpected Central task order for {module}')
+          print('Dry-run graph only: all three writes follow cleanup and signing, before bundling.')
+          print('All three POM generation tasks precede their corresponding signing tasks.')
+          PY
       - name: Contracts, consumers, ABI, Android lint/R8/test APK, and release package verification
         run: bash gradlew -Pmeguviz.profile=android -Pmeguviz.python=python3 packageRelease :samples:android-consumer:assembleReleaseAndroidTest --no-configuration-cache --build-cache --no-daemon --console=plain
       - name: Compile optional benchmark and jcstress modules
@@ -42,6 +367,11 @@ jobs:
           path: |
             verification/host-gate/
             verification/compatibility-clients/receipt.json
+            samples/jvm-consumer/build/consumer.json
+            samples/kotlin-consumer/build/kotlin-consumer.json
+            build/api/ref-*.txt
+            build/local-maven/io/github/jichuo1/meguviz/meguviz-ref-core/*/*.pom
+            build/local-maven/io/github/jichuo1/meguviz/meguviz-ref-diagnostics/*/*.pom
             ref-*/build/test-results/
             ref-android/build/reports/lint-results-release.*
             samples/android-consumer/build/outputs/mapping/release/
@@ -121,7 +451,7 @@ jobs:
             adb install -r -t samples/android-consumer/build/outputs/apk/androidTest/release/android-consumer-release-androidTest.apk
             adb shell getprop ro.build.fingerprint
             adb shell am instrument -w -r example.meguviz.test/example.meguviz.ContractInstrumentation | tee device-contracts.log
-            grep -E '^OK \([0-9]+ tests\)' device-contracts.log
+            grep -E '^OK \(15 tests\)[[:space:]]*$' device-contracts.log
   verify-windows:
     runs-on: windows-latest
     timeout-minutes: 20
@@ -137,6 +467,36 @@ jobs:
           cache-read-only: ${{ github.event_name == 'pull_request' }}
       - name: Host contracts, consumers, and ABI on Windows
         run: .\gradlew.bat verifyHost --build-cache --no-daemon --console=plain
+      - name: Verify reproducible POM generation with configuration cache reuse
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $modules = @('core', 'diagnostics')
+          $targets = @($modules | ForEach-Object { ":ref-${_}:generatePomFileForLibraryPublication" })
+          $options = @('--configuration-cache', '--configuration-cache-problems=fail', '--rerun-tasks', '--no-build-cache', '--no-daemon', '--console=plain')
+          $receipt = Get-Content -Raw 'verification/host-gate/receipt.json' | ConvertFrom-Json -AsHashtable
+          foreach ($round in 1, 2) {
+              $log = Join-Path $env:RUNNER_TEMP "pom-cache-$round.log"
+              & .\gradlew.bat @targets @options | Tee-Object -FilePath $log
+              if ($LASTEXITCODE -ne 0) { throw "POM generation failed in round $round" }
+              if ($round -eq 2 -and -not (Select-String -Path $log -SimpleMatch 'Reusing configuration cache.' -Quiet)) {
+                  throw 'Expected configuration cache reuse in the second invocation'
+              }
+              foreach ($module in $modules) {
+                  $task = ":ref-${module}:generatePomFileForLibraryPublication"
+                  if (-not (Select-String -Path $log -Pattern ('^> Task ' + [regex]::Escape($task) + '\s*$') -Quiet)) {
+                      throw "POM task did not execute in round ${round}: $module"
+                  }
+                  $file = "ref-$module/build/publications/library/pom-default.xml"
+                  $version = $receipt.version
+                  $artifact = "meguviz-ref-$module"
+                  $key = "build/local-maven/io/github/jichuo1/meguviz/$artifact/$version/$artifact-$version.pom"
+                  $expected = $receipt.artifacts[$key]
+                  $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
+                  if (-not $expected -or $actual -ne $expected) { throw "Generated POM differs from verified Maven POM: $module" }
+                  Write-Host "POM round=$round module=$module sha256=$actual"
+              }
+          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -145,4 +505,9 @@ jobs:
           path: |
             verification/host-gate/
             verification/compatibility-clients/receipt.json
+            samples/jvm-consumer/build/consumer.json
+            samples/kotlin-consumer/build/kotlin-consumer.json
+            build/api/ref-*.txt
+            build/local-maven/io/github/jichuo1/meguviz/meguviz-ref-core/*/*.pom
+            build/local-maven/io/github/jichuo1/meguviz/meguviz-ref-diagnostics/*/*.pom
             ref-*/build/test-results/

@@ -29,7 +29,10 @@ public final class ReflectionResolver {
      * table; the retained Member references (an empty table counts as one) never exceed the scope capacity, and a
      * larger table is used once without being retained. Failed enumerations are never cached.
      */
-    private final Map<TableKey, Member[]> tables = new LinkedHashMap<>(16, .75f, true);
+    // Until two distinct tables fit together, lastTable owns the sole retained table.
+    // Once promoted, the access-ordered map owns all retained tables and lastTable
+    // remains its tail. All map access and transitions use this resolver's monitor.
+    private Map<TableKey, Member[]> tables = Collections.emptyMap();
     private int tableMembers;
     /**
      * The most recently used retained table (the LRU tail), set under this monitor by every table lookup or insert and
@@ -46,46 +49,49 @@ public final class ReflectionResolver {
      * the resolver's second lookup on, so a scope that resolves once allocates nothing for it. At most
      * {@code schemaCapacity} entries; dropped with the resolver (epoch, close).
      */
-    private IdentityHashMap<ClassLoader, Map<String, Class<?>>> loaded;
-    private LinkedHashMap<LoadedKey, Boolean> loadedLru;
-    private int loadedTypes;
+    private IdentityHashMap<ClassLoader, Map<String, LoadedType>> loaded;
+    // The loader/name index owns one canonical entry per type. Reuse its identity to refresh global LRU order.
+    private LinkedHashMap<LoadedType, Boolean> loadedLru;
     /** Last coverage universe built by this resolver; immutable, so a racy read sees a complete value or another one. */
     private Universe lastUniverse;
+    private boolean closed;
     private final AtomicLong parameterReads = new AtomicLong(), candidateChecks = new AtomicLong(), lookups = new AtomicLong();
     public ReflectionResolver(int schemaCapacity) { this.schemaCapacity = schemaCapacity; }
     public long parameterReads() { return parameterReads.get(); }
     public long candidateChecks() { return candidateChecks.get(); }
     public long lookups() { return lookups.get(); }
     public synchronized int schemaSize() { return schemas.size(); }
-    public synchronized void clear() { lastUniverse = null; schemas.clear(); tables.clear(); loadedLru = null; tableMembers = 0; lastTable = null; loaded = null; loadedTypes = 0; }
+    public synchronized void clear() { lastUniverse = null; schemas.clear(); tables = Collections.emptyMap(); loadedLru = null; tableMembers = 0; lastTable = null; loaded = null; }
+    /** Permanently retires this resolver's caches so in-flight lock-split lookups cannot repopulate them after close. */
+    public synchronized void retire() { closed = true; clear(); }
     private synchronized Class<?> loadedType(ClassLoader loader, String name) {
-        Map<String, Class<?>> names = loaded == null ? null : loaded.get(loader);
-        Class<?> type = names == null ? null : names.get(name);
-        if (type != null && loadedLru != null) loadedLru.get(new LoadedKey(loader, name));
-        return type;
+        Map<String, LoadedType> names = loaded == null ? null : loaded.get(loader);
+        LoadedType entry = names == null ? null : names.get(name);
+        if (entry == null) return null;
+        loadedLru.get(entry);
+        return entry.type;
     }
     private synchronized void rememberType(ClassLoader loader, String name, Class<?> type) {
-        if (schemaCapacity <= 0) return;
+        if (closed || schemaCapacity <= 0) return;
         if (loaded == null) { loaded = new IdentityHashMap<>(4); loadedLru = new LinkedHashMap<>(16, .75f, true); }
-        Map<String, Class<?>> names = loaded.get(loader);
+        Map<String, LoadedType> names = loaded.get(loader);
         if (names == null) loaded.put(loader, names = new HashMap<>());
-        LoadedKey key = new LoadedKey(loader, name);
-        if (names.putIfAbsent(name, type) == null) {
-            loadedTypes++;
-            loadedLru.put(key, Boolean.TRUE);
-            if (loadedTypes > schemaCapacity) {
-                Iterator<LoadedKey> eldest = loadedLru.keySet().iterator();
-                LoadedKey victim = eldest.next();
-                eldest.remove();
-                Map<String, Class<?>> victimMap = loaded.get(victim.loader);
-                if (victimMap != null) {
-                    victimMap.remove(victim.name);
-                    if (victimMap.isEmpty()) loaded.remove(victim.loader);
-                }
-                loadedTypes--;
-            }
-        } else {
-            loadedLru.get(key);
+        // Loading happens outside the monitor. A racing or reentrant lookup may already have installed the entry.
+        LoadedType existing = names.get(name);
+        if (existing != null) {
+            loadedLru.get(existing);
+            return;
+        }
+        LoadedType entry = new LoadedType(loader, name, type);
+        names.put(name, entry);
+        loadedLru.put(entry, Boolean.TRUE);
+        if (loadedLru.size() > schemaCapacity) {
+            Iterator<LoadedType> eldest = loadedLru.keySet().iterator();
+            LoadedType victim = eldest.next();
+            eldest.remove();
+            Map<String, LoadedType> victimMap = loaded.get(victim.loader);
+            victimMap.remove(victim.name);
+            if (victimMap.isEmpty()) loaded.remove(victim.loader);
         }
     }
     /** {@code Class.forName(name, false, loader)} through the per-scope cache. */
@@ -112,16 +118,25 @@ public final class ReflectionResolver {
         if (type == null) { type = descriptor.resolve(loader); rememberType(loader, value, type); }
         return type;
     }
-    private synchronized MethodSchema schema(Member member) {
-        MethodSchema cached = schemas.get(member);
-        if (cached != null) return cached;
+    private MethodSchema schema(Member member) {
+        if (schemaCapacity > 0) {
+            synchronized (this) {
+                MethodSchema cached = schemas.get(member);
+                if (cached != null) return cached;
+            }
+        }
+        // Construct outside this monitor: signature resolution can invoke ClassLoader.loadClass() and ART ResolveType.
         MethodSchema result = new MethodSchema(member);
         if (!(member instanceof Field)) parameterReads.incrementAndGet();
-        if (schemaCapacity > 0) {
+        if (schemaCapacity <= 0) return result;
+        synchronized (this) {
+            if (closed) return result;
+            MethodSchema raced = schemas.get(member);
+            if (raced != null) return raced;
             schemas.put(member, result);
             if (schemas.size() > schemaCapacity) schemas.remove(schemas.keySet().iterator().next());
+            return result;
         }
-        return result;
     }
     public Outcome resolve(QuerySpec query, ClassLoader loader, ProviderRegistry registry, String codeFingerprint) {
         boolean reuse = lookups.incrementAndGet() > 1;
@@ -132,11 +147,26 @@ public final class ReflectionResolver {
             Outcome outcome;
             if (query.exactDescriptor() != null) outcome = exact(query, owner, loader, reuse);
             else {
-                outcome = directStructural(query, owner);
-                if (outcome == null) outcome = structural(query, owner);
+                // QuerySpec defensively copies nonempty arrays. Keep one snapshot for both paths.
+                Class<?>[] arguments = query.argumentClasses();
+                Class<?>[] parameters = query.parameterClasses();
+                outcome = directStructural(query, owner, parameters, arguments);
+                if (outcome == null) outcome = structural(query, owner, parameters, arguments);
                 else candidateChecks.addAndGet(outcome.coverage.inspected());
             }
             // Loading and reflection can run for a while (or run loader code), so an interrupt during them is reported.
+            if (outcome.status == ResolutionStatus.CANCELLED || !Thread.currentThread().isInterrupted()) return outcome;
+            return outcome(ResolutionStatus.CANCELLED, query, outcome.entries, false, outcome.coverage.inspected(), "interrupted", null);
+        } catch (ClassNotFoundException e) { return failure(ResolutionStatus.UNAVAILABLE, query, "owner_type_unavailable", e); }
+        catch (LinkageError e) { return failure(ResolutionStatus.PARTIAL, query, "signature_linkage_failure", e); }
+        catch (SecurityException e) { return failure(ResolutionStatus.ACCESS_DENIED, query, "query_access_denied", e); }
+    }
+    /** Validates a provider candidate without inflating the outer resolver lookup counter. */
+    private Outcome resolveExactInternal(QuerySpec query, ClassLoader loader, boolean reuse) {
+        if (Thread.currentThread().isInterrupted()) return failure(ResolutionStatus.CANCELLED, query, "interrupted", null);
+        try {
+            Class<?> owner = loadOwner(query.owner(), loader, reuse);
+            Outcome outcome = exact(query, owner, loader, reuse);
             if (outcome.status == ResolutionStatus.CANCELLED || !Thread.currentThread().isInterrupted()) return outcome;
             return outcome(ResolutionStatus.CANCELLED, query, outcome.entries, false, outcome.coverage.inspected(), "interrupted", null);
         } catch (ClassNotFoundException e) { return failure(ResolutionStatus.UNAVAILABLE, query, "owner_type_unavailable", e); }
@@ -160,16 +190,27 @@ public final class ReflectionResolver {
             Member member;
             if (d.kind() == MemberKind.METHOD) {
                 Method method = owner.getDeclaredMethod(d.name(), parameters);
-                if (method.getReturnType() != type) {
-                    // A covariant bridge can share name and arguments. Search only the declared domain.
+                Class<?> directReturn = null;
+                try { directReturn = method.getReturnType(); }
+                catch (LinkageError ignored) { }
+                if (directReturn != type) {
+                    // A covariant bridge can share name and arguments. Reuse the cached declared table and tolerate unresolvable siblings.
                     int inspected = 0;
+                    Throwable linkageFailure = null;
                     try {
-                        for (Method candidate : owner.getDeclaredMethods()) {
+                        for (Member raw : table(owner, query)) {
                             if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, Collections.emptyList(), false, inspected, "interrupted", null);
-                            if (inspected >= query.candidateBudget()) return outcome(ResolutionStatus.PARTIAL, query, Collections.emptyList(), false, inspected, "candidate_budget", null);
+                            if (inspected >= query.candidateBudget()) return outcome(ResolutionStatus.PARTIAL, query, Collections.emptyList(), false, inspected, "candidate_budget", linkageFailure);
                             inspected++;
-                            if (candidate.getName().equals(d.name()) && candidate.getReturnType() == type && candidate.getParameterCount() == parameters.length && Arrays.equals(candidate.getParameterTypes(), parameters)) return single(candidate, d, query, inspected);
+                            Method candidate = (Method) raw;
+                            if (!candidate.getName().equals(d.name()) || candidate.getParameterCount() != parameters.length) continue;
+                            try {
+                                if (candidate.getReturnType() == type && Arrays.equals(candidate.getParameterTypes(), parameters)) return single(candidate, d, query, inspected);
+                            } catch (LinkageError e) {
+                                if (linkageFailure == null) linkageFailure = e;
+                            }
                         }
+                        if (linkageFailure != null) return outcome(ResolutionStatus.PARTIAL, query, Collections.emptyList(), false, inspected, "candidate_signature_unknown", linkageFailure);
                         return outcome(ResolutionStatus.UNAVAILABLE, query, Collections.emptyList(), false, inspected, "method_return_mismatch", null);
                     } finally {
                         if (inspected != 0) candidateChecks.addAndGet(inspected);
@@ -178,15 +219,26 @@ public final class ReflectionResolver {
                 member = method;
             } else if (d.kind() == MemberKind.FIELD) {
                 Field field = owner.getDeclaredField(d.name());
-                if (field.getType() != type) {
+                Class<?> directType = null;
+                try { directType = field.getType(); }
+                catch (LinkageError ignored) { }
+                if (directType != type) {
                     int inspected = 0;
+                    Throwable linkageFailure = null;
                     try {
-                        for (Field candidate : owner.getDeclaredFields()) {
+                        for (Member raw : table(owner, query)) {
                             if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, Collections.emptyList(), false, inspected, "interrupted", null);
-                            if (inspected >= query.candidateBudget()) return outcome(ResolutionStatus.PARTIAL, query, Collections.emptyList(), false, inspected, "candidate_budget", null);
+                            if (inspected >= query.candidateBudget()) return outcome(ResolutionStatus.PARTIAL, query, Collections.emptyList(), false, inspected, "candidate_budget", linkageFailure);
                             inspected++;
-                            if (candidate.getName().equals(d.name()) && candidate.getType() == type) return single(candidate, d, query, inspected);
+                            Field candidate = (Field) raw;
+                            if (!candidate.getName().equals(d.name())) continue;
+                            try {
+                                if (candidate.getType() == type) return single(candidate, d, query, inspected);
+                            } catch (LinkageError e) {
+                                if (linkageFailure == null) linkageFailure = e;
+                            }
                         }
+                        if (linkageFailure != null) return outcome(ResolutionStatus.PARTIAL, query, Collections.emptyList(), false, inspected, "candidate_signature_unknown", linkageFailure);
                         return outcome(ResolutionStatus.UNAVAILABLE, query, Collections.emptyList(), false, inspected, "field_type_mismatch", null);
                     } finally {
                         if (inspected != 0) candidateChecks.addAndGet(inspected);
@@ -206,12 +258,12 @@ public final class ReflectionResolver {
      * enumeration then counts from zero. Only members actually found count as inspected, so classes without the member
      * use no candidate budget. The caller records the count and checks for interruption.
      */
-    private Outcome directStructural(QuerySpec query, Class<?> owner) {
-        if (query.argumentClasses() != null) return null;
+    private Outcome directStructural(QuerySpec query, Class<?> owner, Class<?>[] parameters, Class<?>[] arguments) {
+        // Even an empty argument list requests compatibility matching during enumeration.
+        if (arguments != null) return null;
         MemberKind kind = query.kind();
         Selection selection = query.selection();
         Class<?> returnClass = query.returnClass(), returnAssignable = query.returnAssignableTo();
-        Class<?>[] parameters = query.parameterClasses();
         if (kind == MemberKind.CONSTRUCTOR) {
             if (parameters == null) return null;
             Constructor<?> constructor;
@@ -250,7 +302,9 @@ public final class ReflectionResolver {
             inspected++;
             Class<?> type = direct instanceof Method ? ((Method) direct).getReturnType() : ((Field) direct).getType();
             if (returnClass != null && type != returnClass) return null;
-            if (!typed && (!first || (direct instanceof Method && ((Method) direct).isBridge()))) return null;
+            boolean uniquePublicMethod = publicLookup && returnClass != null && direct instanceof Method
+                    && isUniquePublicMethod(owner, (Method) direct);
+            if (!typed && !uniquePublicMethod && (!first || (direct instanceof Method && ((Method) direct).isBridge()))) return null;
             if (cheapMatches(direct, query) && (returnAssignable == null || returnAssignable.isAssignableFrom(type))) {
                 Entry entry = describe(direct);
                 if (entry == null) return null;
@@ -269,27 +323,44 @@ public final class ReflectionResolver {
         if (kind == MemberKind.FIELD) return publicLookup ? owner.getField(name) : owner.getDeclaredField(name);
         return publicLookup ? owner.getMethod(name, parameters) : owner.getDeclaredMethod(name, parameters);
     }
+    /**
+     * True when {@code owner.getMethods()} cannot contain a second distinct method with the same name,
+     * parameter types and return type as {@code direct}. Concrete non-static class methods override every
+     * superclass and superinterface method with the same signature; static methods are unique only when
+     * declared directly below {@link Object}.
+     */
+    private static boolean isUniquePublicMethod(Class<?> owner, Method direct) {
+        if (owner.isInterface()) return false;
+        Class<?> declaring = direct.getDeclaringClass();
+        if (declaring.isInterface()) return false;
+        int modifiers = direct.getModifiers();
+        if (Modifier.isAbstract(modifiers)) return false;
+        if (Modifier.isStatic(modifiers)) {
+            Class<?> superClass = declaring.getSuperclass();
+            return superClass == null || superClass == Object.class;
+        }
+        return true;
+    }
     /** Null when the member's types do not link or its names exceed the portable descriptor limits. */
     private static Entry describe(Member member) {
         try { return new Entry(member, MemberDescriptor.from(member)); }
         catch (LinkageError | IllegalArgumentException unknown) { return null; }
     }
     /**
-     * The walked domain has no equal Members: one declared table per distinct class (Member equality includes the
-     * declaring class, and a class file cannot declare the same name and descriptor twice) or a single getMethods/
-     * getFields table, which the JDK and ART deduplicate. Only accepted ALL matches keep a defensive set, created
-     * from the third match on, so the scope's one-slot-per-Member commit never sees duplicates.
+     * Declared tables are visited once per class. Member equality includes the declaring class, and a class
+     * cannot declare the same name and descriptor twice. Flattened public tables retain defensive deduplication
+     * by Member in first-occurrence order. The first two distinct matches need no set; UNIQUE stops at two.
      */
-    private Outcome structural(QuerySpec query, Class<?> owner) {
+    private Outcome structural(QuerySpec query, Class<?> owner, Class<?>[] parameters, Class<?>[] arguments) {
         int inspected = 0;
         try {
             List<Entry> matches = null;
             Set<Member> accepted = null;
+            boolean deduplicate = query.hierarchy() == Hierarchy.JAVA_PUBLIC;
             int depth = 0;
             boolean complete = true;
             String reason = "complete_visible_universe";
             Throwable cause = null;
-            Class<?>[] parameters = query.parameterClasses(), arguments = query.argumentClasses();
             boolean wholeTable = query.selection() == Selection.ALL && query.name() == null && parameters == null && arguments == null
                     && query.returnClass() == null && query.returnAssignableTo() == null;
             for (Class<?> current = owner; current != null; current = current.getSuperclass()) {
@@ -318,14 +389,16 @@ public final class ReflectionResolver {
                         }
                         if (matches == null) {
                             matches = new ArrayList<>(query.selection() == Selection.UNIQUE ? 2 : query.name() != null ? 10 : Math.min(members.length, query.resultLimit()));
-                        } else if (matches.size() == 1) {
-                            if (matches.get(0).member.equals(member)) continue;
-                        } else {
-                            if (accepted == null) {
-                                accepted = query.name() != null ? new HashSet<>() : new HashSet<>(Math.min(members.length, query.resultLimit()) * 4 / 3 + 1);
-                                for (Entry match : matches) accepted.add(match.member);
+                        } else if (deduplicate) {
+                            if (matches.size() == 1) {
+                                if (matches.get(0).member.equals(member)) continue;
+                            } else {
+                                if (accepted == null) {
+                                    accepted = query.name() != null ? new HashSet<>() : new HashSet<>(Math.min(members.length, query.resultLimit()) * 4 / 3 + 1);
+                                    for (Entry match : matches) accepted.add(match.member);
+                                }
+                                if (!accepted.add(member)) continue;
                             }
-                            if (!accepted.add(member)) continue;
                         }
                         matches.add(new Entry(member, descriptor));
                     } catch (LinkageError | IllegalArgumentException e) { complete = false; reason = "candidate_signature_unknown"; cause = e; continue; }
@@ -345,22 +418,53 @@ public final class ReflectionResolver {
         }
     }
     private synchronized boolean tableCached(Class<?> owner, QuerySpec query) {
-        return tables.containsKey(new TableKey(owner, TableKey.shape(query.kind(), query.hierarchy() == Hierarchy.JAVA_PUBLIC)));
+        int shape = TableKey.shape(query.kind(), query.hierarchy() == Hierarchy.JAVA_PUBLIC);
+        if (tables.isEmpty()) {
+            LastTable last = lastTable;
+            return last != null && last.owner == owner && last.shape == shape;
+        }
+        return tables.containsKey(new TableKey(owner, shape));
     }
     /** Cached structural enumeration; the arrays are never mutated or handed to callers. */
     private Member[] table(Class<?> owner, QuerySpec query) {
         int shape = TableKey.shape(query.kind(), query.hierarchy() == Hierarchy.JAVA_PUBLIC);
         LastTable last = lastTable;
         if (last != null && last.owner == owner && last.shape == shape) return last.members;
-        TableKey key = new TableKey(owner, shape);
+        TableKey key = null;
         synchronized (this) {
-            Member[] cached = tables.get(key);
-            if (cached != null) { lastTable = new LastTable(owner, shape, cached); return cached; }
+            if (tables.isEmpty()) {
+                last = lastTable;
+                if (last != null && last.owner == owner && last.shape == shape) return last.members;
+            } else {
+                key = new TableKey(owner, shape);
+                Member[] cached = tables.get(key);
+                if (cached != null) { lastTable = new LastTable(owner, shape, cached); return cached; }
+            }
         }
         Member[] fresh = members(owner, query);
         int cost = Math.max(1, fresh.length);
         if (cost > schemaCapacity) return fresh;
         synchronized (this) {
+            if (closed) return fresh;
+            // Reflection ran outside the monitor. Re-read both cache representations
+            // so a concurrent publication wins, including promotion or a clear.
+            if (tables.isEmpty()) {
+                last = lastTable;
+                if (last != null && last.owner == owner && last.shape == shape) return last.members;
+                LastTable next = new LastTable(owner, shape, fresh);
+                if (last == null || cost > schemaCapacity - tableMembers) {
+                    tableMembers = cost;
+                } else {
+                    Map<TableKey, Member[]> promoted = new LinkedHashMap<>(16, .75f, true);
+                    promoted.put(new TableKey(last.owner, last.shape), last.members);
+                    promoted.put(new TableKey(owner, shape), fresh);
+                    tables = promoted;
+                    tableMembers += cost;
+                }
+                lastTable = next;
+                return fresh;
+            }
+            if (key == null) key = new TableKey(owner, shape);
             Member[] raced = tables.get(key);
             if (raced != null) { lastTable = new LastTable(owner, shape, raced); return raced; }
             tables.put(key, fresh); tableMembers += cost;
@@ -374,13 +478,25 @@ public final class ReflectionResolver {
             return fresh;
         }
     }
-    /** Direct enumeration: a fresh copy on every call (provider domains and the verifier keep using it). */
+    private static final Member[] EMPTY_MEMBERS = new Member[0];
+    private static Member[] copyAsMembers(Object[] source) {
+        int len = source.length;
+        if (len == 0) return EMPTY_MEMBERS;
+        Member[] copy = new Member[len];
+        System.arraycopy(source, 0, copy, 0, len);
+        return copy;
+    }
+    /**
+     * Direct enumeration: returns a concrete {@code Member[]} on every call so R8 Full Mode
+     * cannot merge {@code Method[]}/{@code Field[]}/{@code Constructor[]} return paths into
+     * {@code AccessibleObject[]}, which ART's strict DEX verifier rejects against {@code Member[]}.
+     */
     static Member[] members(Class<?> owner, QuerySpec query) {
         boolean publicLookup = query.hierarchy() == Hierarchy.JAVA_PUBLIC;
         switch (query.kind()) {
-            case METHOD: return publicLookup ? owner.getMethods() : owner.getDeclaredMethods();
-            case FIELD: return publicLookup ? owner.getFields() : owner.getDeclaredFields();
-            case CONSTRUCTOR: return owner.getDeclaredConstructors();
+            case METHOD: return copyAsMembers(publicLookup ? owner.getMethods() : owner.getDeclaredMethods());
+            case FIELD: return copyAsMembers(publicLookup ? owner.getFields() : owner.getDeclaredFields());
+            case CONSTRUCTOR: return copyAsMembers(owner.getDeclaredConstructors());
             default: throw new AssertionError(query.kind());
         }
     }
@@ -429,7 +545,7 @@ public final class ReflectionResolver {
                 if (Thread.currentThread().isInterrupted()) return outcome(ResolutionStatus.CANCELLED, query, matches == null ? Collections.emptyList() : matches, false, inspected, "interrupted", null);
                 if (inspected >= query.candidateBudget()) { complete = false; reason = "candidate_budget"; cause = null; break; }
                 ++inspected;
-                Outcome verified = resolve(QuerySpec.exact(descriptor), loader, null, null);
+                Outcome verified = resolveExactInternal(QuerySpec.exact(descriptor), loader, true);
                 Entry entry = verified.status == ResolutionStatus.RESOLVED ? verified.entries.get(0) : null;
                 boolean inDomain = entry != null && inDomain(owner, entry.member.getDeclaringClass(), query)
                         && (publicDomain == null || Modifier.isPublic(entry.member.getModifiers()));
@@ -515,9 +631,8 @@ public final class ReflectionResolver {
         }
         if (declaring == null) return null;
         QuerySpec exactQuery = QuerySpec.exact(descriptor);
-        boolean reuse = lookups.incrementAndGet() > 1;
         try {
-            Outcome verified = exact(exactQuery, declaring, loader, reuse);
+            Outcome verified = exact(exactQuery, declaring, loader, true);
             return verified.status == ResolutionStatus.RESOLVED ? verified.entries.get(0) : null;
         } catch (ClassNotFoundException | LinkageError | SecurityException failure) { return null; }
     }
@@ -571,22 +686,15 @@ public final class ReflectionResolver {
         final Member[] members;
         LastTable(Class<?> owner, int shape, Member[] members) { this.owner = owner; this.shape = shape; this.members = members; }
     }
-    private static final class LoadedKey {
+    private static final class LoadedType {
         final ClassLoader loader;
         final String name;
-        final int hash;
-        LoadedKey(ClassLoader loader, String name) {
+        final Class<?> type;
+        LoadedType(ClassLoader loader, String name, Class<?> type) {
             this.loader = loader;
             this.name = name;
-            this.hash = System.identityHashCode(loader) * 31 + name.hashCode();
+            this.type = type;
         }
-        @Override public boolean equals(Object other) {
-            if (this == other) return true;
-            if (!(other instanceof LoadedKey)) return false;
-            LoadedKey that = (LoadedKey) other;
-            return loader == that.loader && name.equals(that.name);
-        }
-        @Override public int hashCode() { return hash; }
     }
     private static final class TableKey {
         final Class<?> owner;

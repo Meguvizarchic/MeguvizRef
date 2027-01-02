@@ -26,6 +26,10 @@ import dalvik.system.InMemoryDexClassLoader;
 import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -93,6 +97,7 @@ public final class ContractInstrumentation extends Instrumentation {
             accessPolicies(); count++;
             bridgeMethods(); count++;
             inheritedMembers(); count++;
+            receiptSnapshots(); count++;
             hiddenApiParity(); count++;
             concurrentClose(); count++;
             result.putString("stream", "\nOK (" + count + " tests)\n");
@@ -157,6 +162,120 @@ public final class ContractInstrumentation extends Instrumentation {
             var query = QuerySpec.builder(Derived.class, MemberKind.METHOD).name("inherited").returns(int.class).parameters(int.class).hierarchy(Hierarchy.SUPERCLASSES).build();
             require(Integer.valueOf(8).equals(scope.bindMethod(query).call1(new Derived(), 7)), "superclass invocation");
         }
+        // Exercise the structural path on the test APK's own retained classes, including the covariant bridge.
+        List<Method> declared = Arrays.asList(Derived.class.getDeclaredMethods());
+        require(declared.size() >= 3 && new HashSet<>(declared).size() == declared.size(), "distinct declared methods");
+        List<Method> inherited = new ArrayList<>();
+        for (Class<?> type : new Class<?>[]{Derived.class, Base.class}) {
+            for (Method method : type.getDeclaredMethods()) {
+                if (method.getName().equals("value")) inherited.add(method);
+            }
+        }
+        require(inherited.size() == 3 && new HashSet<>(inherited).size() == inherited.size(), "distinct covariant declarations");
+        var table = QuerySpec.builder(Derived.class, MemberKind.METHOD).selection(Selection.ALL).build();
+        var values = QuerySpec.builder(Derived.class, MemberKind.METHOD).name("value")
+                .hierarchy(Hierarchy.SUPERCLASSES).selection(Selection.ALL).build();
+        try (CodeScope scope = CodeScope.open(Derived.class.getClassLoader())) {
+            for (int pass = 0; pass < 2; pass++) {
+                var actual = scope.resolveRaw(table);
+                require(actual.status() == ResolutionStatus.ALL_MATCHES && declared.equals(actual.members()), "declared method order");
+                var chain = scope.resolveRaw(values);
+                require(chain.status() == ResolutionStatus.ALL_MATCHES && inherited.equals(chain.members()), "covariant hierarchy order");
+            }
+            require(Long.valueOf(0).equals(scope.diagnostics().get("bindings")), "raw enumeration creates no bindings");
+            require(Long.valueOf(0).equals(scope.diagnostics().get("cacheHits")), "raw enumeration bypasses completed results");
+            var bound = scope.resolve(values);
+            require(bound.status() == ResolutionStatus.ALL_MATCHES && bound.receipt().coverage().complete(), "complete inherited bindings");
+            require(bound.members().size() == inherited.size(), "one binding per declaration");
+            for (int i = 0; i < inherited.size(); i++) {
+                require(inherited.get(i).equals(scope.exportRaw(bound.members().get(i))), "inherited binding order");
+            }
+        }
+    }
+    /** Exercise both result shapes against the retained fixture on the device's actual reflection order. */
+    private static void receiptSnapshots() throws Exception {
+        descriptorParameterSnapshots();
+        var fullQuery = QuerySpec.builder(Derived.class, MemberKind.METHOD).selection(Selection.ALL).build();
+        var limited = QuerySpec.builder(Derived.class, MemberKind.METHOD).selection(Selection.ALL).resultLimit(2).build();
+        List<MemberDescriptor> expected = new ArrayList<>();
+        List<MemberDescriptor> rawSnapshot;
+        List<MemberDescriptor> boundSnapshot;
+        try (CodeScope scope = CodeScope.open(Derived.class.getClassLoader())) {
+            var full = scope.resolveRaw(fullQuery);
+            require(full.status() == ResolutionStatus.ALL_MATCHES && full.members().size() > 2, "receipt fixture size");
+            for (int i = 0; i < 2; i++) expected.add(MemberDescriptor.from(full.members().get(i)));
+            require(!expected.get(0).equals(expected.get(1)), "distinct receipt descriptors");
+            var raw = scope.resolveRaw(limited);
+            require(raw.status() == ResolutionStatus.PARTIAL && !raw.receipt().coverage().complete(), "raw partial coverage");
+            require(raw.members().size() == 2 && Long.valueOf(0).equals(scope.diagnostics().get("bindings")), "raw partial ownership");
+            var bound = scope.resolve(limited);
+            require(bound.status() == ResolutionStatus.PARTIAL && !bound.receipt().coverage().complete(), "bound partial coverage");
+            require(bound.members().size() == 2, "bound partial member count");
+            for (int i = 0; i < 2; i++) {
+                require(full.members().get(i).equals(raw.members().get(i)), "raw partial order");
+                require(raw.members().get(i).equals(scope.exportRaw(bound.members().get(i))), "bound partial order");
+            }
+            rawSnapshot = raw.receipt().descriptors();
+            boundSnapshot = bound.receipt().descriptors();
+            require(expected.equals(rawSnapshot) && expected.equals(boundSnapshot), "ordered receipt descriptors");
+            scope.advanceCodeEpoch("receipt fixture reset");
+            require(expected.equals(rawSnapshot) && expected.equals(boundSnapshot), "receipt survives epoch change");
+        }
+        for (List<MemberDescriptor> snapshot : Arrays.asList(rawSnapshot, boundSnapshot)) {
+            require(expected.equals(snapshot), "receipt survives close");
+            boolean rejected = false;
+            try { snapshot.set(0, expected.get(1)); }
+            catch (UnsupportedOperationException immutable) { rejected = true; }
+            require(rejected && expected.equals(snapshot), "receipt rejects replacement");
+            rejected = false;
+            try { snapshot.subList(0, 1).clear(); }
+            catch (UnsupportedOperationException immutable) { rejected = true; }
+            require(rejected && expected.equals(snapshot), "receipt rejects sublist mutation");
+        }
+    }
+    private static void descriptorParameterSnapshots() throws Exception {
+        MemberDescriptor pair = MemberDescriptor.from(String.class.getDeclaredMethod("indexOf", String.class, int.class));
+        MemberDescriptor triple = MemberDescriptor.from(String.class.getDeclaredMethod("valueOf", char[].class, int.class, int.class));
+        require(pair.signature().equals("java.lang.String#indexOf(Ljava/lang/String;I)I"), "mixed pair signature");
+        require(triple.signature().equals("java.lang.String#valueOf([CII)Ljava/lang/String;"), "array triple signature");
+        require(pair.equals(MemberDescriptor.method("java.lang.String", "indexOf", "I", "Ljava/lang/String;", "I")), "mixed pair equality");
+        require(triple.equals(MemberDescriptor.method("java.lang.String", "valueOf", "Ljava/lang/String;", "[C", "I", "I")), "array triple equality");
+        for (MemberDescriptor descriptor : Arrays.asList(pair, triple)) {
+            List<?> values = descriptor.parameters();
+            require(values instanceof java.util.RandomAccess, "indexed descriptor parameters");
+            List<?> copy = new ArrayList<>(values);
+            List<?> control = java.util.Collections.unmodifiableList(new ArrayList<>(values));
+            require(parameterMutationBehavior(values) == parameterMutationBehavior(control), "parameter mutation parity");
+            int hash = descriptor.hashCode();
+            Object[] elements = values.toArray();
+            elements[0] = null;
+            require(values.equals(copy) && copy.equals(values) && !values.contains(null), "parameter snapshot isolation");
+            boolean rejected = false;
+            try { values.subList(0, 1).clear(); }
+            catch (UnsupportedOperationException immutable) { rejected = true; }
+            require(rejected, "parameter sublist mutation rejected");
+            java.util.Iterator<?> iterator = values.iterator();
+            iterator.next();
+            rejected = false;
+            try { iterator.remove(); }
+            catch (UnsupportedOperationException immutable) { rejected = true; }
+            require(rejected && values.equals(copy) && descriptor.hashCode() == hash, "parameter iterator mutation rejected");
+        }
+    }
+    /** Compare no-op mutators with the original wrapper on the same Android runtime. */
+    private static <T> int parameterMutationBehavior(List<T> values) {
+        int rejected = 0;
+        try { values.removeIf(value -> false); }
+        catch (UnsupportedOperationException expected) { rejected |= 1; }
+        try { values.replaceAll(value -> value); }
+        catch (UnsupportedOperationException expected) { rejected |= 2; }
+        try { values.sort((left, right) -> 0); }
+        catch (UnsupportedOperationException expected) { rejected |= 4; }
+        try { values.subList(0, 0).clear(); }
+        catch (UnsupportedOperationException expected) { rejected |= 8; }
+        try { values.remove(null); }
+        catch (UnsupportedOperationException expected) { rejected |= 16; }
+        return rejected;
     }
     /** The library must see exactly what platform reflection shows this app, never more. */
     private static void hiddenApiParity() throws Exception {

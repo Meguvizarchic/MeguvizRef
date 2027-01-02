@@ -10,7 +10,12 @@ android {
     enableKotlin = false
     defaultConfig { minSdk = 27; consumerProguardFiles("consumer-rules.pro") }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
-    publishing { singleVariant("release") { withSourcesJar(); if (providers.gradleProperty("meguviz.central").isPresent) withJavadocJar() } }
+    publishing {
+        singleVariant("release") {
+            withSourcesJar()
+            if (providers.gradleProperty("meguviz.central").orNull == "true") withJavadocJar()
+        }
+    }
     packaging.resources.excludes.removeAll(setOf("/META-INF/LICENSE", "/META-INF/NOTICE"))
 }
 dependencies { api(project(":ref-core")) }

@@ -23,21 +23,30 @@ import java.util.concurrent.atomic.*;
 /** Synchronous code lifetime. close rejects new work without waiting for in-flight target methods. */
 public final class CodeScope implements AutoCloseable {
     public enum State { OPEN, RETIRING, CLOSED }
+    private static final int DEFAULT_CAPACITY = 4096;
+    private static final int DEFAULT_SINGLE_FLIGHT_TIMEOUT_MILLIS = 2000;
+    private static final boolean DEFAULT_NEGATIVE_CACHE = false;
+    private static final boolean DEFAULT_RAW_CACHE = false;
     /** Immutable configuration for {@link #openWithOptions(ClassLoader, Options)}. */
     public static final class Options {
-        private static final Options DEFAULTS = new Options(AccessPolicy.PRESERVE_JAVA_ACCESS, 4096, 2000, false, false);
+        private static final Options DEFAULTS = new Options(AccessPolicy.PRESERVE_JAVA_ACCESS, DEFAULT_CAPACITY,
+                DEFAULT_SINGLE_FLIGHT_TIMEOUT_MILLIS, DEFAULT_NEGATIVE_CACHE, DEFAULT_RAW_CACHE, 0);
         private final AccessPolicy accessPolicy;
         private final int capacity;
         private final long singleFlightTimeoutMillis;
         private final boolean negativeCache;
         private final boolean rawCache;
-        private Options(AccessPolicy accessPolicy, int capacity, long singleFlightTimeoutMillis, boolean negativeCache, boolean rawCache) {
+        /** 0 means derived from {@link #capacity} via {@link #defaultNegativeCacheCapacity(int)}. */
+        private final int negativeCacheCapacity;
+        private Options(AccessPolicy accessPolicy, int capacity, long singleFlightTimeoutMillis, boolean negativeCache, boolean rawCache, int negativeCacheCapacity) {
             this.accessPolicy = Objects.requireNonNull(accessPolicy, "accessPolicy");
             this.capacity = requireCapacity(capacity);
             if (singleFlightTimeoutMillis < 1L || singleFlightTimeoutMillis > 600000L) throw new IllegalArgumentException("singleFlightTimeoutMillis");
+            if (negativeCacheCapacity != 0 && (negativeCacheCapacity < 1 || negativeCacheCapacity > 1000000)) throw new IllegalArgumentException("negativeCacheCapacity");
             this.singleFlightTimeoutMillis = singleFlightTimeoutMillis;
             this.negativeCache = negativeCache;
             this.rawCache = rawCache;
+            this.negativeCacheCapacity = negativeCacheCapacity;
         }
         public static Options defaults() { return DEFAULTS; }
         public AccessPolicy accessPolicy() { return accessPolicy; }
@@ -45,28 +54,35 @@ public final class CodeScope implements AutoCloseable {
         public long singleFlightTimeoutMillis() { return singleFlightTimeoutMillis; }
         public boolean negativeCache() { return negativeCache; }
         public boolean rawCache() { return rawCache; }
-        public Options withAccessPolicy(AccessPolicy policy) { return new Options(policy, capacity, singleFlightTimeoutMillis, negativeCache, rawCache); }
-        public Options withCapacity(int value) { return new Options(accessPolicy, value, singleFlightTimeoutMillis, negativeCache, rawCache); }
-        public Options withSingleFlightTimeoutMillis(long millis) { return new Options(accessPolicy, capacity, millis, negativeCache, rawCache); }
-        public Options withNegativeCache(boolean enabled) { return new Options(accessPolicy, capacity, singleFlightTimeoutMillis, enabled, rawCache); }
-        public Options withRawCache(boolean enabled) { return new Options(accessPolicy, capacity, singleFlightTimeoutMillis, negativeCache, enabled); }
+        public int negativeCacheCapacity() { return negativeCacheCapacity > 0 ? negativeCacheCapacity : defaultNegativeCacheCapacity(capacity); }
+        public Options withAccessPolicy(AccessPolicy policy) { return new Options(policy, capacity, singleFlightTimeoutMillis, negativeCache, rawCache, negativeCacheCapacity); }
+        public Options withCapacity(int value) { return new Options(accessPolicy, value, singleFlightTimeoutMillis, negativeCache, rawCache, negativeCacheCapacity); }
+        public Options withSingleFlightTimeoutMillis(long millis) { return new Options(accessPolicy, capacity, millis, negativeCache, rawCache, negativeCacheCapacity); }
+        public Options withNegativeCache(boolean enabled) { return new Options(accessPolicy, capacity, singleFlightTimeoutMillis, enabled, rawCache, negativeCacheCapacity); }
+        public Options withRawCache(boolean enabled) { return new Options(accessPolicy, capacity, singleFlightTimeoutMillis, negativeCache, enabled, negativeCacheCapacity); }
+        public Options withNegativeCacheCapacity(int value) {
+            if (value < 1 || value > 1000000) throw new IllegalArgumentException("negativeCacheCapacity");
+            return new Options(accessPolicy, capacity, singleFlightTimeoutMillis, negativeCache, rawCache, value);
+        }
         @Override public boolean equals(Object other) {
             if (this == other) return true;
             if (!(other instanceof Options)) return false;
             Options o = (Options) other;
             return accessPolicy == o.accessPolicy && capacity == o.capacity
                     && singleFlightTimeoutMillis == o.singleFlightTimeoutMillis
-                    && negativeCache == o.negativeCache && rawCache == o.rawCache;
+                    && negativeCache == o.negativeCache && rawCache == o.rawCache
+                    && negativeCacheCapacity() == o.negativeCacheCapacity();
         }
         @Override public int hashCode() {
             int value = Objects.hashCode(accessPolicy);
             value = 31 * value + capacity;
             value = 31 * value + Long.hashCode(singleFlightTimeoutMillis);
             value = 31 * value + (negativeCache ? 1231 : 1237);
-            return 31 * value + (rawCache ? 1231 : 1237);
+            value = 31 * value + (rawCache ? 1231 : 1237);
+            return 31 * value + negativeCacheCapacity();
         }
     }
-    /** Number of lock-free hot query slots kept alongside {@link #recent} while cache has headroom below capacity. */
+    /** Number of lock-free hot query slots kept alongside {@link #recent} for alternating positive cache hits. */
     private static final int RECENT_SLOTS = 8;
     /** Sign bit of every admission word; set exactly once per word by close, under the lock. */
     private static final int CLOSING = Integer.MIN_VALUE;
@@ -97,6 +113,7 @@ public final class CodeScope implements AutoCloseable {
     private final Object lock = new Object();
     private final AccessPolicy accessPolicy;
     private final int capacity;
+    private final int negativeCacheCapacity;
     private final int singleFlightTimeoutMillis;
     private final boolean negativeCache, rawCache;
     /**
@@ -121,7 +138,9 @@ public final class CodeScope implements AutoCloseable {
     private long codeEpoch, nextSlot = 1, cacheHits;
     private boolean resolved;
     private Map<QuerySpec, ResolutionResult> cache;
+    private Map<QuerySpec, ResolutionResult> negativeCacheMap;
     private Map<QuerySpec, RawResolution> rawCacheMap;
+    private Map<QuerySpec, RawResolution> rawNegativeCacheMap;
     /**
      * Lock-free view of the cache's most recently used entry. Set under the lock by a cache hit, cleared by every put
      * (the new entry becomes the tail) and with the cache, so whenever it is non-null it is the LRU tail and serving it
@@ -129,8 +148,9 @@ public final class CodeScope implements AutoCloseable {
      */
     private volatile Recent recent;
     /**
-     * Copy-on-write 8-slot lock-free hot table for alternating queries while {@code capacity > RECENT_SLOTS} and cache
-     * is below capacity; cleared and replayed into approximate LRU order before eviction, and cleared on epoch/close.
+     * Copy-on-write 8-slot lock-free hot table for alternating positive queries while {@code capacity > RECENT_SLOTS};
+     * flushed into approximate LRU order and cleared before an eviction, then rebuilt automatically on subsequent hits,
+     * and cleared on epoch/close.
      */
     private volatile Recent[] recentTable;
     /** Hits served from {@link #recent} or {@link #recentTable}, created with the first memo; diagnostics add its sum to cacheHits. */
@@ -145,8 +165,9 @@ public final class CodeScope implements AutoCloseable {
     private ProviderRegistry providers;
     private String codeFingerprint;
     private volatile String closeFailureType;
-    private CodeScope(ClassLoader loader, AccessPolicy accessPolicy, int capacity, int singleFlightTimeoutMillis, boolean negativeCache, boolean rawCache) {
+    private CodeScope(ClassLoader loader, AccessPolicy accessPolicy, int capacity, int singleFlightTimeoutMillis, boolean negativeCache, boolean rawCache, int negativeCacheCapacity) {
         this.capacity = requireCapacity(capacity);
+        this.negativeCacheCapacity = negativeCacheCapacity;
         this.loader = loader; this.accessPolicy = Objects.requireNonNull(accessPolicy);
         this.singleFlightTimeoutMillis = singleFlightTimeoutMillis;
         this.negativeCache = negativeCache; this.rawCache = rawCache;
@@ -154,6 +175,9 @@ public final class CodeScope implements AutoCloseable {
     private static int requireCapacity(int capacity) {
         if (capacity < 1 || capacity > 1000000) throw new IllegalArgumentException("capacity");
         return capacity;
+    }
+    private static int defaultNegativeCacheCapacity(int capacity) {
+        return Math.min(512, Math.max(16, capacity / 4));
     }
     /** The text of {@code UUID(prefix, sequence)} in two allocations; Android's UUID.toString builds a dozen per call. */
     private static String newIdentity() {
@@ -167,13 +191,22 @@ public final class CodeScope implements AutoCloseable {
         }
         return new String(text);
     }
-    public static CodeScope open(ClassLoader loader) { return new CodeScope(loader, AccessPolicy.PRESERVE_JAVA_ACCESS, 4096, 2000, false, false); }
-    /** Default capacity 4096 with an explicit access policy. */
-    public static CodeScope open(ClassLoader loader, AccessPolicy accessPolicy) { return new CodeScope(loader, accessPolicy, 4096, 2000, false, false); }
-    public static CodeScope open(ClassLoader loader, AccessPolicy accessPolicy, int capacity) { return new CodeScope(loader, accessPolicy, capacity, 2000, false, false); }
+    public static CodeScope open(ClassLoader loader) {
+        return new CodeScope(loader, AccessPolicy.PRESERVE_JAVA_ACCESS, DEFAULT_CAPACITY,
+                DEFAULT_SINGLE_FLIGHT_TIMEOUT_MILLIS, DEFAULT_NEGATIVE_CACHE, DEFAULT_RAW_CACHE, defaultNegativeCacheCapacity(DEFAULT_CAPACITY));
+    }
+    /** Default capacity {@value #DEFAULT_CAPACITY} with an explicit access policy. */
+    public static CodeScope open(ClassLoader loader, AccessPolicy accessPolicy) {
+        return new CodeScope(loader, accessPolicy, DEFAULT_CAPACITY,
+                DEFAULT_SINGLE_FLIGHT_TIMEOUT_MILLIS, DEFAULT_NEGATIVE_CACHE, DEFAULT_RAW_CACHE, defaultNegativeCacheCapacity(DEFAULT_CAPACITY));
+    }
+    public static CodeScope open(ClassLoader loader, AccessPolicy accessPolicy, int capacity) {
+        return new CodeScope(loader, accessPolicy, capacity,
+                DEFAULT_SINGLE_FLIGHT_TIMEOUT_MILLIS, DEFAULT_NEGATIVE_CACHE, DEFAULT_RAW_CACHE, defaultNegativeCacheCapacity(capacity));
+    }
     public static CodeScope openWithOptions(ClassLoader loader, Options options) {
         Objects.requireNonNull(options, "options");
-        return new CodeScope(loader, options.accessPolicy(), options.capacity(), (int) options.singleFlightTimeoutMillis(), options.negativeCache(), options.rawCache());
+        return new CodeScope(loader, options.accessPolicy(), options.capacity(), (int) options.singleFlightTimeoutMillis(), options.negativeCache(), options.rawCache(), options.negativeCacheCapacity());
     }
     public AccessPolicy accessPolicy() { return accessPolicy; }
     public boolean usesLoader(ClassLoader candidate) { synchronized (lock) { return state == State.OPEN && loader == candidate; } }
@@ -252,19 +285,27 @@ public final class CodeScope implements AutoCloseable {
         Objects.requireNonNull(query);
         Context context = null;
         RawResolution hit = null;
+        long hitEpoch = 0;
+        ReflectionResolver hitResolver = null;
         synchronized (lock) {
             if (state != State.OPEN) return RawResolution.failed(failure(query, ResolutionStatus.STALE, "scope_closed"));
             if (Thread.currentThread().isInterrupted()) return RawResolution.failed(failure(query, ResolutionStatus.CANCELLED, "interrupted"));
             resolved = true;
-            if (rawCacheMap != null) {
-                RawResolution cachedRaw = rawCacheMap.get(query);
-                if (cachedRaw != null) { cacheHits++; return cachedRaw; }
-            }
+            RawResolution cachedRaw = cachedRaw(query);
+            if (cachedRaw != null) { cacheHits++; return cachedRaw; }
             ResolutionResult cached = cachedWithoutMemo(query);
             if (cached != null) {
                 hit = raw(cached);
                 cacheHits++;
-                if (accessPolicy == AccessPolicy.PRESERVE_JAVA_ACCESS) return hit;
+                if (accessPolicy == AccessPolicy.PRESERVE_JAVA_ACCESS || cached.members().isEmpty()) {
+                    if (rawCache && cached.members().isEmpty()
+                            && isNegativeCacheable(hit.status(), hit.receipt().coverage(), hit.receipt().reason())) {
+                        putRawNegative(query, hit);
+                    }
+                    return hit;
+                }
+                hitEpoch = codeEpoch;
+                hitResolver = resolver;
             } else context = context();
             admission.incrementAndGet(); // access preparation or uncached resolution counts as in-flight work
         }
@@ -277,12 +318,22 @@ public final class CodeScope implements AutoCloseable {
             }
             // prepareAccess does nothing under the other policy, so a large ALL result is not walked a second time.
             if (accessPolicy == AccessPolicy.TRY_SUPPRESS_JAVA_CHECKS) for (Member member : result.members()) prepareAccess(member);
-            if (hit == null && rawCache && isCacheable(result.status(), result.receipt().coverage(), result.receipt().reason())) {
-                synchronized (lock) {
-                    if (current(context)) {
-                        if (rawCacheMap == null) rawCacheMap = new LinkedHashMap<>(16, .75f, true);
-                        rawCacheMap.put(query, result);
-                        if (rawCacheMap.size() > capacity) rawCacheMap.remove(rawCacheMap.keySet().iterator().next());
+            if (rawCache) {
+                boolean positive = isPositiveCacheable(result.status(), result.receipt().coverage());
+                boolean negative = !positive && isNegativeCacheable(result.status(), result.receipt().coverage(), result.receipt().reason());
+                if (positive || negative) {
+                    synchronized (lock) {
+                        boolean stillCurrent = context != null ? current(context)
+                                : (state == State.OPEN && codeEpoch == hitEpoch && resolver == hitResolver);
+                        if (stillCurrent) {
+                            if (positive) {
+                                if (rawCacheMap == null) rawCacheMap = new LinkedHashMap<>(16, .75f, true);
+                                rawCacheMap.put(query, result);
+                                if (rawCacheMap.size() > capacity) rawCacheMap.remove(rawCacheMap.keySet().iterator().next());
+                            } else {
+                                putRawNegative(query, result);
+                            }
+                        }
                     }
                 }
             }
@@ -327,10 +378,8 @@ public final class CodeScope implements AutoCloseable {
     private RawResolution resolveUncachedRaw(QuerySpec query, Context context) {
         synchronized (lock) {
             if (!current(context)) return RawResolution.failed(failure(query, ResolutionStatus.STALE, "scope_invalidated"));
-            if (rawCacheMap != null) {
-                RawResolution cachedRaw = rawCacheMap.get(query);
-                if (cachedRaw != null) { cacheHits++; return cachedRaw; }
-            }
+            RawResolution cachedRaw = cachedRaw(query);
+            if (cachedRaw != null) { cacheHits++; return cachedRaw; }
             ResolutionResult cached = cachedWithoutMemo(query);
             if (cached != null) { cacheHits++; return raw(cached); }
         }
@@ -365,7 +414,7 @@ public final class CodeScope implements AutoCloseable {
         ReflectionResolver.Outcome outcome = context.resolver.resolve(query, context.loader, context.providers, context.codeFingerprint);
         synchronized (lock) {
             if (!current(context)) return failure(query, ResolutionStatus.STALE, "scope_invalidated");
-            // Resolver outcomes are distinct by Member: structural uses visited, provider uses seen, and exact has one entry.
+            // Declared tables are disjoint by declaring class. Public and provider results are deduplicated by Member.
             int entryCount = outcome.entries.size();
             Bindings table = bindings;
             if ((long) table.size + entryCount > capacity) {
@@ -402,11 +451,15 @@ public final class CodeScope implements AutoCloseable {
             }
             ResolutionReceipt receipt = new ResolutionReceipt(query.summary(), query.selection(), outcome.status, outcome.coverage, descriptors, outcome.reason, outcome.cause);
             ResolutionResult result = new ResolutionResult(outcome.status, members, receipt);
-            if (isCacheable(outcome.status, outcome.coverage, outcome.reason)) {
+            if (isPositiveCacheable(outcome.status, outcome.coverage)) {
                 if (cache == null) cache = new LinkedHashMap<>(16, .75f, true);
-                if (recentTable != null && cache.size() + 1 >= capacity) flushAndClearRecentTable();
+                if (recentTable != null && cache.size() >= capacity && !cache.containsKey(query)) flushAndClearRecentTable();
                 cache.put(query, result); if (recent != null) recent = null;
                 if (cache.size() > capacity) cache.remove(cache.keySet().iterator().next());
+            } else if (isNegativeCacheable(outcome.status, outcome.coverage, outcome.reason)) {
+                if (negativeCacheMap == null) negativeCacheMap = new LinkedHashMap<>(16, .75f, true);
+                negativeCacheMap.put(query, result);
+                if (negativeCacheMap.size() > negativeCacheCapacity) negativeCacheMap.remove(negativeCacheMap.keySet().iterator().next());
             }
             return result;
         }
@@ -421,27 +474,45 @@ public final class CodeScope implements AutoCloseable {
         if (slot == null) { slot = new Slot(nextSlot++, entry.member, entry.descriptor); memberSlots.put(entry.member, slot); bindings.append(slot); }
         return new ResolvedMember(scopeId, codeEpoch, slot.number, slot.descriptor);
     }
-    private boolean isCacheable(ResolutionStatus status, Coverage coverage, String reason) {
-        if (coverage.complete() && (status == ResolutionStatus.RESOLVED || status == ResolutionStatus.ALL_MATCHES)) return true;
+    private static boolean isPositiveCacheable(ResolutionStatus status, Coverage coverage) {
+        return coverage.complete() && (status == ResolutionStatus.RESOLVED || status == ResolutionStatus.ALL_MATCHES);
+    }
+    private boolean isNegativeCacheable(ResolutionStatus status, Coverage coverage, String reason) {
         if (!negativeCache) return false;
         if (status == ResolutionStatus.NOT_FOUND_IN_VISIBLE_UNIVERSE && coverage.complete()) return true;
         return status == ResolutionStatus.UNAVAILABLE && ("not_found_or_filtered".equals(reason)
                 || "owner_type_unavailable".equals(reason) || "method_return_mismatch".equals(reason)
                 || "field_type_mismatch".equals(reason));
     }
-    /** Caller holds the lock. Every access-ordered hit moves the entry to the tail, so the memo follows it. */
+    /** Caller holds the lock. Every access-ordered positive hit moves the entry to the tail, so the memo follows it. */
     private ResolutionResult cached(QuerySpec query) {
-        if (cache == null) return null;
-        ResolutionResult cached = cache.get(query);
-        if (cached != null) { Recent last = recent; if (last == null || last.result != cached) remember(query, cached); }
-        return cached;
+        if (cache != null) {
+            ResolutionResult cached = cache.get(query);
+            if (cached != null) { Recent last = recent; if (last == null || last.result != cached) remember(query, cached); return cached; }
+        }
+        return negativeCacheMap == null ? null : negativeCacheMap.get(query);
     }
     /** Caller holds the lock. Serves a token-cache hit for resolveRaw without allocating memo structures, while preserving recent's LRU-tail invariant. */
     private ResolutionResult cachedWithoutMemo(QuerySpec query) {
-        if (cache == null) return null;
-        ResolutionResult cached = cache.get(query);
-        if (cached != null && recent != null && recent.result != cached) recent = null;
-        return cached;
+        if (cache != null) {
+            ResolutionResult cached = cache.get(query);
+            if (cached != null) { if (recent != null && recent.result != cached) recent = null; return cached; }
+        }
+        return negativeCacheMap == null ? null : negativeCacheMap.get(query);
+    }
+    /** Caller holds the lock. Checks positive then negative raw caches. */
+    private RawResolution cachedRaw(QuerySpec query) {
+        if (rawCacheMap != null) {
+            RawResolution cached = rawCacheMap.get(query);
+            if (cached != null) return cached;
+        }
+        return rawNegativeCacheMap == null ? null : rawNegativeCacheMap.get(query);
+    }
+    /** Caller holds the lock. Stores a bounded negative raw result without disturbing positive caches. */
+    private void putRawNegative(QuerySpec query, RawResolution result) {
+        if (rawNegativeCacheMap == null) rawNegativeCacheMap = new LinkedHashMap<>(16, .75f, true);
+        rawNegativeCacheMap.put(query, result);
+        if (rawNegativeCacheMap.size() > negativeCacheCapacity) rawNegativeCacheMap.remove(rawNegativeCacheMap.keySet().iterator().next());
     }
     private void remember(QuerySpec query, ResolutionResult result) {
         if (recentHits == null) recentHits = new LongAdder();
@@ -454,7 +525,7 @@ public final class CodeScope implements AutoCloseable {
             }
         }
         Recent entry = new Recent(query, result, recentHits);
-        if (capacity > RECENT_SLOTS && cache != null && cache.size() < capacity) {
+        if (capacity > RECENT_SLOTS && cache != null) {
             if (table == null && recent != null) {
                 table = new Recent[RECENT_SLOTS];
                 Recent prev = recent;
@@ -694,6 +765,19 @@ public final class CodeScope implements AutoCloseable {
     private static StalePlanException stale() { return new StalePlanException("scope identity or epoch is stale"); }
     private static int cellCount(int processors) { return Math.min(64, Integer.highestOneBit(Math.max(1, processors - 1)) << 1); }
     public void advanceCodeEpoch(String reason) {
+        advanceCodeEpochInternal(reason, null);
+    }
+    /**
+     * Advances the code epoch while rebinding installed providers to {@code newIdentity} so provider-backed
+     * queries remain active under the new strong code identity.
+     */
+    public void advanceCodeEpoch(String reason, CodeIdentity newIdentity) {
+        if (reason == null || reason.isEmpty()) throw new IllegalArgumentException("invalidation reason");
+        Objects.requireNonNull(newIdentity, "codeIdentity");
+        if (newIdentity.strength() != CodeIdentity.Strength.STRONG) throw new IllegalArgumentException("provider requires strong code identity");
+        advanceCodeEpochInternal(reason, newIdentity.fingerprint());
+    }
+    private void advanceCodeEpochInternal(String reason, String nextCodeFingerprint) {
         if (reason == null || reason.isEmpty()) throw new IllegalArgumentException("invalidation reason");
         QueryCoordinator<Object, Object> oldCoordinator;
         synchronized (lock) {
@@ -702,8 +786,10 @@ public final class CodeScope implements AutoCloseable {
             if (cache != null) cache.clear(); if (recent != null) recent = null; if (memberSlots != null) memberSlots.clear(); bindings = new Bindings(identity, codeEpoch, nextSlot, capacity);
             if (recentTable != null) recentTable = null;
             if (rawCacheMap != null) rawCacheMap.clear();
-            if (resolver != null) resolver.clear();
-            resolver = null; codeFingerprint = null;
+            if (negativeCacheMap != null) negativeCacheMap.clear();
+            if (rawNegativeCacheMap != null) rawNegativeCacheMap.clear();
+            if (resolver != null) resolver.retire();
+            resolver = null; codeFingerprint = nextCodeFingerprint;
             oldCoordinator = coordinator; coordinator = null;
         }
         if (oldCoordinator != null) oldCoordinator.close();
@@ -711,7 +797,11 @@ public final class CodeScope implements AutoCloseable {
     public Map<String, Long> diagnostics() {
         synchronized (lock) {
             Map<String, Long> values = new LinkedHashMap<>();
-            values.put("cacheHits", cacheHits + (recentHits == null ? 0 : recentHits.sum())); values.put("cachedQueries", (cache == null ? 0L : (long) cache.size()) + (rawCacheMap == null ? 0L : (long) rawCacheMap.size())); values.put("bindings", (long) bindings.size);
+            long cachedQueries = (cache == null ? 0L : (long) cache.size())
+                    + (negativeCacheMap == null ? 0L : (long) negativeCacheMap.size())
+                    + (rawCacheMap == null ? 0L : (long) rawCacheMap.size())
+                    + (rawNegativeCacheMap == null ? 0L : (long) rawNegativeCacheMap.size());
+            values.put("cacheHits", cacheHits + (recentHits == null ? 0 : recentHits.sum())); values.put("cachedQueries", cachedQueries); values.put("bindings", (long) bindings.size);
             values.put("schemas", resolver == null ? 0L : (long) resolver.schemaSize()); values.put("parameterReads", resolver == null ? 0L : resolver.parameterReads());
             values.put("candidateChecks", resolver == null ? 0L : resolver.candidateChecks()); values.put("lookups", resolver == null ? 0L : resolver.lookups());
             values.put("inFlight", inFlight());
@@ -745,7 +835,9 @@ public final class CodeScope implements AutoCloseable {
             state = State.RETIRING; loader = null; bindings = Bindings.CLOSED; cache = null; if (recent != null) recent = null; memberSlots = null; codeFingerprint = null;
             if (recentTable != null) recentTable = null;
             rawCacheMap = null;
-            if (resolver != null) resolver.clear();
+            negativeCacheMap = null;
+            rawNegativeCacheMap = null;
+            if (resolver != null) resolver.retire();
             previous = coordinator; coordinator = null;
             if (drained) { state = State.CLOSED; retired = providers; providers = null; }
         }

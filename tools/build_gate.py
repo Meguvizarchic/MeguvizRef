@@ -23,6 +23,11 @@ REQUIRED_ROOT_FILES = (
     "build.gradle.kts", "settings.gradle.kts", "gradle.properties",
     "gradlew", "gradlew.bat", "LICENSE", "LICENSE-APACHENC", "NOTICE",
 )
+GATE_SCRIPTS = (
+    "tools/build_abi.py", "tools/build_android_fixture.py", "tools/build_gate.py",
+    "tools/mutation_check.py", "tools/package_release.py", "tools/publish_maven.py",
+)
+ABI_TEST_COUNTS = {"java-0.1": 3, "kotlin-0.1": 2, "java-1.2": 8, "kotlin-1.2": 2}
 
 
 def clean_jvm_env():
@@ -35,26 +40,31 @@ def sha(path):
 
 def source_digest():
     paths = []
-    for folder in ("ref-core", "ref-diagnostics", "ref-android", "samples", "tools", "benchmarks", "gradle", "test-fixtures"):
+    for folder in ("ref-core", "ref-diagnostics", "ref-android", "samples", "benchmark-jvm", "stress-jvm", "gradle", "test-fixtures"):
         for path in (ROOT / folder).rglob("*"):
             if path.is_file() and not any(p in ("build", ".gradle", ".kotlin", "__pycache__") for p in path.relative_to(ROOT).parts):
                 if path.suffix in (".java", ".kt", ".kts", ".py", ".toml", ".properties", ".pro", ".xml", ".jar", ".lockfile") or "META-INF" in path.parts:
                     paths.append(path)
-    for name in REQUIRED_ROOT_FILES:
+    # Explicit gate inputs keep unrelated local maintenance scripts out of receipts.
+    for name in REQUIRED_ROOT_FILES + GATE_SCRIPTS:
         candidate = ROOT / name
         if not candidate.is_file():
-            raise ValueError(f"Missing required root file: {name}")
+            raise ValueError(f"Missing required verification input: {name}")
         paths.append(candidate)
     paths += list(ROOT.glob("*.lockfile"))
     paths += list((ROOT / "verification/api-baseline").glob("*.txt"))
-    paths += list((ROOT / "verification").rglob("*.py"))
     for name in ("manifest.json", "java-client.jar", "kotlin-client.jar", "manifest-1.2.json", "java-client-1.2.jar", "kotlin-client-1.2.jar"):
         candidate = ROOT / "verification/compatibility-clients" / name
-        if candidate.exists(): paths.append(candidate)
+        if not candidate.is_file():
+            raise ValueError(f"Missing frozen compatibility input: {name}")
+        paths.append(candidate)
     digest = hashlib.sha256()
-    for path in sorted(set(paths)):
-        digest.update(path.relative_to(ROOT).as_posix().encode())
-        digest.update(bytes.fromhex(sha(path)))
+    # Path equality and ordering fold case on Windows. Use the original relative
+    # components for both operations, preserving POSIX ordering and exact file bytes.
+    inputs = {path.relative_to(ROOT).parts: path for path in paths}
+    for parts in sorted(inputs):
+        digest.update("/".join(parts).encode("utf-8"))
+        digest.update(bytes.fromhex(sha(inputs[parts])))
     return digest.hexdigest()
 
 
@@ -64,10 +74,13 @@ def save(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def verify_inputs_unchanged():
+def verify_inputs_unchanged(version, expected=None):
     before = json.loads((ROOT / "build/verification-start.json").read_text(encoding="utf-8"))
+    if before.get("version") != version or (expected is not None and before != expected):
+        raise ValueError("Verification start record changed or belongs to a different version")
     if before["source_sha256"] != source_digest():
         raise ValueError("Source inputs changed during verification; rerun after writers finish")
+    return before
 
 
 def checked_suite(path):
@@ -106,7 +119,10 @@ def artifacts(version):
             if not path.is_file():
                 raise ValueError(f"Missing current artifact {path}")
             result[path.relative_to(ROOT).as_posix()] = sha(path)
-        pom = ET.parse(published_artifact(module, version, ".pom"))
+        pom_path = published_artifact(module, version, ".pom")
+        if b"\r" in pom_path.read_bytes():
+            raise ValueError(f"Expected LF line endings in generated Maven POM: {pom_path}")
+        pom = ET.parse(pom_path)
         for dep in pom.findall("./{*}dependencies/{*}dependency"):
             group = dep.findtext("{*}groupId", "")
             artifact = dep.findtext("{*}artifactId", "")
@@ -179,16 +195,18 @@ def check_origin(name, origin, expected_sha):
 
 
 def host(version):
-    verify_inputs_unchanged()
+    start = verify_inputs_unchanged(version)
     reports = [ROOT / f"ref-{m}/build/test-results/contracts/TEST-{m}.xml" for m in ("core", "diagnostics")]
     counts = {p.relative_to(ROOT).as_posix(): checked_suite(p) for p in reports}
+    if list(counts.values()) != [239, 29]:
+        raise ValueError(f"Contract inventory changed; review expected counts: {counts}")
     consumer_path = ROOT / "samples/jvm-consumer/build/consumer.json"
     consumer = json.loads(consumer_path.read_text(encoding="utf-8"))
-    if consumer.get("tests", 0) <= 0 or consumer.get("java") != 17 or consumer.get("status") != "passed":
+    if consumer.get("tests") != 6 or consumer.get("java") != 17 or consumer.get("status") != "passed":
         raise ValueError("Independent Java17 consumer did not pass")
     kotlin_path = ROOT / "samples/kotlin-consumer/build/kotlin-consumer.json"
     kotlin = json.loads(kotlin_path.read_text(encoding="utf-8"))
-    if kotlin.get("tests") != 2 or kotlin.get("java") != 17 or kotlin.get("status") != "passed":
+    if kotlin.get("tests") != 10 or kotlin.get("java") != 17 or kotlin.get("status") != "passed":
         raise ValueError("Independent Kotlin consumer did not pass on Java17")
     expected_sha = sha(published_artifact("core", version))
     check_origin("Java", consumer["origin"], expected_sha)
@@ -218,7 +236,7 @@ def host(version):
     if abi_receipt.get("diagnostics_artifact_sha256") != expected_diag_sha:
         raise ValueError("ABI compatibility receipt references a different or stale diagnostics artifact")
     abi_runs = abi_receipt.get("runs")
-    expected_clients = {"java-0.1", "kotlin-0.1", "java-1.2", "kotlin-1.2"}
+    expected_clients = set(ABI_TEST_COUNTS)
     if not isinstance(abi_runs, list) or len(abi_runs) != len(expected_clients):
         raise ValueError("ABI compatibility receipt must record all 4 frozen client runs")
     seen_clients = set()
@@ -229,16 +247,30 @@ def host(version):
             raise ValueError(f"Invalid or failing ABI client run: {label!r}")
         seen_clients.add(label)
         matches = re.findall(r"TESTS=(\d+)", entry.get("stdout", ""))
-        if len(matches) != 1 or int(matches[0]) <= 0:
+        if len(matches) != 1 or int(matches[0]) != ABI_TEST_COUNTS[label]:
             raise ValueError(f"Invalid ABI client test count output: {label!r}")
         counted_tests += int(matches[0])
     if seen_clients != expected_clients or counted_tests != abi_tests:
         raise ValueError(f"ABI client runs mismatch: seen={seen_clients}, sum={counted_tests}, tests={abi_tests}")
-    record = {"status": "passed", "scope": "Java17+ JVM", "source_sha256": source_digest(), "version": version,
-              "test_counts": counts, "consumer_tests": consumer["tests"], "kotlin_consumer_tests": kotlin["tests"], "artifacts": artifacts(version),
+    inventory = artifacts(version)
+    api_outputs = {}
+    for module, expected in (("core", expected_sha), ("diagnostics", expected_diag_sha)):
+        built = ROOT / f"ref-{module}/build/libs/ref-{module}-{version}.jar"
+        published = published_artifact(module, version).relative_to(ROOT).as_posix()
+        if sha(built) != expected or inventory[published] != expected:
+            raise ValueError(f"API input and verified Maven artifact differ: {module}")
+        dump = ROOT / f"build/api/ref-{module}.txt"
+        baseline = ROOT / f"verification/api-baseline/ref-{module}.txt"
+        if dump.read_text(encoding="utf-8") != baseline.read_text(encoding="utf-8"):
+            raise ValueError(f"Current API output does not match frozen baseline: {module}")
+        api_outputs[module] = {"jar_sha256": expected, "dump_sha256": sha(dump)}
+    record = {"status": "passed", "scope": "Java17+ JVM", "source_sha256": start["source_sha256"], "version": version,
+              "test_counts": counts, "consumer_tests": consumer["tests"], "kotlin_consumer_tests": kotlin["tests"], "artifacts": inventory,
               "reports": {p.relative_to(ROOT).as_posix(): sha(p) for p in reports}, "consumer_sha256": sha(consumer_path),
-              "abi_receipt_sha256": sha(abi_receipt_path)}
+              "kotlin_consumer_sha256": sha(kotlin_path), "abi_receipt_sha256": sha(abi_receipt_path),
+              "abi_test_counts": ABI_TEST_COUNTS, "jvm_api_outputs": api_outputs}
     record["api_baselines"] = {p.relative_to(ROOT).as_posix(): sha(p) for p in (ROOT / "verification/api-baseline").glob("*.txt")}
+    verify_inputs_unchanged(version, start)
     save("verification/host-gate/receipt.json", record)
     print(f"HOST PASSED contract/consumer tests={sum(counts.values()) + consumer['tests'] + kotlin['tests']} source={record['source_sha256']}")
 
@@ -248,5 +280,5 @@ if __name__ == "__main__":
     parser.add_argument("command", choices=("begin", "api", "api-android", "host"))
     parser.add_argument("--version", required=True)
     args = parser.parse_args()
-    {"begin": lambda: save("build/verification-start.json", {"source_sha256": source_digest()}),
+    {"begin": lambda: save("build/verification-start.json", {"source_sha256": source_digest(), "version": args.version}),
      "api": lambda: api_dump(args.version), "api-android": lambda: api_dump_android(args.version), "host": lambda: host(args.version)}[args.command]()

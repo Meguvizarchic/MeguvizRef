@@ -10,7 +10,8 @@
 
 Each mutation is a plausible broken variant of ref-core's CodeScope, ReflectionResolver or TypeDescriptor. The script copies ref-core sources and the test
 fixtures to build/mutation/<id>/, applies one textual mutation, compiles with javac --release 17 and runs
-CoreContractTest. A mutation is "caught" when the contract run fails. The unmutated control must pass.
+CoreContractTest. A mutation is caught only by a reported test failure. Timeouts, incomplete reports and
+failed processes without test evidence do not qualify. The unmutated control must pass.
 
     python3 tools/mutation_check.py [--only id,id] [--timeout seconds]
 
@@ -83,25 +84,29 @@ MUTATIONS = [
     ("table-memo-stale-after-hit", "a member-table map hit does not move the table memo",
      "if (cached != null) { lastTable = new LastTable(owner, shape, cached); return cached; }", "if (cached != null) return cached;", RESOLVER),
     ("type-cache-ignores-loader", "the exact-descriptor type cache is keyed by name only",
-     "Map<String, Class<?>> names = loaded == null ? null : loaded.get(loader);", "Map<String, Class<?>> names = loaded == null ? null : loaded.get(null);", RESOLVER),
+     "Map<String, LoadedType> names = loaded == null ? null : loaded.get(loader);", "Map<String, LoadedType> names = loaded == null ? null : loaded.get(null);", RESOLVER),
     ("type-cache-ignores-loader-put", "(companion edit of type-cache-ignores-loader)",
-     "Map<String, Class<?>> names = loaded.get(loader);\n        if (names == null) loaded.put(loader, names = new HashMap<>());",
-     "Map<String, Class<?>> names = loaded.get(null);\n        if (names == null) loaded.put(null, names = new HashMap<>());", RESOLVER),
+     "Map<String, LoadedType> names = loaded.get(loader);\n        if (names == null) loaded.put(loader, names = new HashMap<>());",
+     "loader = null;\n        Map<String, LoadedType> names = loaded.get(loader);\n        if (names == null) loaded.put(loader, names = new HashMap<>());", RESOLVER),
     ("type-cache-negative", "the type cache remembers failed type lookups (negative caching)",
      "if (type == null) { type = descriptor.resolve(loader); rememberType(loader, value, type); }",
      "if (type == Void.class) throw new ClassNotFoundException(value);\n"
      "        if (type == null) { try { type = descriptor.resolve(loader); } catch (ClassNotFoundException e) { rememberType(loader, value, Void.class); throw e; } rememberType(loader, value, type); }",
      RESOLVER),
+    ("type-cache-hit-skips-refresh", "a successful type lookup does not refresh global LRU order",
+     "        loadedLru.get(entry);\n        return entry.type;", "        return entry.type;", RESOLVER),
     ("type-cache-unbounded", "the type cache ignores the scope capacity",
-     "            if (loadedTypes > schemaCapacity) {\n", "            if (false) {\n", RESOLVER),
+     "        if (loadedLru.size() > schemaCapacity) {\n", "        if (false) {\n", RESOLVER),
     ("table-memo-survives-clear", "clear keeps the member-table memo",
      "tableMembers = 0; lastTable = null; loaded = null;", "tableMembers = 0; loaded = null;", RESOLVER),
     ("type-cache-survives-clear", "clear keeps the exact-descriptor type cache",
-     "lastTable = null; loaded = null; loadedTypes = 0; }", "lastTable = null; }", RESOLVER),
+     "loadedLru = null; tableMembers = 0; lastTable = null; loaded = null;", "tableMembers = 0; lastTable = null;", RESOLVER),
     ("recent-table-survives-close", "close keeps the multi-slot hot query table",
      "if (recentTable != null) recentTable = null;\n            rawCacheMap = null;", "rawCacheMap = null;", SCOPE, None),
     ("recent-table-survives-epoch", "advanceCodeEpoch keeps the multi-slot hot query table",
      "if (recentTable != null) recentTable = null;\n            if (rawCacheMap != null) rawCacheMap.clear();", "if (rawCacheMap != null) rawCacheMap.clear();", SCOPE, None),
+    ("public-table-duplicates", "flattened public tables accept equal members more than once",
+     "boolean deduplicate = query.hierarchy() == Hierarchy.JAVA_PUBLIC;", "boolean deduplicate = false;", RESOLVER),
     ("whole-table-never-caches", "repeated whole-table reads never keep their schemas",
      "boolean describeOnly = wholeTable && !tableCached(current, query);", "boolean describeOnly = wholeTable;", RESOLVER),
     ("whole-table-ignores-types", "a table read with a return type condition skips that condition",
@@ -115,6 +120,12 @@ MUTATIONS = [
      "public String identity() { synchronized (lock) { return currentIdentity(); } }", "public String identity() { return currentIdentity(); }", SCOPE, None),
     ("current-ignores-resolver", "a resolution that raced a wrapped epoch is still published",
      " && resolver == context.resolver; }", "; }", SCOPE, None),
+    ("skip-final-resolver-clear", "the last in-flight release leaves caches repopulated after close",
+     "                state = State.CLOSED; retired = providers; providers = null;\n                if (resolver != null) resolver.clear();",
+     "                state = State.CLOSED; retired = providers; providers = null;", SCOPE, None),
+    ("skip-final-resolver-clear-close", "(companion edit of skip-final-resolver-clear)",
+     "            rawNegativeCacheMap = null;\n            if (resolver != null) resolver.retire();",
+     "            rawNegativeCacheMap = null;\n            if (resolver != null) resolver.clear();", SCOPE, None),
     ("abandoned-flight-kept", "a flight whose cleanup failed keeps blocking its key",
      "if (flight != null && flight.discard()) { flights.remove(key); flight = null; }", "", COORDINATOR, None),
     ("abandoned-flight-fills-capacity", "abandoned flights keep counting against the capacity",
@@ -124,6 +135,12 @@ MUTATIONS = [
     ("flight-unmapped-before-completion", "a flight is unmapped before its waiters are completed",
      "            flight.done = true;\n            if (flight.future != null) {",
      "            flight.done = true;\n            if (flights.get(key) == flight) flights.remove(key);\n            if (flight.future != null) {", COORDINATOR, None),
+    ("raw-token-shared-flight", "raw and token misses incorrectly share a coordination key",
+     "coordinate(miss, new RawKey(query), query, singleFlightTimeoutMillis,",
+     "coordinate(miss, query, query, singleFlightTimeoutMillis,", SCOPE, None),
+    ("raw-waiter-origin-lost", "raw waiter cancellation loses its interruption origin",
+     "RawResolution.failed((ResolutionResult) value);",
+     "RawResolution.failed(failure(query, ((ResolutionResult) value).status(), ((ResolutionResult) value).receipt().reason()));", SCOPE, None),
     ("receipt-wraps-caller-list", "a receipt keeps the caller's mutable descriptor list",
      "this.descriptors = Collections.unmodifiableList(copy);", "this.descriptors = Collections.unmodifiableList(descriptors);", RECEIPT, None),
     ("result-wraps-caller-list", "a result keeps the caller's mutable member list",
@@ -133,8 +150,29 @@ MUTATIONS = [
 # Mutations applied together under one id.
 GROUPS = {"pending-after-closing": ["pending-after-closing", "pending-after-closing-placed"],
           "type-cache-ignores-loader": ["type-cache-ignores-loader", "type-cache-ignores-loader-put"],
-          "inflate-without-lock": ["inflate-without-lock", "inflate-without-lock-unlocked"]}
-HIDDEN = {"pending-after-closing-placed", "type-cache-ignores-loader-put", "inflate-without-lock-unlocked"}
+          "inflate-without-lock": ["inflate-without-lock", "inflate-without-lock-unlocked"],
+          "skip-final-resolver-clear": ["skip-final-resolver-clear", "skip-final-resolver-clear-close"]}
+HIDDEN = {"pending-after-closing-placed", "type-cache-ignores-loader-put", "inflate-without-lock-unlocked",
+          "skip-final-resolver-clear-close"}
+
+# An unrelated failing contract must not count as evidence for these regressions.
+REQUIRED_FAILURES = {
+    "skip-final-resolver-clear": ("final-drain-clears-late-provider-caches", None),
+    "raw-token-shared-flight": ("raw-and-token-misses-use-independent-flights", "raw-token shared flight observed"),
+    "raw-waiter-origin-lost": ("raw-waiter-interrupt-preserves-owner-and-origin", "raw waiter interruption origin lost"),
+}
+
+
+def required_failure_confirmed(name, log):
+    contract, reason = REQUIRED_FAILURES[name]
+    lines = log.splitlines()
+    matches = [i for i, line in enumerate(lines) if line == 'FAIL ' + contract]
+    if len(matches) != 1:
+        return False
+    if reason is None:
+        return True
+    index = matches[0] + 1
+    return index < len(lines) and lines[index] == 'java.lang.AssertionError: ' + reason
 
 
 def _decode(value):
@@ -171,6 +209,40 @@ def prepare(name, edits):
     return target
 
 
+def contract_status(code, log):
+    if code is None:
+        return "timeout"
+    totals = re.findall(r"^TESTS=(\d+) FAILURES=(\d+)\s*$", log, re.M)
+    if len(totals) != 1:
+        return "no-results"
+    tests, failures = map(int, totals[0])
+    passed = len(re.findall(r"^PASS \S+", log, re.M))
+    failed = len(re.findall(r"^FAIL \S+", log, re.M))
+    if tests <= 0 or tests != passed + failed or failures != failed:
+        return "incomplete-results"
+    if code == 0 and failures == 0:
+        return "passed"
+    if code == 1 and failures > 0:
+        return "failed"
+    return "process-error"
+
+
+def jcstress_status(code, log):
+    if code is None:
+        return "timeout"
+    totals = re.findall(r"Results: (\d+) planned; (\d+) passed, (\d+) failed, (\d+) soft errs, (\d+) hard errs", log)
+    if not totals:
+        return "no-results"
+    planned, passed, failed, soft, hard = map(int, totals[-1])
+    if planned <= 0 or soft or hard or passed + failed != planned:
+        return "incomplete-results"
+    if code not in (0, 1):
+        return "process-error"
+    if failed > 0:
+        return "failed"
+    return "passed" if code == 0 else "process-error"
+
+
 def check_jcstress(name, edits, timeout, extra, tests):
     root = prepare(name, edits)
     classpath_file = ROOT / "stress-jvm/build/jcstress-classpath.txt"
@@ -182,12 +254,7 @@ def check_jcstress(name, edits, timeout, extra, tests):
     classpath = os.pathsep.join([str(out / "main"), classpath_file.read_text(encoding="utf-8").strip()])
     work = root / "jcstress"; work.mkdir()
     code, log, seconds = run(["java", "-cp", classpath, "org.openjdk.jcstress.Main", "-r", str(work / "report"), *shlex.split(extra), "-t", tests], work, timeout)
-    if code is None: return "timeout", log, seconds
-    totals = re.findall(r"Results: (\d+) planned; (\d+) passed, (\d+) failed", log)
-    if not totals or int(totals[-1][0]) <= 0:
-        return "no-results", log, seconds
-    failed = int(totals[-1][2])
-    return ("failed" if code != 0 or failed else "passed"), log, seconds
+    return jcstress_status(code, log), log, seconds
 
 
 def check(name, edits, timeout):
@@ -201,8 +268,7 @@ def check(name, edits, timeout):
     if code != 0: return "compile-error", log, 0.0
     code, log, seconds = run(["java", "-cp", os.pathsep.join([str(out / "main"), str(out / "test")]),
                               "io.github.jichuo1.meguviz.ref.CoreContractTest"], root, timeout)
-    if code is None: return "timeout", log, seconds
-    return ("passed" if code == 0 else "failed"), log, seconds
+    return contract_status(code, log), log, seconds
 
 
 def has_jcstress_target(entry):
@@ -219,6 +285,8 @@ def main():
     parser.add_argument("--jcstress", action="store_true")
     parser.add_argument("--jcstress-args", default="-m quick -jvmArgs -Xmx1g -sc false")
     args = parser.parse_args()
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
     def runner(name, edits, timeout, tests="AdmissionStress|MemoStress"):
         return check_jcstress(name, edits, timeout, args.jcstress_args, tests) if args.jcstress else check(name, edits, timeout)
     by_id = {m[0]: m for m in MUTATIONS}
@@ -247,6 +315,8 @@ def main():
     print(f"control: {status} ({seconds:.0f}s)")
     if status != "passed":
         print(log[-4000:]); return 1
+    # Contract variants run the same suite. jcstress variants select different test filters.
+    control_tests = None if args.jcstress else int(re.search(r"^TESTS=(\d+) FAILURES=", log, re.M).group(1))
     caught = True
     for name in selected:
         parts = [by_id[part] for part in GROUPS.get(name, [name])]
@@ -258,8 +328,22 @@ def main():
         summary = re.findall(r"TESTS=\d+ FAILURES=\d+|Results: \d+ planned; \d+ passed, \d+ failed", log)
         print(f"{name}: {status} ({seconds:.0f}s) {summary[-1] if summary else ''} {by_id[name][1]}")
         for test in failed: print(f"    FAIL {test}")
-        caught &= status in ("failed", "timeout")
-    print("all mutations caught" if caught else "some mutations survived")
+        detected = status == "failed"
+        if detected and control_tests is not None:
+            reported = int(re.search(r"^TESTS=(\d+) FAILURES=", log, re.M).group(1))
+            if reported != control_tests:
+                print(f"    Contract count differs from control: {reported} != {control_tests}")
+                detected = False
+        if not args.jcstress and name in REQUIRED_FAILURES:
+            if not required_failure_confirmed(name, log):
+                print(f"    Missing expected contract failure evidence: {REQUIRED_FAILURES[name]}")
+                detected = False
+            elif detected:
+                print(f"    Confirmed failure evidence: {REQUIRED_FAILURES[name]}")
+        if not detected:
+            print(f"    NOT CONFIRMED: {name} ({status})")
+        caught &= detected
+    print("all mutations caught" if caught else "some mutations survived or lack valid failure evidence")
     return 0 if caught else 1
 
 

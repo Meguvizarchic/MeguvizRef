@@ -5,6 +5,7 @@ public final class io.github.jichuo1.meguviz.ref.api.descriptor.MemberDescriptor
   public static io.github.jichuo1.meguviz.ref.api.descriptor.MemberDescriptor constructor(java.lang.String, java.lang.String...);
   public static io.github.jichuo1.meguviz.ref.api.descriptor.MemberDescriptor create(io.github.jichuo1.meguviz.ref.api.descriptor.MemberKind, java.lang.String, java.lang.String, java.lang.String, java.lang.String...);
   public static io.github.jichuo1.meguviz.ref.api.descriptor.MemberDescriptor from(java.lang.reflect.Member);
+  public static io.github.jichuo1.meguviz.ref.api.descriptor.MemberDescriptor fromClasses(io.github.jichuo1.meguviz.ref.api.descriptor.MemberKind, java.lang.Class<?>, java.lang.String, java.lang.Class<?>, java.lang.Class<?>...);
   public io.github.jichuo1.meguviz.ref.api.descriptor.MemberKind kind();
   public java.lang.String owner();
   public java.lang.String name();
@@ -282,6 +283,7 @@ public final class io.github.jichuo1.meguviz.ref.runtime.resolve.ReflectionResol
   public long lookups();
   public synchronized int schemaSize();
   public synchronized void clear();
+  public synchronized void retire();
   public io.github.jichuo1.meguviz.ref.runtime.resolve.ReflectionResolver$Outcome resolve(io.github.jichuo1.meguviz.ref.api.query.QuerySpec, java.lang.ClassLoader, io.github.jichuo1.meguviz.ref.spi.ProviderRegistry, java.lang.String);
 }
 Compiled from "ReflectionResolver.java"
@@ -343,6 +345,7 @@ public final class io.github.jichuo1.meguviz.ref.scope.CodeScope implements java
   public void setDoubleField(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object, double) throws java.lang.IllegalAccessException;
   public java.lang.Object construct(io.github.jichuo1.meguviz.ref.api.result.ResolvedMember, java.lang.Object[]) throws java.lang.IllegalAccessException, java.lang.reflect.InvocationTargetException, java.lang.InstantiationException;
   public void advanceCodeEpoch(java.lang.String);
+  public void advanceCodeEpoch(java.lang.String, io.github.jichuo1.meguviz.ref.api.evidence.CodeIdentity);
   public java.util.Map<java.lang.String, java.lang.Long> diagnostics();
   public void close();
 }
@@ -354,11 +357,13 @@ public final class io.github.jichuo1.meguviz.ref.scope.CodeScope$Options {
   public long singleFlightTimeoutMillis();
   public boolean negativeCache();
   public boolean rawCache();
+  public int negativeCacheCapacity();
   public io.github.jichuo1.meguviz.ref.scope.CodeScope$Options withAccessPolicy(io.github.jichuo1.meguviz.ref.api.query.AccessPolicy);
   public io.github.jichuo1.meguviz.ref.scope.CodeScope$Options withCapacity(int);
   public io.github.jichuo1.meguviz.ref.scope.CodeScope$Options withSingleFlightTimeoutMillis(long);
   public io.github.jichuo1.meguviz.ref.scope.CodeScope$Options withNegativeCache(boolean);
   public io.github.jichuo1.meguviz.ref.scope.CodeScope$Options withRawCache(boolean);
+  public io.github.jichuo1.meguviz.ref.scope.CodeScope$Options withNegativeCacheCapacity(int);
   public boolean equals(java.lang.Object);
   public int hashCode();
 }

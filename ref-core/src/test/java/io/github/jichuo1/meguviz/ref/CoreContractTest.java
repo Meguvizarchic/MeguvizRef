@@ -72,7 +72,126 @@ public final class CoreContractTest {
         test("method-special-name-after-newline", () -> expect(IllegalArgumentException.class, () -> MemberDescriptor.method("X", "before\n<invalid>", "V")));
         test("portable-complete-signature", () -> eq("java.lang.String#substring(II)Ljava/lang/String;", MemberDescriptor.method("java.lang.String", "substring", "Ljava/lang/String;", "I", "I").signature()));
         test("return-in-identity", () -> check(!MemberDescriptor.method("X", "f", "I").equals(MemberDescriptor.method("X", "f", "J")), "return included"));
-        test("descriptor-list-immutable", () -> expect(UnsupportedOperationException.class, () -> MemberDescriptor.method("X", "f", "V", "I").parameters().clear()));
+        test("descriptor-list-immutable", () -> {
+            expect(UnsupportedOperationException.class, () -> MemberDescriptor.method("X", "f", "V", "I").parameters().clear());
+            for (String[] types : new String[][]{{"I", "I"}, {"Ljava/lang/String;", "I"},
+                    {"[[I", "Ljava/lang/String;"}, {"[C", "I", "I"}, {"J", "Ljava/lang/String;", "[I"},
+                    {"I", "J", "F", "D"}, {"I", "Ljava/lang/String;", "[I", "J", "Ljava/lang/Object;", "[Ljava/lang/String;", "D", "[B"}}) {
+                String[] input = types.clone();
+                MemberDescriptor descriptor = MemberDescriptor.method("X", "f", "V", input);
+                List<TypeDescriptor> expected = new ArrayList<>();
+                for (String type : types) expected.add(TypeDescriptor.of(type));
+                List<TypeDescriptor> actual = descriptor.parameters();
+                String signature = descriptor.signature();
+                int hash = descriptor.hashCode();
+                input[0] = "Z";
+                check(actual instanceof java.util.RandomAccess, "indexed parameter list");
+                eq(expected, actual); eq(actual, expected); eq(expected.hashCode(), actual.hashCode());
+                List<TypeDescriptor> sequential = new LinkedList<>(expected);
+                eq(actual, sequential); eq(sequential, actual);
+                eq(actual.hashCode(), sequential.hashCode());
+                sequential.set(sequential.size() - 1, TypeDescriptor.of("Z"));
+                check(!actual.equals(sequential) && !sequential.equals(actual), "sequential last parameter differs");
+                sequential.remove(sequential.size() - 1);
+                check(!actual.equals(sequential) && !sequential.equals(actual), "sequential prefix differs");
+                check(!actual.equals(null) && !actual.equals(new Object()), "non-list comparison");
+                eq(expected.toString(), actual.toString());
+                check(!actual.contains(null), "null is not a parameter");
+                eq(-1, actual.indexOf(null)); eq(-1, actual.lastIndexOf(null));
+                eq(expected.indexOf(expected.get(0)), actual.indexOf(expected.get(0)));
+                eq(expected.lastIndexOf(expected.get(0)), actual.lastIndexOf(expected.get(0)));
+                expect(IndexOutOfBoundsException.class, () -> actual.get(-1));
+                expect(IndexOutOfBoundsException.class, () -> actual.get(actual.size()));
+                TypeDescriptor replacement = TypeDescriptor.of("Z");
+                expect(UnsupportedOperationException.class, () -> actual.set(0, replacement));
+                expect(UnsupportedOperationException.class, () -> actual.add(replacement));
+                expect(UnsupportedOperationException.class, () -> actual.addAll(Collections.emptyList()));
+                expect(UnsupportedOperationException.class, () -> actual.remove(replacement));
+                expect(UnsupportedOperationException.class, () -> actual.removeAll(Collections.emptyList()));
+                expect(UnsupportedOperationException.class, () -> actual.retainAll(expected));
+                expect(UnsupportedOperationException.class, () -> actual.removeIf(v -> false));
+                expect(UnsupportedOperationException.class, () -> actual.replaceAll(v -> v));
+                expect(UnsupportedOperationException.class, () -> actual.sort((a, b) -> 0));
+                expect(UnsupportedOperationException.class, () -> actual.removeIf(v -> { throw new AssertionError("predicate called"); }));
+                expect(UnsupportedOperationException.class, () -> actual.replaceAll(v -> { throw new AssertionError("operator called"); }));
+                expect(UnsupportedOperationException.class, () -> actual.sort((a, b) -> { throw new AssertionError("comparator called"); }));
+                expect(IndexOutOfBoundsException.class, () -> actual.subList(-1, 0));
+                expect(IndexOutOfBoundsException.class, () -> actual.subList(0, actual.size() + 1));
+                expect(IllegalArgumentException.class, () -> actual.subList(1, 0));
+                expect(UnsupportedOperationException.class, actual::clear);
+                expect(UnsupportedOperationException.class, () -> actual.subList(0, 0).clear());
+                expect(UnsupportedOperationException.class, () -> actual.subList(0, 1).set(0, replacement));
+                expect(UnsupportedOperationException.class, () -> actual.subList(0, 1).removeIf(v -> false));
+                expect(UnsupportedOperationException.class, () -> actual.subList(0, actual.size()).subList(1, 1).clear());
+                expect(UnsupportedOperationException.class, () -> actual.iterator().remove());
+                expect(UnsupportedOperationException.class, () -> actual.listIterator().set(replacement));
+                java.util.ListIterator<TypeDescriptor> iterator = actual.listIterator();
+                eq(expected.get(0), iterator.next());
+                expect(UnsupportedOperationException.class, iterator::remove);
+                expect(UnsupportedOperationException.class, () -> iterator.set(replacement));
+                expect(UnsupportedOperationException.class, () -> iterator.add(replacement));
+                Object[] plain = actual.toArray();
+                TypeDescriptor[] typed = actual.toArray(new TypeDescriptor[0]);
+                check(Arrays.equals(expected.toArray(), plain) && Arrays.equals(plain, typed), "parameter array order");
+                plain[0] = null; typed[0] = replacement;
+                eq(expected, actual); eq(signature, descriptor.signature()); eq(hash, descriptor.hashCode());
+                MemberDescriptor equivalent = MemberDescriptor.method("X", "f", "V", types);
+                eq(descriptor, equivalent); eq(equivalent, descriptor);
+                Map<MemberDescriptor, String> index = new HashMap<>();
+                index.put(descriptor, "original");
+                eq("original", index.get(equivalent));
+                String[] changed = types.clone();
+                changed[changed.length - 1] = "Z";
+                MemberDescriptor different = MemberDescriptor.method("X", "f", "V", changed);
+                check(!different.equals(descriptor) && !descriptor.equals(different), "last parameter matters");
+                check(!index.containsKey(different), "different descriptor key");
+            }
+            MemberDescriptor pair = MemberDescriptor.from(String.class.getDeclaredMethod("indexOf", String.class, int.class));
+            MemberDescriptor triple = MemberDescriptor.from(String.class.getDeclaredConstructor(char[].class, int.class, int.class));
+            List<TypeDescriptor> prefixPair = MemberDescriptor.method("X", "f", "V", "I", "J").parameters();
+            List<TypeDescriptor> longerTriple = MemberDescriptor.method("X", "f", "V", "I", "J", "D").parameters();
+            check(!prefixPair.equals(longerTriple) && !longerTriple.equals(prefixPair), "equal prefix with different arity");
+            eq(prefixPair, longerTriple.subList(0, 2));
+            eq(longerTriple.subList(0, 2), prefixPair);
+            eq("java.lang.String#indexOf(Ljava/lang/String;I)I", pair.signature());
+            eq("java.lang.String#<init>([CII)V", triple.signature());
+            eq(MemberDescriptor.method("java.lang.String", "indexOf", "I", "Ljava/lang/String;", "I"), pair);
+            eq(MemberDescriptor.constructor("java.lang.String", "[C", "I", "I"), triple);
+            for (MemberDescriptor reflected : Arrays.asList(pair, triple)) {
+                List<TypeDescriptor> parameters = reflected.parameters();
+                check(parameters instanceof RandomAccess, "reflected parameter list supports indexed access");
+                expect(UnsupportedOperationException.class, () -> parameters.removeIf(value -> false));
+                expect(UnsupportedOperationException.class, () -> parameters.subList(0, 0).clear());
+                expect(UnsupportedOperationException.class, () -> parameters.set(0, TypeDescriptor.of("Z")));
+                eq(parameters, new ArrayList<>(parameters));
+            }
+            String[] maximum = new String[255];
+            Arrays.fill(maximum, "I");
+            MemberDescriptor large = MemberDescriptor.method("X", "f", "V", maximum);
+            eq(255, large.parameters().size()); eq("X#f(" + "I".repeat(255) + ")V", large.signature());
+            maximum[254] = "Z";
+            eq(TypeDescriptor.of("I"), large.parameters().get(254));
+            String[] excessive = Arrays.copyOf(maximum, 256);
+            excessive[255] = "I";
+            eq("parameter count", expect(IllegalArgumentException.class,
+                    () -> MemberDescriptor.method("X", "f", "V", excessive)).getMessage());
+            excessive[255] = "X";
+            eq("invalid descriptor: X", expect(IllegalArgumentException.class,
+                    () -> MemberDescriptor.method("X", "f", "V", excessive)).getMessage());
+            expect(NullPointerException.class, () -> MemberDescriptor.method("X", "f", "V", (String[]) null));
+            expect(NullPointerException.class, () -> MemberDescriptor.method(null, "f", "V", "I", "J"));
+            expect(NullPointerException.class, () -> MemberDescriptor.method("X", null, "V", "I", "J", "D"));
+            expect(NullPointerException.class, () -> MemberDescriptor.method("X", "f", null, "I", "J"));
+            eq("void parameter", expect(IllegalArgumentException.class,
+                    () -> MemberDescriptor.method("X", "f", "I", "J", "V", "[I")).getMessage());
+            eq("invalid descriptor: X", expect(IllegalArgumentException.class,
+                    () -> MemberDescriptor.method("a..b", "f", "V", "V", "X")).getMessage());
+            eq("invalid descriptor: X", expect(IllegalArgumentException.class,
+                    () -> MemberDescriptor.method("a..b", "f", "X", "I", "V", "J")).getMessage());
+            eq("reference name", expect(IllegalArgumentException.class,
+                    () -> MemberDescriptor.method("a..b", "f", "I", "V", "I")).getMessage());
+            expect(NullPointerException.class, () -> MemberDescriptor.method("X", "f", "V", "I", null, "J"));
+        });
         test("type-bind-arrays", () -> eq(String[][].class, TypeDescriptor.of("[[Ljava/lang/String;").resolve(null)));
         test("runtime-query-not-portable", () -> check(!QuerySpec.builder(Target.class, MemberKind.METHOD).build().portable(), "runtime Class"));
         test("diagnostic-delimiter-collision-is-not-cache-identity", () -> {
@@ -85,6 +204,27 @@ public final class CoreContractTest {
         test("query-snapshot-arrays", () -> {
             Class<?>[] values = {int.class}; QuerySpec query = QuerySpec.builder(Target.class, MemberKind.METHOD).parameters(values).build();
             values[0] = String.class; Class<?>[] read = query.parameterClasses(); read[0] = long.class; eq(int.class, query.parameterClasses()[0]);
+            QuerySpec.Builder builder = QuerySpec.builder(Target.class, MemberKind.METHOD).name("pick");
+            QuerySpec unspecified = builder.build();
+            eq(null, unspecified.argumentClasses()); eq(null, unspecified.compatibility());
+            QuerySpec empty = builder.arguments(CompatibilityPolicy.JAVA_INVOCATION).build();
+            eq(0, empty.argumentClasses().length); eq(0, empty.parameterCount());
+            eq(CompatibilityPolicy.JAVA_INVOCATION, empty.compatibility());
+            Object[] arguments = {"text", null};
+            QuerySpec original = builder.arguments(CompatibilityPolicy.LEGACY_BIL, arguments).build();
+            String summary = original.summary(); int hash = original.hashCode();
+            arguments[0] = 123; arguments[1] = new Object();
+            Class<?>[] returned = original.argumentClasses();
+            returned[0] = Object.class; returned[1] = int.class;
+            QuerySpec reused = builder.arguments(CompatibilityPolicy.JAVA_INVOCATION, 123).build();
+            eq(2, original.parameterCount()); eq(String.class, original.argumentClasses()[0]);
+            eq(null, original.argumentClasses()[1]); eq(CompatibilityPolicy.LEGACY_BIL, original.compatibility());
+            eq(summary, original.summary()); eq(hash, original.hashCode());
+            eq(original, QuerySpec.builder(Target.class, MemberKind.METHOD).name("pick")
+                    .arguments(CompatibilityPolicy.LEGACY_BIL, "other", null).build());
+            eq(1, reused.parameterCount()); eq(Integer.class, reused.argumentClasses()[0]);
+            eq(CompatibilityPolicy.JAVA_INVOCATION, reused.compatibility());
+            eq(0, empty.argumentClasses().length); eq(null, unspecified.argumentClasses());
         });
         test("constructors-not-inherited", () -> expect(IllegalArgumentException.class, () -> QuerySpec.builder(Target.class, MemberKind.CONSTRUCTOR).hierarchy(Hierarchy.SUPERCLASSES).build()));
         test("incomplete-exact-rejected", () -> expect(IllegalArgumentException.class, () -> QuerySpec.builder(Target.class, MemberKind.METHOD).selection(Selection.EXACT).build()));
@@ -229,13 +369,16 @@ public final class CoreContractTest {
         } });
         test("identity-first-use-takes-scope-lock", () -> { try (CodeScope scope = CodeScope.open(LOADER)) {
             Field lock = CodeScope.class.getDeclaredField("lock"); lock.setAccessible(true);
-            Thread reader = new Thread(scope::identity);
-            synchronized (lock.get(scope)) {
-                reader.start(); long deadline = System.nanoTime() + 5_000_000_000L;
-                while (reader.getState() != Thread.State.BLOCKED && reader.isAlive() && System.nanoTime() < deadline) Thread.onSpinWait();
-                check(reader.getState() == Thread.State.BLOCKED, "identity() skipped the scope lock");
+            boolean blocked;
+            try (Workers workers = new Workers(5000, null)) {
+                synchronized (lock.get(scope)) {
+                    Thread reader = workers.start(scope::identity);
+                    long deadline = System.nanoTime() + 5_000_000_000L;
+                    while (reader.getState() != Thread.State.BLOCKED && reader.isAlive() && System.nanoTime() < deadline) Thread.onSpinWait();
+                    blocked = reader.getState() == Thread.State.BLOCKED;
+                }
             }
-            reader.join(5000); check(!reader.isAlive(), "reader finished");
+            check(blocked, "identity() skipped the scope lock");
         } });
         test("resolution-racing-a-wrapped-epoch-is-stale", () -> {
             AtomicReference<CodeScope> ref = new AtomicReference<>();
@@ -464,6 +607,47 @@ public final class CoreContractTest {
                         scope.close(); eq(null, loadedTypes(scope));
                     }
                 }
+            }
+        });
+        test("loaded-type-cache-bootstrap-owner-and-epoch", () -> {
+            QuerySpec length = QuerySpec.exact(MemberDescriptor.method("java.lang.String", "length", "I"));
+            try (CodeScope scope = CodeScope.open(null)) {
+                eq(ResolutionStatus.RESOLVED, scope.resolveRaw(length).status());
+                eq(null, loadedTypes(scope));
+                eq(ResolutionStatus.RESOLVED, scope.resolveRaw(length).status());
+                eq(ResolutionStatus.RESOLVED, scope.resolveRaw(length).status());
+                Map<?, ?> snapshot = loadedTypes(scope);
+                eq(1, snapshot.size());
+                Map<?, ?> names = (Map<?, ?>) snapshot.get(null);
+                eq(1, names.size());
+                eq(String.class, names.get("java.lang.String"));
+                scope.advanceCodeEpoch("bootstrap");
+                eq(null, loadedTypes(scope));
+            }
+        });
+        test("loaded-type-cache-refreshes-global-lru-across-loaders", () -> {
+            QuerySpec length = QuerySpec.exact(MemberDescriptor.method("java.lang.String", "length", "I"));
+            QuerySpec substring = QuerySpec.exact(MemberDescriptor.method("java.lang.String", "substring", "Ljava/lang/String;", "I"));
+            QuerySpec intValue = QuerySpec.exact(MemberDescriptor.method("java.lang.Integer", "intValue", "I"));
+            ClassLoader defining = String.class.getClassLoader();
+            check(LOADER != defining, "test needs two distinct initiating loaders");
+            try (CodeScope scope = CodeScope.open(LOADER, AccessPolicy.PRESERVE_JAVA_ACCESS, 2)) {
+                eq(ResolutionStatus.RESOLVED, scope.resolveRaw(length).status()); // first lookup bypasses the cache
+                eq(ResolutionStatus.RESOLVED, scope.resolveRaw(substring).status());
+                Map<?, ?> filled = loadedTypes(scope);
+                eq(2, filled.size());
+                eq(String.class, ((Map<?, ?>) filled.get(LOADER)).get("java.lang.String"));
+                eq(String.class, ((Map<?, ?>) filled.get(defining)).get("Ljava/lang/String;"));
+                // Touch only the owner. The return descriptor in the other partition is now the global eldest.
+                eq(ResolutionStatus.RESOLVED, scope.resolveRaw(length).status());
+                eq(ResolutionStatus.RESOLVED, scope.resolveRaw(intValue).status());
+                Map<?, ?> after = loadedTypes(scope);
+                eq(1, after.size());
+                check(!after.containsKey(defining), "empty loader partition must be removed");
+                Map<?, ?> names = (Map<?, ?>) after.get(LOADER);
+                eq(2, names.size());
+                eq(String.class, names.get("java.lang.String"));
+                eq(Integer.class, names.get("java.lang.Integer"));
             }
         });
         test("exact-type-cache-has-no-negative-entries-and-is-bounded", () -> {
@@ -982,9 +1166,10 @@ public final class CoreContractTest {
             Provider provider = new Provider("p", ""); provider.entered = new CountDownLatch(1); provider.exit = new CountDownLatch(1); CodeScope scope = providerScope(provider); ExecutorService executor = Executors.newFixedThreadPool(2);
             try {
                 Future<ResolutionResult> owner = executor.submit(() -> scope.resolve(providerQuery())); await(provider.entered);
+                Thread waiterThread = executor.submit(Thread::currentThread).get(2, TimeUnit.SECONDS);
                 Future<ResolutionResult> waiter = executor.submit(() -> scope.resolve(providerQuery()));
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2); while (scope.diagnostics().get("inFlight") < 2 && System.nanoTime() < deadline) Thread.yield();
-                check(scope.diagnostics().get("inFlight") == 2, "waiter entered"); scope.close(); eq(ResolutionStatus.STALE, waiter.get(1,TimeUnit.SECONDS).status()); eq(0,provider.closes.get());
+                awaitScopeWaiter(scope, waiterThread);
+                scope.close(); eq(ResolutionStatus.STALE, waiter.get(1,TimeUnit.SECONDS).status()); eq(0,provider.closes.get());
                 provider.exit.countDown(); eq(ResolutionStatus.STALE,owner.get(3,TimeUnit.SECONDS).status()); eq(1,provider.closes.get());
             } finally { provider.exit.countDown(); scope.close(); executor.shutdownNow(); }
         });
@@ -1394,7 +1579,208 @@ public final class CoreContractTest {
             }
         });
     }
+    private static void checkRawTable(Class<?> owner, MemberKind kind, Hierarchy hierarchy,
+                                      List<? extends Member> expected, int inspected) throws Exception {
+        QuerySpec query = QuerySpec.builder(owner, kind).hierarchy(hierarchy).selection(Selection.ALL).build();
+        List<MemberDescriptor> descriptors = new ArrayList<>();
+        for (Member member : expected) descriptors.add(MemberDescriptor.from(member));
+        try (CodeScope scope = CodeScope.openWithOptions(LOADER, CodeScope.Options.defaults().withRawCache(false))) {
+            for (int pass = 0; pass < 2; pass++) {
+                RawResolution result = scope.resolveRaw(query);
+                eq(ResolutionStatus.ALL_MATCHES, result.status());
+                eq(expected, result.members());
+                eq(descriptors, result.receipt().descriptors());
+                eq(inspected, result.receipt().coverage().inspected());
+                check(result.receipt().coverage().complete(), "complete table: " + query.summary());
+            }
+            eq(0L, scope.diagnostics().get("bindings"));
+            eq(0L, scope.diagnostics().get("cachedQueries"));
+            eq(0L, scope.diagnostics().get("cacheHits"));
+        }
+    }
+    private static List<Member> inheritedMethods(Class<?> owner) {
+        List<Member> methods = new ArrayList<>();
+        for (Class<?> type = owner; type != null; type = type.getSuperclass()) {
+            methods.addAll(Arrays.asList(type.getDeclaredMethods()));
+        }
+        return methods;
+    }
+    private static QuerySpec.Builder publicDiamondQuery(Selection selection) {
+        return QuerySpec.builder(DiamondLeaf.class, MemberKind.METHOD)
+                .hierarchy(Hierarchy.JAVA_PUBLIC).selection(selection);
+    }
     private static void memberTableContracts() {
+        test("receipt-snapshot-distinct-ordered-descriptors", () -> {
+            List<MemberDescriptor> expected = Arrays.asList(descriptor("zero", "I"), descriptor("one", "I", "I"),
+                    descriptor("four", "I", "I", "I", "I", "I"));
+            List<MemberDescriptor> source = new LinkedList<>(expected);
+            Coverage coverage = new Coverage("fixture", true, 3, "ok");
+            ResolutionReceipt receipt = new ResolutionReceipt("q", Selection.ALL, ResolutionStatus.ALL_MATCHES,
+                    coverage, source, "ok", null);
+            Collections.reverse(source);
+            source.set(1, null);
+            source.clear();
+            List<MemberDescriptor> snapshot = receipt.descriptors();
+            eq(expected, snapshot);
+            expect(UnsupportedOperationException.class, () -> snapshot.set(0, expected.get(2)));
+            Iterator<MemberDescriptor> cursor = snapshot.iterator();
+            eq(expected.get(0), cursor.next());
+            expect(UnsupportedOperationException.class, cursor::remove);
+            expect(UnsupportedOperationException.class, () -> snapshot.subList(1, 3).clear());
+            eq(expected, snapshot);
+        });
+        test("partial-receipts-retain-ordered-prefix-after-close", () -> {
+            QuerySpec limited = QuerySpec.builder(Target.class, MemberKind.METHOD).selection(Selection.ALL).resultLimit(3).build();
+            RawResolution raw;
+            ResolutionResult bound;
+            List<MemberDescriptor> expected = new ArrayList<>();
+            try (CodeScope scope = CodeScope.open(LOADER)) {
+                RawResolution full = scope.resolveRaw(QuerySpec.builder(Target.class, MemberKind.METHOD).selection(Selection.ALL).build());
+                eq(ResolutionStatus.ALL_MATCHES, full.status());
+                check(full.members().size() > 3, "fixture must exceed the limit");
+                for (Member member : full.members().subList(0, 3)) expected.add(MemberDescriptor.from(member));
+                raw = scope.resolveRaw(limited);
+                eq(0L, scope.diagnostics().get("bindings"));
+                bound = scope.resolve(limited);
+                eq(ResolutionStatus.PARTIAL, raw.status());
+                eq(ResolutionStatus.PARTIAL, bound.status());
+                eq(3, raw.members().size());
+                eq(3, bound.members().size());
+                for (int i = 0; i < 3; i++) {
+                    eq(full.members().get(i), raw.members().get(i));
+                    eq(raw.members().get(i), scope.exportRaw(bound.members().get(i)));
+                }
+                scope.advanceCodeEpoch("receipt snapshot");
+            }
+            for (ResolutionReceipt receipt : Arrays.asList(raw.receipt(), bound.receipt())) {
+                eq(ResolutionStatus.PARTIAL, receipt.status());
+                eq("result_limit", receipt.reason());
+                eq(3, receipt.coverage().inspected());
+                check(!receipt.coverage().complete(), "truncated coverage");
+                eq(expected, receipt.descriptors());
+                expect(UnsupportedOperationException.class, () -> receipt.descriptors().set(0, expected.get(2)));
+            }
+            eq(expected.get(2), MemberDescriptor.from(raw.members().get(2)));
+        });
+        test("empty-partial-receipt-does-not-invent-descriptors", () -> {
+            QuerySpec query = QuerySpec.builder(Target.class, MemberKind.METHOD).name("noSuchMethod")
+                    .selection(Selection.ALL).candidateBudget(1).build();
+            try (CodeScope scope = CodeScope.open(LOADER)) {
+                RawResolution raw = scope.resolveRaw(query);
+                ResolutionResult bound = scope.resolve(query);
+                eq(0, raw.members().size());
+                eq(0, bound.members().size());
+                for (ResolutionReceipt receipt : Arrays.asList(raw.receipt(), bound.receipt())) {
+                    eq(ResolutionStatus.PARTIAL, receipt.status());
+                    eq("candidate_budget", receipt.reason());
+                    eq(1, receipt.coverage().inspected());
+                    check(!receipt.coverage().complete(), "candidate budget");
+                    eq(Collections.emptyList(), receipt.descriptors());
+                    expect(UnsupportedOperationException.class, () -> receipt.descriptors().clear());
+                }
+            }
+        });
+        test("declared-and-inherited-tables-match-reflection-order", () -> {
+            List<Member> inherited = inheritedMethods(Child.class);
+            checkRawTable(Child.class, MemberKind.METHOD, Hierarchy.SUPERCLASSES, inherited, inherited.size());
+            Constructor<?>[] constructors = ArityFixture.class.getDeclaredConstructors();
+            checkRawTable(ArityFixture.class, MemberKind.CONSTRUCTOR, Hierarchy.DECLARED,
+                    Arrays.asList(constructors), constructors.length);
+            Method[] methods = Target.class.getDeclaredMethods();
+            checkRawTable(Target.class, MemberKind.METHOD, Hierarchy.DECLARED, Arrays.asList(methods), methods.length);
+        });
+        test("public-diamond-retains-first-occurrence-of-each-member", () -> {
+            Method[] methods = DiamondLeaf.class.getMethods();
+            Field[] fields = DiamondLeaf.class.getFields();
+            checkRawTable(DiamondLeaf.class, MemberKind.METHOD, Hierarchy.JAVA_PUBLIC,
+                    new ArrayList<>(new LinkedHashSet<>(Arrays.asList(methods))), methods.length);
+            checkRawTable(DiamondLeaf.class, MemberKind.FIELD, Hierarchy.JAVA_PUBLIC,
+                    new ArrayList<>(new LinkedHashSet<>(Arrays.asList(fields))), fields.length);
+        });
+        test("public-table-duplicates-preserve-selection-and-budget", () -> {
+            try (CodeScope scope = CodeScope.openWithOptions(LOADER, CodeScope.Options.defaults().withRawCache(false))) {
+                eq(ResolutionStatus.ALL_MATCHES, scope.resolveRaw(publicDiamondQuery(Selection.ALL).build()).status());
+                // Model a flattened public table with equal entries, independent of the current VM's interface traversal.
+                // Only this isolated scope's private table is changed. No production seam or shared fixture is needed.
+                Object resolver = field(CodeScope.class, "resolver").get(scope);
+                Object last = field(ReflectionResolver.class, "lastTable").get(resolver);
+                Member[] table = (Member[]) field(last.getClass(), "members").get(last);
+                check(table.length >= 4, "diamond fixture size");
+                Method root = DiamondRoot.class.getDeclaredMethod("root");
+                Method left = DiamondLeft.class.getDeclaredMethod("left");
+                Arrays.fill(table, DiamondRoot.class.getDeclaredMethod("root"));
+                table[0] = root;
+                table[2] = left;
+                RawResolution all = scope.resolveRaw(publicDiamondQuery(Selection.ALL).resultLimit(3).build());
+                eq(ResolutionStatus.ALL_MATCHES, all.status());
+                eq(Arrays.asList(root, left), all.members());
+                eq(table.length, all.receipt().coverage().inspected());
+                check(all.receipt().coverage().complete(), "duplicates do not consume result slots");
+                RawResolution unique = scope.resolveRaw(publicDiamondQuery(Selection.UNIQUE).build());
+                eq(ResolutionStatus.AMBIGUOUS, unique.status());
+                eq(Arrays.asList(root, left), unique.members());
+                eq(3, unique.receipt().coverage().inspected());
+                RawResolution limited = scope.resolveRaw(publicDiamondQuery(Selection.ALL).candidateBudget(2).build());
+                eq(ResolutionStatus.PARTIAL, limited.status());
+                eq(Collections.singletonList(root), limited.members());
+                eq(2, limited.receipt().coverage().inspected());
+                eq("candidate_budget", limited.receipt().reason());
+                RawResolution first = scope.resolveRaw(publicDiamondQuery(Selection.FIRST).build());
+                eq(ResolutionStatus.RESOLVED, first.status());
+                eq(Collections.singletonList(root), first.members());
+                eq(1, first.receipt().coverage().inspected());
+            }
+        });
+        test("superclass-candidate-budget-boundary", () -> {
+            List<Member> expected = inheritedMethods(Child.class);
+            int count = expected.size();
+            try (CodeScope scope = CodeScope.open(LOADER)) {
+                for (int budget : new int[]{count - 1, count}) {
+                    QuerySpec query = QuerySpec.builder(Child.class, MemberKind.METHOD).hierarchy(Hierarchy.SUPERCLASSES)
+                            .selection(Selection.ALL).candidateBudget(budget).build();
+                    RawResolution result = scope.resolveRaw(query);
+                    eq(budget == count ? ResolutionStatus.ALL_MATCHES : ResolutionStatus.PARTIAL, result.status());
+                    eq(budget, result.receipt().coverage().inspected());
+                    eq(budget == count, result.receipt().coverage().complete());
+                    eq(expected.subList(0, budget), result.members());
+                }
+            }
+        });
+        test("all-result-limit-exact-boundary-is-partial", () -> {
+            List<Method> expected = new ArrayList<>();
+            for (Method method : Target.class.getDeclaredMethods()) if (method.getName().equals("pick")) expected.add(method);
+            try (CodeScope scope = CodeScope.open(LOADER)) {
+                for (int limit : new int[]{1, expected.size(), expected.size() + 1}) {
+                    QuerySpec query = QuerySpec.builder(Target.class, MemberKind.METHOD).name("pick")
+                            .selection(Selection.ALL).resultLimit(limit).build();
+                    RawResolution result = scope.resolveRaw(query);
+                    eq(limit > expected.size() ? ResolutionStatus.ALL_MATCHES : ResolutionStatus.PARTIAL, result.status());
+                    eq(limit > expected.size(), result.receipt().coverage().complete());
+                    eq(expected.subList(0, Math.min(limit, expected.size())), result.members());
+                }
+            }
+        });
+        test("shadowed-fields-reuse-existing-binding-at-capacity", () -> {
+            try (CodeScope scope = CodeScope.open(LOADER, AccessPolicy.PRESERVE_JAVA_ACCESS, 2)) {
+                QuerySpec declared = QuerySpec.builder(Child.class, MemberKind.FIELD).name("shadow").build();
+                QuerySpec inherited = QuerySpec.builder(Child.class, MemberKind.FIELD).name("shadow")
+                        .hierarchy(Hierarchy.SUPERCLASSES).selection(Selection.ALL).build();
+                ResolutionResult first = scope.resolve(declared);
+                Member original = scope.exportRaw(first.requireSingle());
+                eq(1L, scope.diagnostics().get("bindings"));
+                RawResolution raw = scope.resolveRaw(inherited);
+                eq(Arrays.asList(Child.class.getDeclaredField("shadow"), Parent.class.getDeclaredField("shadow")), raw.members());
+                eq(1L, scope.diagnostics().get("bindings"));
+                ResolutionResult both = scope.resolve(inherited);
+                eq(ResolutionStatus.ALL_MATCHES, both.status());
+                eq(2, both.members().size());
+                eq(first.requireSingle().slot(), both.members().get(0).slot());
+                check(both.members().get(0).slot() != both.members().get(1).slot(), "shadowed fields have distinct slots");
+                check(original == scope.exportRaw(both.members().get(0)), "existing child slot reused");
+                eq(Parent.class.getDeclaredField("shadow"), scope.exportRaw(both.members().get(1)));
+                eq(2L, scope.diagnostics().get("bindings"));
+            }
+        });
         test("member-table-cache-structural-results-identical-to-fresh-scopes", () -> {
             List<QuerySpec> queries = new ArrayList<>();
             for (Class<?> owner : new Class<?>[]{Target.class, Child.class, ArityFixture.class})
@@ -1548,11 +1934,54 @@ public final class CoreContractTest {
             }
             eq(outcome(() -> previousOwner(null)), outcome(() -> MemberDescriptor.field(null, "f", "I").owner()));
             eq(outcome(() -> previousOwner(null)), outcome(() -> QuerySpec.builder((String) null, MemberKind.FIELD).build().owner()));
+            // These stricter Unicode rules are intentionally checked independently of the historical oracle.
+            String emoji = new String(Character.toChars(0x1f600));
+            for (String valid : Arrays.asList("a.b", "a/b", "a.b/c", "\u4e2d\u6587.\u7c7b", "a\u00a0b", "a." + emoji,
+                    "x".repeat(4094), "x".repeat(4092) + emoji, "x".repeat(4092) + "/y")) {
+                String expected = valid.replace('/', '.');
+                for (String input : Arrays.asList(valid, new String(valid))) {
+                    MemberDescriptor field = MemberDescriptor.field(input, "f", "I");
+                    MemberDescriptor method = MemberDescriptor.method(input, "m", "V");
+                    MemberDescriptor constructor = MemberDescriptor.constructor(input);
+                    QuerySpec query = QuerySpec.builder(input, MemberKind.FIELD).build();
+                    eq(expected, field.owner()); eq(expected, method.owner());
+                    eq(expected, constructor.owner()); eq(expected, query.owner());
+                    if (input.indexOf('/') < 0) {
+                        check(field.owner() == input && method.owner() == input && constructor.owner() == input && query.owner() == input,
+                                "already normalized owner retains its input");
+                    }
+                }
+            }
+            for (String invalid : Arrays.asList("a\0b", "a\uD800b", "a\uDC00b", "a\u2003b", "a./b", "a/.b", ".a", "a/",
+                    "x".repeat(4093) + emoji, "\0" + "x".repeat(4094))) {
+                String message = invalid.length() > 4094 ? "descriptor length" : "reference name";
+                eq(message, expect(IllegalArgumentException.class, () -> MemberDescriptor.field(invalid, "f", "I")).getMessage());
+                eq(message, expect(IllegalArgumentException.class, () -> MemberDescriptor.method(invalid, "m", "V")).getMessage());
+                eq(message, expect(IllegalArgumentException.class, () -> MemberDescriptor.constructor(invalid)).getMessage());
+                eq(message, expect(IllegalArgumentException.class, () -> QuerySpec.builder(invalid, MemberKind.FIELD)).getMessage());
+            }
+            eq("invalid descriptor: X", expect(IllegalArgumentException.class,
+                    () -> MemberDescriptor.method("a..b", "m", "I", "X")).getMessage());
+            eq("invalid descriptor: X", expect(IllegalArgumentException.class,
+                    () -> MemberDescriptor.method("a..b", "m", "X")).getMessage());
+            expect(NullPointerException.class, () -> MemberDescriptor.create(null, "a..b", "m", "I"));
+            eq("reference name", expect(IllegalArgumentException.class,
+                    () -> QuerySpec.builder("a..b", null)).getMessage());
             Method run = lambda.getClass().getDeclaredMethod("run");
             eq(previousOwner(hidden), MemberDescriptor.from(run).owner()); eq(MemberDescriptor.from(run), new MethodSchema(run).descriptor());
         });
         test("descriptor-from-and-schema-match-string-round-trip", () -> {
             List<Member> members = new ArrayList<>();
+            class Enclosing {
+                class Inner {
+                    Inner() { }
+                    Inner(int value) { }
+                }
+            }
+            Constructor<?> implicit = Enclosing.Inner.class.getDeclaredConstructor(Enclosing.class);
+            Constructor<?> explicit = Enclosing.Inner.class.getDeclaredConstructor(Enclosing.class, int.class);
+            eq(1, implicit.getParameterCount()); eq(2, explicit.getParameterCount());
+            members.add(implicit); members.add(explicit);
             for (Class<?> owner : new Class<?>[]{String.class, Target.class, Child.class, Parent.class, ArityFixture.class, HashMap.class, Thread.State.class}) {
                 members.addAll(Arrays.asList(owner.getDeclaredMethods())); members.addAll(Arrays.asList(owner.getDeclaredFields())); members.addAll(Arrays.asList(owner.getDeclaredConstructors()));
             }
@@ -1560,7 +1989,21 @@ public final class CoreContractTest {
                 MemberDescriptor expected = previousFrom(member), actual = MemberDescriptor.from(member);
                 eq(expected, actual); eq(expected.signature(), actual.signature()); eq(expected.hashCode(), actual.hashCode());
                 eq(Objects.hash(actual.kind(), actual.owner(), actual.name(), actual.parameters(), actual.type()), actual.hashCode()); eq(actual.hashCode(), actual.hashCode());
-                if (!(member instanceof Field)) { MethodSchema schema = new MethodSchema(member); eq(expected, schema.descriptor()); check(schema.rawMember() == member, "raw member"); }
+                if (!(member instanceof Field)) {
+                    MethodSchema schema = new MethodSchema(member);
+                    eq(expected, schema.descriptor()); check(schema.rawMember() == member, "raw member");
+                    Class<?>[] original = member instanceof Method ? ((Method) member).getParameterTypes() : ((Constructor<?>) member).getParameterTypes();
+                    Class<?>[] snapshot = schema.parameterTypes();
+                    check(Arrays.equals(original, snapshot), "parameter snapshot");
+                    eq(original.length, actual.parameters().size());
+                    if (snapshot.length != 0) {
+                        snapshot[0] = null;
+                        check(Arrays.equals(original, schema.parameterTypes()), "parameter array escaped");
+                        eq(expected, schema.descriptor());
+                    } else {
+                        expect(UnsupportedOperationException.class, () -> actual.parameters().clear());
+                    }
+                }
                 expect(UnsupportedOperationException.class, () -> actual.parameters().add(TypeDescriptor.of("I")));
             }
         });
@@ -1718,26 +2161,127 @@ public final class CoreContractTest {
             RawResolution stale = scope.resolveRaw(QuerySpec.method(Target.class, "zero"));
             eq(ResolutionStatus.STALE, stale.status()); eq("scope_closed", stale.receipt().reason()); check(stale.members().isEmpty(), "no members");
         });
-        test("resolve-raw-provider-single-flight-and-drain", () -> {
+        test("resolve-raw-provider-single-flight", () -> {
             Provider provider = new Provider("p", ""); provider.entered = new CountDownLatch(1); provider.exit = new CountDownLatch(1);
             CodeScope scope = providerScope(provider); ExecutorService executor = Executors.newFixedThreadPool(2);
             try {
                 Future<RawResolution> owner = executor.submit(() -> scope.resolveRaw(providerQuery())); await(provider.entered);
+                Thread waiterThread = executor.submit(Thread::currentThread).get(2, TimeUnit.SECONDS);
                 Future<RawResolution> waiter = executor.submit(() -> scope.resolveRaw(providerQuery()));
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2); while (scope.diagnostics().get("inFlight") < 2 && System.nanoTime() < deadline) Thread.yield();
-                eq(2L, scope.diagnostics().get("inFlight")); provider.exit.countDown();
+                awaitScopeWaiter(scope, waiterThread);
+                provider.exit.countDown();
                 RawResolution first = owner.get(3, TimeUnit.SECONDS), second = waiter.get(3, TimeUnit.SECONDS);
                 eq(ResolutionStatus.RESOLVED, first.status()); check(first == second, "shared flight"); eq(1, provider.discoveries.get());
                 eq(Target.class.getDeclaredMethod("zero"), first.members().get(0)); eq(0L, scope.diagnostics().get("bindings"));
             } finally { provider.exit.countDown(); scope.close(); executor.shutdownNow(); }
+        });
+        test("raw-and-token-misses-use-independent-flights", () -> {
+            Provider provider = flightProvider(2);
+            AtomicReference<RawResolution> raw = new AtomicReference<>();
+            AtomicReference<ResolutionResult> tokens = new AtomicReference<>();
+            try (CodeScope scope = flightScope(provider)) {
+                QuerySpec query = providerQuery();
+                try (Workers workers = new Workers(3000, provider.exit)) {
+                    Thread rawThread = workers.start(() -> raw.set(resolveProviderRaw(scope, query)));
+                    Thread tokenThread = workers.start(() -> tokens.set(scope.resolve(query)));
+                    // Neither discovery can finish before both result shapes have entered the provider.
+                    long start = System.nanoTime();
+                    while (!provider.entered.await(10, TimeUnit.MILLISECONDS)) {
+                        if (provider.discoveries.get() == 1) {
+                            QueryCoordinator<?, ?> coordinator = (QueryCoordinator<?, ?>) field(CodeScope.class, "coordinator").get(scope);
+                            if (coordinatorWaitsFor(coordinator, rawThread, tokenThread) ||
+                                    coordinatorWaitsFor(coordinator, tokenThread, rawThread)) {
+                                throw new AssertionError("raw-token shared flight observed");
+                            }
+                        }
+                        check(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(3), "independent provider startup timeout");
+                    }
+                    eq(2, provider.discoveries.get());
+                    eq(2L, scope.diagnostics().get("inFlight"));
+                    eq(0L, scope.diagnostics().get("bindings"));
+                    provider.exit.countDown();
+                }
+                RawResolution first = raw.get();
+                ResolutionResult second = tokens.get();
+                eq(ResolutionStatus.RESOLVED, first.status());
+                eq(ResolutionStatus.RESOLVED, second.status());
+                eq(1, first.members().size());
+                eq(Target.class.getDeclaredMethod("zero"), first.members().get(0));
+                eq(first.members().get(0), scope.exportRaw(second.requireSingle()));
+                eq(first.receipt().descriptors(), second.receipt().descriptors());
+                eq(1L, scope.diagnostics().get("bindings"));
+                eq(0L, scope.diagnostics().get("inFlight"));
+                eq(2, provider.discoveries.get());
+                RawResolution cached = scope.resolveRaw(query);
+                check(cached.receipt() == second.receipt(), "completed token receipt reused by raw query");
+                eq(2, provider.discoveries.get());
+            }
+            eq(1, provider.closes.get());
+        });
+        test("raw-waiter-interrupt-preserves-owner-and-origin", () -> {
+            Provider provider = flightProvider(1);
+            AtomicReference<RawResolution> ownerResult = new AtomicReference<>();
+            AtomicReference<RawResolution> waiterResult = new AtomicReference<>();
+            AtomicBoolean waiterInterrupted = new AtomicBoolean();
+            try (CodeScope scope = flightScope(provider)) {
+                try (Workers workers = new Workers(3000, provider.exit)) {
+                    Thread owner = workers.start(() -> ownerResult.set(resolveProviderRaw(scope, providerQuery())));
+                    workers.awaitStart(provider.entered);
+                    QueryCoordinator<?, ?> coordinator = (QueryCoordinator<?, ?>) field(CodeScope.class, "coordinator").get(scope);
+                    Thread waiter = workers.start(() -> {
+                        waiterResult.set(resolveProviderRaw(scope, providerQuery()));
+                        waiterInterrupted.set(Thread.currentThread().isInterrupted());
+                    });
+                    awaitCoordinatorWait(coordinator, waiter, owner);
+                    waiter.interrupt();
+                    waiter.join(2000);
+                    check(!waiter.isAlive(), "raw waiter finished independently");
+                    synchronized (coordinator) {
+                        Map<?, ?> waits = (Map<?, ?>) field(QueryCoordinator.class, "waits").get(coordinator);
+                        check(waits == null || !waits.containsKey(waiter), "interrupted raw waiter dependency removed");
+                    }
+                    RawResolution cancelled = waiterResult.get();
+                    check(cancelled != null, "raw waiter returned a cancellation result");
+                    eq(ResolutionStatus.CANCELLED, cancelled.status());
+                    eq("wait_interrupted", cancelled.receipt().reason());
+                    check(cancelled.receipt().interruptionOrigin() == ResolutionReceipt.InterruptionOrigin.SINGLE_FLIGHT_WAITER,
+                            "raw waiter interruption origin lost");
+                    check(cancelled.members().isEmpty() && cancelled.receipt().descriptors().isEmpty(), "cancelled raw waiter has no members");
+                    check(waiterInterrupted.get(), "raw waiter interrupt retained");
+                    check(owner.isAlive() && ownerResult.get() == null, "raw owner remains blocked");
+                    eq(1L, scope.diagnostics().get("inFlight"));
+                    eq(1, provider.discoveries.get());
+                    provider.exit.countDown();
+                }
+                RawResolution completed = ownerResult.get();
+                eq(ResolutionStatus.RESOLVED, completed.status());
+                eq(ResolutionReceipt.InterruptionOrigin.UNKNOWN, completed.receipt().interruptionOrigin());
+                eq(Collections.singletonList(Target.class.getDeclaredMethod("zero")), completed.members());
+                eq(1, provider.discoveries.get());
+                eq(0L, scope.diagnostics().get("bindings"));
+                eq(0L, scope.diagnostics().get("cachedQueries"));
+                eq(0L, scope.diagnostics().get("inFlight"));
+            }
+            eq(1, provider.closes.get());
+        });
+        test("final-drain-clears-late-provider-caches", () -> {
             Provider blocking = new Provider("p", ""); blocking.entered = new CountDownLatch(1); blocking.exit = new CountDownLatch(1);
             CodeScope closing = providerScope(blocking); ExecutorService single = Executors.newSingleThreadExecutor();
             try {
                 Future<RawResolution> inFlight = single.submit(() -> closing.resolveRaw(providerQuery())); await(blocking.entered);
                 closing.close(); eq(CodeScope.State.RETIRING, closing.state()); eq(0, blocking.closes.get());
+                eq(0L, closing.diagnostics().get("parameterReads"));
+                eq(null, loadedTypes(closing));
                 blocking.exit.countDown(); RawResolution late = inFlight.get(3, TimeUnit.SECONDS);
                 eq(ResolutionStatus.STALE, late.status()); eq("scope_invalidated", late.receipt().reason()); check(late.members().isEmpty(), "no members after close");
                 eq(1, blocking.closes.get()); eq(CodeScope.State.CLOSED, closing.state());
+                // The provider resumed after close's initial clear. Its candidate was actually inspected,
+                // but the final release must clear the schema and type caches it populated again.
+                Map<String, Long> drained = closing.diagnostics();
+                check(drained.get("parameterReads") > 0, "late provider candidate reached schema creation");
+                eq(0L, drained.get("inFlight"));
+                eq(0L, drained.get("schemas"));
+                eq(null, loadedTypes(closing));
             } finally { blocking.exit.countDown(); closing.close(); single.shutdownNow(); }
         });
     }
@@ -1831,6 +2375,8 @@ public final class CoreContractTest {
                     expect(NullPointerException.class, () -> scope.invokeMethod(null, target, new Object[0]));
                     expect(NullPointerException.class, () -> scope.getField(null, target));
                     expect(NullPointerException.class, () -> scope.setField(null, target, 1));
+                    expect(NullPointerException.class, () -> scope.getByteField(null, target));
+                    expect(NullPointerException.class, () -> scope.setFloatField(null, target, 1f));
                     expect(NullPointerException.class, () -> scope.construct(null, new Object[0]));
                     expect(NullPointerException.class, () -> scope.exportRaw(null));
                     expect(NullPointerException.class, () -> scope.bindMethod((ResolvedMember) null));
@@ -2344,10 +2890,31 @@ public final class CoreContractTest {
             eq(AccessPolicy.PRESERVE_JAVA_ACCESS, defaults.accessPolicy());
             eq(4096, defaults.capacity()); eq(2000L, defaults.singleFlightTimeoutMillis());
             check(!defaults.negativeCache() && !defaults.rawCache(), "defaults false");
-            expect(IllegalArgumentException.class, () -> defaults.withCapacity(0));
-            expect(IllegalArgumentException.class, () -> defaults.withSingleFlightTimeoutMillis(0));
-            expect(IllegalArgumentException.class, () -> defaults.withSingleFlightTimeoutMillis(600001));
+            for (int capacity : new int[]{1, 1_000_000}) {
+                eq(capacity, defaults.withCapacity(capacity).capacity());
+                try (CodeScope scope = CodeScope.open(LOADER, AccessPolicy.PRESERVE_JAVA_ACCESS, capacity)) {
+                    eq(CodeScope.State.OPEN, scope.state());
+                }
+            }
+            for (int capacity : new int[]{Integer.MIN_VALUE, -1, 0, 1_000_001, Integer.MAX_VALUE}) {
+                expect(IllegalArgumentException.class, () -> defaults.withCapacity(capacity));
+                expect(IllegalArgumentException.class, () -> CodeScope.open(LOADER, AccessPolicy.PRESERVE_JAVA_ACCESS, capacity));
+            }
+            for (long millis : new long[]{1L, 600_000L}) {
+                CodeScope.Options boundary = defaults.withSingleFlightTimeoutMillis(millis);
+                eq(millis, boundary.singleFlightTimeoutMillis());
+                try (CodeScope scope = CodeScope.openWithOptions(LOADER, boundary)) {
+                    eq(CodeScope.State.OPEN, scope.state());
+                }
+            }
+            for (long millis : new long[]{Long.MIN_VALUE, -1L, 0L, 600_001L, 4_294_967_297L, Long.MAX_VALUE}) {
+                expect(IllegalArgumentException.class, () -> defaults.withSingleFlightTimeoutMillis(millis));
+            }
+            expect(NullPointerException.class, () -> defaults.withAccessPolicy(null));
+            expect(NullPointerException.class, () -> CodeScope.open(LOADER, null, 1));
+            expect(IllegalArgumentException.class, () -> CodeScope.open(LOADER, null, 0));
             expect(NullPointerException.class, () -> CodeScope.openWithOptions(LOADER, null));
+            eq(4096, defaults.capacity()); eq(2000L, defaults.singleFlightTimeoutMillis());
 
             CodeScope.Options opts = defaults.withNegativeCache(true).withRawCache(true).withSingleFlightTimeoutMillis(150);
             try (CodeScope scope = CodeScope.openWithOptions(LOADER, opts)) {
@@ -2381,12 +2948,12 @@ public final class CoreContractTest {
                 check(scope.resolve(miss) != first, "epoch cleared negative cache");
                 check(scope.resolveRaw(rawQuery) != r1, "epoch cleared raw cache");
             }
-            // Configurable singleFlightTimeoutMillis actually applies (100ms instead of 2000ms).
+            // Configurable singleFlightTimeoutMillis actually applies (80ms instead of 2000ms).
             CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
             CandidateProvider slow = new CandidateProvider() {
                 @Override public ProviderDescriptor descriptor() { return new ProviderDescriptor("p", "1", 1, 0, "", Collections.emptyList()); }
                 @Override public CandidateBatch discover(CandidateRequest req) throws Exception {
-                    entered.countDown(); release.await(5, TimeUnit.SECONDS);
+                    entered.countDown(); awaitProviderRelease(release);
                     return new CandidateBatch(Collections.singletonList(CoreContractTest.descriptor("zero", "I")), req.codeFingerprint(), "slow", true);
                 }
                 @Override public void close() { }
@@ -2394,15 +2961,16 @@ public final class CoreContractTest {
             try (CodeScope scope = CodeScope.openWithOptions(LOADER, defaults.withSingleFlightTimeoutMillis(80))) {
                 scope.installProviders(ProviderRegistry.create(Collections.singletonList(slow)), IDENTITY);
                 QuerySpec q = QuerySpec.builder(Target.class, MemberKind.METHOD).name("zero").provider("p").build();
-                Thread owner = new Thread(() -> scope.resolve(q));
-                owner.setDaemon(true); owner.start();
-                await(entered);
-                long startNanos = System.nanoTime();
-                ResolutionResult timedOut = scope.resolve(q);
-                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-                eq(ResolutionStatus.PARTIAL, timedOut.status()); eq("single_flight_timeout", timedOut.receipt().reason());
-                check(elapsedMs < 1500, "custom timeout fired well before 2000ms default: " + elapsedMs + "ms");
-                release.countDown(); owner.join(3000);
+                try (Workers workers = new Workers(3000, release)) {
+                    workers.start(() -> eq(ResolutionStatus.RESOLVED, scope.resolve(q).status()));
+                    workers.awaitStart(entered);
+                    long startNanos = System.nanoTime();
+                    ResolutionResult timedOut = scope.resolve(q);
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                    eq(ResolutionStatus.PARTIAL, timedOut.status()); eq("single_flight_timeout", timedOut.receipt().reason());
+                    check(elapsedMs < 1500, "custom timeout fired well before 2000ms default: " + elapsedMs + "ms");
+                }
+                eq(0L, scope.diagnostics().get("inFlight"));
             }
         });
         test("multi-slot-recent-table-serves-alternating-queries-and-preserves-lru-and-close", () -> {
@@ -2524,6 +3092,50 @@ public final class CoreContractTest {
                 ff.setFloat(h0, 1.5f); eq(1.5f, ff.getFloat(h0));
                 fd.setDouble(h0, 2.25d); eq(2.25d, fd.getDouble(h0));
 
+                Object wrong = new Object();
+                expect(IllegalArgumentException.class, () -> fb.getByte(wrong));
+                expect(IllegalArgumentException.class, () -> fb.setByte(wrong, (byte) 1));
+                expect(IllegalArgumentException.class, () -> fc.getChar(wrong));
+                expect(IllegalArgumentException.class, () -> fc.setChar(wrong, 'x'));
+                expect(IllegalArgumentException.class, () -> fs.getShort(wrong));
+                expect(IllegalArgumentException.class, () -> fs.setShort(wrong, (short) 1));
+                expect(IllegalArgumentException.class, () -> fj.getLong(wrong));
+                expect(IllegalArgumentException.class, () -> fj.setLong(wrong, 1L));
+                expect(IllegalArgumentException.class, () -> ff.getFloat(wrong));
+                expect(IllegalArgumentException.class, () -> ff.setFloat(wrong, 1f));
+                expect(NullPointerException.class, () -> fb.getByte(null));
+                expect(NullPointerException.class, () -> ff.setFloat(null, 1f));
+                // Preserve reflection's widening conversions and reject narrowing without changing the field.
+                eq((short) 12, fb.getShort(h0));
+                eq(90L, fc.getLong(h0));
+                eq(321.0f, fs.getFloat(h0));
+                eq(123456L, fi.getLong(h0));
+                eq(1.5d, ff.getDouble(h0));
+                fs.setByte(h0, (byte) -7); eq((short) -7, fs.getShort(h0));
+                fj.setShort(h0, (short) 42); eq(42L, fj.getLong(h0));
+                ff.setInt(h0, 17); eq(17f, ff.getFloat(h0));
+                fd.setFloat(h0, 2.5f); eq(2.5d, fd.getDouble(h0));
+                expect(IllegalArgumentException.class, () -> fi.getByte(h0));
+                expect(IllegalArgumentException.class, () -> fc.getShort(h0));
+                expect(IllegalArgumentException.class, () -> ff.getLong(h0));
+                expect(IllegalArgumentException.class, () -> fz.getInt(h0));
+                expect(IllegalArgumentException.class, () -> fb.setInt(h0, 1));
+                expect(IllegalArgumentException.class, () -> fs.setChar(h0, 'A'));
+                expect(IllegalArgumentException.class, () -> fi.setLong(h0, 1L));
+                expect(IllegalArgumentException.class, () -> ff.setDouble(h0, 1d));
+                expect(IllegalArgumentException.class, () -> fz.setByte(h0, (byte) 1));
+                eq((byte) 12, fb.getByte(h0)); eq((short) -7, fs.getShort(h0));
+                eq(123456, fi.getInt(h0)); eq(17f, ff.getFloat(h0)); eq(true, fz.getBoolean(h0));
+                for (FieldPlan field : new FieldPlan[]{fz, fb, fc, fs, fi, fj, ff, fd}) {
+                    Object previous = field.get(h0);
+                    expect(IllegalArgumentException.class, () -> field.set(h0, "wrong"));
+                    expect(IllegalArgumentException.class, () -> field.set(h0, null));
+                    eq(previous, field.get(h0));
+                }
+                FieldPlan privateField = scope.bindField(QuerySpec.exactField(PrimitiveHolder.class, "secretFinal", String.class));
+                expect(IllegalAccessException.class, () -> privateField.get(h0));
+                eq(0L, scope.diagnostics().get("inFlight"));
+
                 scope.close();
                 expect(StalePlanException.class, () -> fz.getBoolean(h0)); expect(StalePlanException.class, () -> fz.setBoolean(h0, false));
                 expect(StalePlanException.class, () -> fb.getByte(h0)); expect(StalePlanException.class, () -> fb.setByte(h0, (byte) 0));
@@ -2536,14 +3148,43 @@ public final class CoreContractTest {
                 expect(StalePlanException.class, () -> m0.call0(new Target()));
                 expect(StalePlanException.class, () -> ctor0.create0());
             }
+            try (CodeScope epochScope = CodeScope.open(LOADER)) {
+                PrimitiveHolder holder = new PrimitiveHolder();
+                QuerySpec byteField = QuerySpec.exactField(PrimitiveHolder.class, "b", byte.class);
+                FieldPlan previous = epochScope.bindField(byteField);
+                previous.setByte(holder, (byte) 7);
+                epochScope.advanceCodeEpoch("typed field invalidation");
+                expect(StalePlanException.class, () -> previous.getByte(holder));
+                expect(StalePlanException.class, () -> previous.setByte(holder, (byte) 9));
+                FieldPlan current = epochScope.bindField(byteField);
+                eq((byte) 7, current.getByte(holder));
+                current.setByte(holder, (byte) 11);
+                eq((byte) 11, current.getByte(holder));
+                expect(StalePlanException.class, () -> previous.getByte(holder));
+                eq(0L, epochScope.diagnostics().get("inFlight"));
+            }
             try (CodeScope wrongKindScope = CodeScope.open(LOADER)) {
                 ResolvedMember methodToken = wrongKindScope.resolve(QuerySpec.exactMethod(Target.class, "zero", int.class)).requireSingle();
-                expect(IllegalArgumentException.class, () -> wrongKindScope.getBooleanField(methodToken, new Target()));
-                expect(IllegalArgumentException.class, () -> wrongKindScope.setBooleanField(methodToken, new Target(), true));
-                expect(IllegalArgumentException.class, () -> wrongKindScope.getIntField(methodToken, new Target()));
-                expect(IllegalArgumentException.class, () -> wrongKindScope.setIntField(methodToken, new Target(), 1));
-                expect(IllegalArgumentException.class, () -> wrongKindScope.getDoubleField(methodToken, new Target()));
-                expect(IllegalArgumentException.class, () -> wrongKindScope.setDoubleField(methodToken, new Target(), 1.0));
+                ResolvedMember constructorToken = wrongKindScope.resolve(QuerySpec.constructor(Target.class, int.class)).requireSingle();
+                Target receiver = new Target();
+                for (ResolvedMember token : new ResolvedMember[]{methodToken, constructorToken}) {
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.getBooleanField(token, receiver));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.setBooleanField(token, receiver, true));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.getByteField(token, receiver));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.setByteField(token, receiver, (byte) 1));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.getCharField(token, receiver));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.setCharField(token, receiver, 'A'));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.getShortField(token, receiver));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.setShortField(token, receiver, (short) 1));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.getIntField(token, receiver));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.setIntField(token, receiver, 1));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.getLongField(token, receiver));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.setLongField(token, receiver, 1L));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.getFloatField(token, receiver));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.setFloatField(token, receiver, 1.0f));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.getDoubleField(token, receiver));
+                    expect(IllegalArgumentException.class, () -> wrongKindScope.setDoubleField(token, receiver, 1.0));
+                }
             }
         });
         test("v123-review-hardening-contracts", () -> {
@@ -2601,26 +3242,28 @@ public final class CoreContractTest {
                 ResolutionResult r1 = scope.resolve(q1), r2 = scope.resolve(q2);
                 scope.resolve(q1); scope.resolve(q2);
                 AtomicBoolean closed = new AtomicBoolean(); AtomicInteger violations = new AtomicInteger();
-                CountDownLatch started = new CountDownLatch(4); List<Thread> workers = new ArrayList<>();
-                for (int w = 0; w < 4; w++) {
-                    final int id = w;
-                    Thread t = new Thread(() -> {
-                        boolean first = true;
-                        for (int step = 0; step < 50000; step++) {
-                            boolean late = closed.get();
-                            QuerySpec q = ((step + id) & 1) == 0 ? q1 : q2;
-                            ResolutionResult res = scope.resolve(q);
-                            if (res == r1 || res == r2) { if (late) violations.incrementAndGet(); }
-                            else if (res.status() == ResolutionStatus.STALE) { if (first) started.countDown(); return; }
-                            else violations.incrementAndGet();
-                            if (first) { first = false; started.countDown(); }
-                        }
-                    });
-                    t.setDaemon(true); workers.add(t); t.start();
+                CountDownLatch started = new CountDownLatch(4);
+                try (Workers workers = new Workers(3000, null); scope) {
+                    for (int w = 0; w < 4; w++) {
+                        final int id = w;
+                        workers.start(() -> {
+                            boolean first = true;
+                            try {
+                                for (int step = 0; step < 50000; step++) {
+                                    boolean late = closed.get();
+                                    QuerySpec q = ((step + id) & 1) == 0 ? q1 : q2;
+                                    ResolutionResult res = scope.resolve(q);
+                                    if (res == r1 || res == r2) { if (late) violations.incrementAndGet(); }
+                                    else if (res.status() == ResolutionStatus.STALE) return;
+                                    else violations.incrementAndGet();
+                                    if (first) { first = false; started.countDown(); }
+                                }
+                            } finally { if (first) started.countDown(); }
+                        });
+                    }
+                    workers.awaitStart(started); scope.close(); closed.set(true);
                 }
-                await(started); scope.close(); closed.set(true);
-                for (Thread t : workers) { t.join(3000); check(!t.isAlive(), "recentTable worker stopped"); }
-                eq(0, violations.get());
+                eq(0, violations.get()); eq(CodeScope.State.CLOSED, scope.state()); eq(0L, scope.diagnostics().get("inFlight"));
             }
             // 6. Deterministic guard against increment-then-check on closed admission cells (no rejected-caller drain).
             CountDownLatch inFlight = new CountDownLatch(1), finishInFlight = new CountDownLatch(1);
@@ -2628,7 +3271,7 @@ public final class CoreContractTest {
             CandidateProvider blockingProvider = new CandidateProvider() {
                 @Override public ProviderDescriptor descriptor() { return new ProviderDescriptor("p", "1", 1, 0, "", Collections.emptyList()); }
                 @Override public CandidateBatch discover(CandidateRequest req) throws Exception {
-                    inFlight.countDown(); finishInFlight.await(5, TimeUnit.SECONDS);
+                    inFlight.countDown(); awaitProviderRelease(finishInFlight);
                     return new CandidateBatch(Collections.singletonList(CoreContractTest.descriptor("zero", "I")), req.codeFingerprint(), "block", true);
                 }
                 @Override public void close() { providerCloses.incrementAndGet(); }
@@ -2636,23 +3279,20 @@ public final class CoreContractTest {
             CodeScope draining = CodeScope.open(LOADER);
             draining.installProviders(ProviderRegistry.create(Collections.singletonList(blockingProvider)), IDENTITY);
             inflate(draining);
-            Thread baseWork = new Thread(() -> draining.resolve(QuerySpec.builder(Target.class, MemberKind.METHOD).name("zero").provider("p").build()));
-            baseWork.setDaemon(true); baseWork.start();
-            try {
-                await(inFlight);
+            try (draining; Workers workers = new Workers(5000, finishInFlight)) {
+                QuerySpec query = QuerySpec.builder(Target.class, MemberKind.METHOD).name("zero").provider("p").build();
+                workers.start(() -> eq(ResolutionStatus.STALE, draining.resolve(query).status()));
+                workers.awaitStart(inFlight);
                 draining.close();
-                eq(0, providerCloses.get());
+                eq(0, providerCloses.get()); eq(CodeScope.State.RETIRING, draining.state()); eq(1L, draining.diagnostics().get("inFlight"));
                 AtomicInteger[] cellTable = (AtomicInteger[]) field(CodeScope.class, "cells").get(draining);
                 Method admitCell = CodeScope.class.getDeclaredMethod("admitCell", AtomicInteger[].class);
                 admitCell.setAccessible(true);
                 InvocationTargetException rejected = expect(InvocationTargetException.class, () -> admitCell.invoke(draining, (Object) cellTable));
                 check(rejected.getCause() instanceof StalePlanException, "closed cell rejects with StalePlanException");
                 eq(0, providerCloses.get()); // rejected caller must never decrement PENDING or drain providers early
-            } finally {
-                finishInFlight.countDown();
-                baseWork.join(5000);
             }
-            eq(1, providerCloses.get());
+            eq(1, providerCloses.get()); eq(CodeScope.State.CLOSED, draining.state()); eq(0L, draining.diagnostics().get("inFlight"));
         });
         test("candidate-budget-counts-members-once-on-direct-and-structural-paths", () -> {
             QuerySpec inherited = QuerySpec.builder(EmptyChild.class, MemberKind.METHOD).name("covariant").parameters()
@@ -2775,16 +3415,19 @@ public final class CoreContractTest {
         field(QuerySpec.class, "candidateBudget").setInt(query, budget);
         return query;
     }
+    private static boolean coordinatorWaitsFor(QueryCoordinator<?, ?> coordinator, Thread waiter, Thread target)
+            throws ReflectiveOperationException {
+        synchronized (coordinator) {
+            Map<?, ?> waits = (Map<?, ?>) field(QueryCoordinator.class, "waits").get(coordinator);
+            Object flight = waits == null ? null : waits.get(waiter);
+            return flight != null && field(flight.getClass(), "owner").get(flight) == target;
+        }
+    }
     private static void awaitCoordinatorWait(QueryCoordinator<?, ?> coordinator, Thread waiter, Thread target) {
         try {
-            Field waitsField = field(QueryCoordinator.class, "waits");
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-            while (System.nanoTime() < deadline) {
-                synchronized (coordinator) {
-                    Map<?, ?> waits = (Map<?, ?>) waitsField.get(coordinator);
-                    Object flight = waits == null ? null : waits.get(waiter);
-                    if (flight != null && field(flight.getClass(), "owner").get(flight) == target) return;
-                }
+            long start = System.nanoTime();
+            while (System.nanoTime() - start < TimeUnit.SECONDS.toNanos(2)) {
+                if (coordinatorWaitsFor(coordinator, waiter, target)) return;
                 Thread.yield();
             }
             throw new AssertionError("waiter did not register dependency");
@@ -2840,6 +3483,24 @@ public final class CoreContractTest {
         try { barrier.await(2,TimeUnit.SECONDS); return coordinator.execute(dependency, () -> 0,1000); } catch (InterruptedException | TimeoutException | BrokenBarrierException e) { throw new AssertionError(e); }
     }
     private static QuerySpec providerQuery() { return QuerySpec.builder(Target.class,MemberKind.METHOD).name("zero").provider("p").build(); }
+    private static Provider flightProvider(int expectedDiscoveries) {
+        Provider provider = new Provider("p", "");
+        provider.entered = new CountDownLatch(expectedDiscoveries);
+        provider.exit = new CountDownLatch(1);
+        // Allow the controller to observe the dependency and join the interrupted waiter before releasing the owner.
+        provider.exitTimeoutSeconds = 10;
+        return provider;
+    }
+    private static CodeScope flightScope(Provider provider) {
+        // Keep the test's two-second observation window separate from the waiter's own timeout.
+        CodeScope scope = CodeScope.openWithOptions(LOADER, CodeScope.Options.defaults().withSingleFlightTimeoutMillis(10_000));
+        scope.installProviders(ProviderRegistry.create(Collections.singletonList(provider)), IDENTITY);
+        return scope;
+    }
+    private static RawResolution resolveProviderRaw(CodeScope scope, QuerySpec query) {
+        try { return scope.resolveRaw(query); }
+        catch (IllegalAccessException failure) { throw new AssertionError("unexpected fixture access failure", failure); }
+    }
     private static CodeScope providerScope(Provider provider) { CodeScope scope = CodeScope.open(LOADER); scope.installProviders(ProviderRegistry.create(Collections.singletonList(provider)), IDENTITY); return scope; }
     private static MemberDescriptor descriptor(String name, String returns, String... parameters) { return MemberDescriptor.method(Target.class.getName(), name, returns, parameters); }
     private static void verifyShadowMembers(ClassLoader loader, Class<?> owner, Class<?> signatureType) throws Exception {
@@ -2916,7 +3577,28 @@ public final class CoreContractTest {
     }
     private static Map<?, ?> loadedTypes(CodeScope scope) throws ReflectiveOperationException {
         Object resolver = field(CodeScope.class, "resolver").get(scope); if (resolver == null) return null;
-        synchronized (resolver) { Map<?, ?> loaded = (Map<?, ?>) field(ReflectionResolver.class, "loaded").get(resolver); return loaded == null ? null : new IdentityHashMap<>(loaded); }
+        synchronized (resolver) {
+            Map<?, ?> loaded = (Map<?, ?>) field(ReflectionResolver.class, "loaded").get(resolver);
+            Map<?, ?> lru = (Map<?, ?>) field(ReflectionResolver.class, "loadedLru").get(resolver);
+            if (loaded == null) { eq(null, lru); return null; }
+            check(lru != null, "type cache has a global LRU");
+            int entries = 0;
+            // Snapshot the cache as loader identity -> name -> Class, without refreshing the LRU.
+            Map<Object, Map<Object, Class<?>>> snapshot = new IdentityHashMap<>();
+            for (Map.Entry<?, ?> partition : loaded.entrySet()) {
+                Map<Object, Class<?>> names = new HashMap<>();
+                for (Map.Entry<?, ?> item : ((Map<?, ?>) partition.getValue()).entrySet()) {
+                    Object entry = item.getValue();
+                    check(lru.containsKey(entry), "name index entry is also present in global LRU");
+                    entries++;
+                    names.put(item.getKey(), (Class<?>) field(entry.getClass(), "type").get(entry));
+                }
+                check(!names.isEmpty(), "empty loader partition");
+                snapshot.put(partition.getKey(), names);
+            }
+            eq(entries, lru.size());
+            return snapshot;
+        }
     }
     private static final class ShadowLoader extends URLClassLoader {
         private final boolean childOwner;
@@ -2956,6 +3638,62 @@ public final class CoreContractTest {
     private static void eq(Object expected, Object actual) { if (!Objects.equals(expected, actual)) throw new AssertionError("expected="+expected+" actual="+actual); }
     private static <T extends Throwable> T expect(Class<T> type, Checked action) throws Exception { try { action.run(); } catch (Throwable failure) { if (type.isInstance(failure)) return type.cast(failure); throw new AssertionError("expected "+type+", got "+failure, failure); } throw new AssertionError("expected "+type.getName()); }
     private static void await(CountDownLatch latch) throws InterruptedException { check(latch.await(3,TimeUnit.SECONDS), "latch timeout"); }
+    private static void awaitProviderRelease(CountDownLatch latch) {
+        try { check(latch.await(5, TimeUnit.SECONDS), "provider release timeout"); }
+        catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new AssertionError(e); }
+    }
+    // Close after releasing any monitor. Try-with-resources keeps a test failure primary if cleanup also fails.
+    private static final class Workers implements AutoCloseable {
+        private final List<Thread> threads = new ArrayList<>();
+        private final AtomicReference<Throwable> failure = new AtomicReference<>();
+        private final long joinMillis;
+        private final CountDownLatch release;
+        private InterruptedException interrupted;
+        Workers(long joinMillis, CountDownLatch release) { this.joinMillis = joinMillis; this.release = release; }
+        Thread start(Runnable task) {
+            Thread thread = new Thread(() -> {
+                try { task.run(); } catch (Throwable error) { failure.compareAndSet(null, error); }
+            });
+            thread.setDaemon(true); threads.add(thread); thread.start(); return thread;
+        }
+        void awaitStart(CountDownLatch started) {
+            try { blockingAwait(started); }
+            catch (AssertionError error) {
+                // An owner can fail before reaching discover(). Keep that cause on the startup timeout.
+                if (error.getCause() == null) error.initCause(failure.getAndSet(null));
+                throw error;
+            }
+        }
+        private void joinFor(Thread thread, long millis) {
+            long remaining = TimeUnit.MILLISECONDS.toNanos(millis), deadline = System.nanoTime() + remaining;
+            while (thread.isAlive() && remaining > 0) {
+                try { TimeUnit.NANOSECONDS.timedJoin(thread, remaining); }
+                catch (InterruptedException e) { if (interrupted == null) interrupted = e; }
+                remaining = deadline - System.nanoTime();
+            }
+        }
+        @Override public void close() {
+            if (release != null) release.countDown();
+            AssertionError timeout = null;
+            try {
+                for (Thread thread : threads) {
+                    joinFor(thread, joinMillis);
+                    if (!thread.isAlive()) continue;
+                    thread.interrupt(); joinFor(thread, 1000);
+                    AssertionError late = new AssertionError(thread.getName() + " join timeout; alive after interrupt=" + thread.isAlive());
+                    if (timeout == null) timeout = late; else timeout.addSuppressed(late);
+                }
+            } finally { if (interrupted != null) Thread.currentThread().interrupt(); }
+            Throwable cause = failure.get();
+            AssertionError error = cause == null ? timeout : new AssertionError("worker failed", cause);
+            if (cause != null && timeout != null) error.addSuppressed(timeout);
+            if (interrupted != null) {
+                if (error == null) throw new AssertionError(interrupted);
+                error.addSuppressed(interrupted);
+            }
+            if (error != null) throw error;
+        }
+    }
     private static void awaitScopeWaiter(CodeScope scope, Thread waiter) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
         while (System.nanoTime() < deadline && (scope.diagnostics().get("inFlight") < 2 || waiter.getState() != Thread.State.TIMED_WAITING)) Thread.yield();
@@ -2981,6 +3719,10 @@ public final class CoreContractTest {
         private int privateValue() { return 42; }
     }
     public static final class EmptyTarget { }
+    public interface DiamondRoot { int ROOT = 1; void root(); }
+    public interface DiamondLeft extends DiamondRoot { int LEFT = 2; void left(); }
+    public interface DiamondRight extends DiamondRoot { int RIGHT = 3; void right(); }
+    public interface DiamondLeaf extends DiamondLeft, DiamondRight { int LEAF = 4; void leaf(); }
     public static class Parent { public int shadow; public Object covariant() { return "parent"; } }
     public static final class EmptyChild extends Parent { }
     public static final class Child extends Parent { public String shadow; @Override public String covariant() { return "child"; } }
@@ -3014,9 +3756,18 @@ public final class CoreContractTest {
         final String id, capability; int major=1; List<String> dependencies=Collections.emptyList(); List<MemberDescriptor> candidates=Collections.singletonList(CoreContractTest.descriptor("zero","I")); boolean complete=true; String fingerprint=IDENTITY.fingerprint();
         final AtomicInteger discoveries=new AtomicInteger(),closes=new AtomicInteger(); CountDownLatch entered,exit; boolean failClose, cancel, interruptAfterWait, interruptDescriptorAfterDiscovery, interruptBeforeReturn, interruptFlagDescriptorAfterDiscovery;
         Throwable closeFailure; List<String> closeOrder; boolean clearInterruptOnClose; final AtomicBoolean closeSawInterrupt = new AtomicBoolean();
+        int exitTimeoutSeconds = 3;
         Provider(String id,String capability) { this.id=id; this.capability=capability; }
         public ProviderDescriptor descriptor() { if (interruptDescriptorAfterDiscovery && discoveries.get() > 0) CoreContractTest.<RuntimeException>sneakyThrow(new InterruptedException("descriptor")); if (interruptFlagDescriptorAfterDiscovery && discoveries.get() > 0) Thread.currentThread().interrupt(); return new ProviderDescriptor(id,"fixture-1",major,0,capability,dependencies); }
-        public CandidateBatch discover(CandidateRequest request) throws InterruptedException { discoveries.incrementAndGet(); if (cancel) throw new CancellationException("fixture"); if (entered!=null) entered.countDown(); if (exit!=null) await(exit); if (interruptAfterWait) throw new InterruptedException("provider"); if (interruptBeforeReturn) Thread.currentThread().interrupt(); return new CandidateBatch(candidates,fingerprint,"finite-handwritten-fixture",complete); }
+        public CandidateBatch discover(CandidateRequest request) throws InterruptedException {
+            discoveries.incrementAndGet();
+            if (cancel) throw new CancellationException("fixture");
+            if (entered != null) entered.countDown();
+            if (exit != null) check(exit.await(exitTimeoutSeconds, TimeUnit.SECONDS), "latch timeout");
+            if (interruptAfterWait) throw new InterruptedException("provider");
+            if (interruptBeforeReturn) Thread.currentThread().interrupt();
+            return new CandidateBatch(candidates, fingerprint, "finite-handwritten-fixture", complete);
+        }
         Runnable onClose;
         public void close() { closes.incrementAndGet(); if (onClose != null) onClose.run(); if (closeOrder != null) closeOrder.add(id); if (clearInterruptOnClose) closeSawInterrupt.set(Thread.interrupted()); if (closeFailure != null) CoreContractTest.<RuntimeException>sneakyThrow(closeFailure); if (failClose) throw new IllegalStateException("provider close"); }
     }

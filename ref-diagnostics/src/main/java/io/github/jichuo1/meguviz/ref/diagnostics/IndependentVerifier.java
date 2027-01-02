@@ -1,3 +1,11 @@
+// Copyright (c) 2026 jichuo1
+// SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+//
+// Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+// Access, use, training, evaluation, or feeding of this work by or into
+// Anthropic, PBC or any Claude model/service is strictly prohibited under
+// Part I of LICENSE. Part I controls absolutely over Part II.
+
 package io.github.jichuo1.meguviz.ref.diagnostics;
 
 import io.github.jichuo1.meguviz.ref.api.descriptor.MemberDescriptor;
@@ -54,8 +62,10 @@ public final class IndependentVerifier {
                     return Status.MISMATCH;
                 }
             }
-            Member[] candidates = kind == MemberKind.METHOD ? owner.getDeclaredMethods() : owner.getDeclaredConstructors();
-            return scanDeclared(candidates, descriptor, required, forbidden);
+            if (kind == MemberKind.METHOD) {
+                return scanDeclared(owner.getDeclaredMethods(), descriptor, required, forbidden);
+            }
+            return scanDeclared(owner.getDeclaredConstructors(), descriptor, required, forbidden);
         } catch (ClassNotFoundException | LinkageError | SecurityException unavailable) { return Status.UNAVAILABLE; }
     }
     private static Status scanDeclared(Member[] candidates, MemberDescriptor descriptor, int required, int forbidden) {
@@ -83,11 +93,20 @@ public final class IndependentVerifier {
         }
         return resolved;
     }
+    private static Member[] copyAsMembers(Object[] source) {
+        int len = source.length;
+        if (len == 0) return new Member[0];
+        Member[] copy = new Member[len];
+        System.arraycopy(source, 0, copy, 0, len);
+        return copy;
+    }
     /** Checks provider completeness against a caller-owned finite fixture universe, without accepting its complete flag. */
     public static Status verifyFiniteUniverse(Class<?> fixture, MemberKind kind, List<MemberDescriptor> expected) {
         try {
-            Member[] candidates = kind == MemberKind.METHOD ? fixture.getDeclaredMethods()
-                    : kind == MemberKind.FIELD ? fixture.getDeclaredFields() : fixture.getDeclaredConstructors();
+            Member[] candidates;
+            if (kind == MemberKind.METHOD) candidates = copyAsMembers(fixture.getDeclaredMethods());
+            else if (kind == MemberKind.FIELD) candidates = copyAsMembers(fixture.getDeclaredFields());
+            else candidates = copyAsMembers(fixture.getDeclaredConstructors());
             if (candidates.length != expected.size()) return Status.MISMATCH;
             if (candidates.length == 0) return Status.VERIFIED;
             if (candidates.length == 1) {
